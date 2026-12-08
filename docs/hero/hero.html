@@ -4,69 +4,57 @@
 <meta charset="utf-8">
 <title>Strom-Widget hero</title>
 <style>
-  /* Source of docs/img/hero.png. Render: chrome --headless --screenshot --window-size=1600,860 hero.html */
-  :root {
-    --ground: #090b0f;
-    --ink: #f2f5f9;
-    --ink-2: #9aa3b2;
-    --accent: #22c55e;
-    --a: #00a651; --b: #4cb848; --c: #bfd730; --d: #fff200; --e: #fdb913; --f: #f37021; --g: #ed1c24;
-  }
+  /* Source of docs/img/hero.png (1600 x 860). Screenshot this page at that viewport size.
+     The mark is assets/icon.svg; the panel and the strip are the real screenshots from docs/img. */
+  :root { --ground: #000; --ink: #fff; --ink-2: #a9abb0; --accent: #10936b; }
   * { box-sizing: border-box; margin: 0; }
   html, body { width: 1600px; height: 860px; background: var(--ground); overflow: hidden; }
   body {
     color: var(--ink);
     font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
     display: grid;
-    grid-template-columns: 1fr 520px;
-    grid-template-rows: 1fr 118px;
-    column-gap: 72px;
-    padding: 72px 80px 0 80px;
+    grid-template-columns: minmax(0, 1fr) 420px;
+    column-gap: 96px;
+    align-items: center;
+    padding: 0 120px 0 96px;
   }
-  .copy { grid-column: 1; grid-row: 1; align-self: center; padding-bottom: 8px; }
-  h1 {
-    font-size: 104px; line-height: 0.95; letter-spacing: -0.035em; font-weight: 650;
-    max-width: 860px;
+  .copy { display: flex; flex-direction: column; gap: 32px; }
+  .name { display: flex; align-items: center; gap: 16px; font-size: 30px; font-weight: 650; letter-spacing: -0.01em; }
+  .name svg { width: 56px; height: 56px; }
+  h1 { font-size: 88px; line-height: 0.98; letter-spacing: -0.035em; font-weight: 650; }
+  .lede { font-size: 26px; line-height: 1.4; color: var(--ink-2); max-width: 700px; }
+  .strip { display: block; width: 524px; height: 72px; border-radius: 16px; }
+  .panel { position: relative; width: 420px; height: 737px; }
+  .panel::before {
+    content: ""; position: absolute; inset: -140px -170px;
+    background: radial-gradient(closest-side, rgba(16, 147, 107, 0.22), rgba(16, 147, 107, 0));
   }
-  .lede {
-    margin-top: 36px; font-size: 28px; line-height: 1.4; color: var(--ink);
-    max-width: 760px; font-weight: 400;
+  .panel img {
+    position: relative; display: block; width: 420px; height: 737px;
+    border-radius: 18px; outline: 1px solid rgba(255, 255, 255, 0.1); outline-offset: -1px;
   }
-  .strip { margin-top: 56px; display: block; width: 524px; height: 72px; border-radius: 16px; }
-  /* The icon from assets/icon.svg without its rounded square: ring, arc and bolt. */
-  .mark {
-    grid-column: 2; grid-row: 1 / 3; align-self: center;
-    width: 520px; height: 520px; margin-top: -72px;
-  }
-  .label { grid-column: 1; grid-row: 2; align-self: end; display: flex; gap: 10px; padding-bottom: 48px; }
-  .label span {
-    flex: 1; height: 54px; display: flex; align-items: center; padding-left: 18px;
-    font-size: 28px; font-weight: 700; color: #0b0b0c;
-    clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 50%, calc(100% - 18px) 100%, 0 100%);
-  }
-  .label span.on { height: 70px; margin-top: -8px; font-size: 34px; }
 </style>
 </head>
 <body>
   <div class="copy">
+    <div class="name">
+      <svg viewBox="0 0 256 256" aria-hidden="true">
+        <circle cx="128" cy="128" r="122" fill="#0B0B0C"/>
+        <circle cx="128" cy="128" r="114" fill="none" stroke="#10936B" stroke-width="16"/>
+        <g fill="none" stroke="#FFFFFF" stroke-width="15" stroke-linecap="round">
+          <circle cx="128" cy="128" r="34" stroke-dasharray="142 72"/>
+          <circle cx="128" cy="128" r="60" stroke-dasharray="251 126" transform="rotate(120 128 128)"/>
+          <circle cx="128" cy="128" r="86" stroke-dasharray="360 180" transform="rotate(240 128 128)"/>
+        </g>
+      </svg>
+      Strom-Widget
+    </div>
     <h1>What your PC costs, right now.</h1>
-    <p class="lede">A small Windows 11 widget in your taskbar. It reads the real CPU and GPU power, estimates the rest and turns watts into money, live.</p>
+    <p class="lede">A small widget in the Windows taskbar. It reads the real CPU and GPU power, estimates the rest and turns watts into money, live.</p>
     <img class="strip" src="../img/compact-strip.png" alt="The collapsed strip as it sits in the taskbar">
   </div>
-  <svg class="mark" viewBox="26 26 204 204" role="img" aria-label="The Strom-Widget icon">
-    <circle cx="128" cy="128" r="90" fill="none" stroke="#3C3C3D" stroke-width="12"/>
-    <circle cx="128" cy="128" r="90" fill="none" stroke="#10936B" stroke-width="12" stroke-linecap="round"
-            stroke-dasharray="424 566" transform="rotate(135 128 128)"/>
-    <path fill="#FFFFFF" d="M143 52 L88 138 H119 L108 204 L168 114 H136 Z"/>
-  </svg>
-  <div class="label" aria-label="EU energy classes A to G, the widget is in class B">
-    <span style="background:var(--a)">A</span>
-    <span class="on" style="background:var(--b)">B</span>
-    <span style="background:var(--c)">C</span>
-    <span style="background:var(--d)">D</span>
-    <span style="background:var(--e)">E</span>
-    <span style="background:var(--f)">F</span>
-    <span style="background:var(--g)">G</span>
+  <div class="panel">
+    <img src="../img/expanded-live.png" alt="The open panel: watts, cost per hour, chart and breakdown">
   </div>
 </body>
 </html>
