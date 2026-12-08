@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Small cut of icon.svg for 32 px and below: two arcs and a thicker ring. -->
+  <circle cx="128" cy="128" r="122" fill="#0B0B0C"/>
+  <circle cx="128" cy="128" r="110" fill="none" stroke="#10936B" stroke-width="24"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round">
+    <circle cx="128" cy="128" r="36" stroke-dasharray="151 75"/>
+    <circle cx="128" cy="128" r="76" stroke-dasharray="318 160" transform="rotate(180 128 128)"/>
+  </g>
+</svg>

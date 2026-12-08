@@ -1,7 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="58" fill="#0B0B0C"/>
-  <circle cx="128" cy="128" r="90" fill="none" stroke="#3C3C3D" stroke-width="12"/>
-  <circle cx="128" cy="128" r="90" fill="none" stroke="#10936B" stroke-width="12" stroke-linecap="round"
-          stroke-dasharray="424 566" transform="rotate(135 128 128)"/>
-  <path fill="#FFFFFF" d="M143 52 L88 138 H119 L108 204 L168 114 H136 Z"/>
+  <!-- Three-phase: three white arcs, each two thirds of a circle, turned 120 degrees against each other.
+       The emerald ring is the outer edge; nothing outside it (transparent). -->
+  <circle cx="128" cy="128" r="122" fill="#0B0B0C"/>
+  <circle cx="128" cy="128" r="114" fill="none" stroke="#10936B" stroke-width="16"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="15" stroke-linecap="round">
+    <circle cx="128" cy="128" r="34" stroke-dasharray="142 72"/>
+    <circle cx="128" cy="128" r="60" stroke-dasharray="251 126" transform="rotate(120 128 128)"/>
+    <circle cx="128" cy="128" r="86" stroke-dasharray="360 180" transform="rotate(240 128 128)"/>
+  </g>
 </svg>
