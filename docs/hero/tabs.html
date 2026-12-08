@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Strom-Widget tabs</title>
+<style>
+  /* Source of docs/img/tabs.png (1600 x 950): the Now, History and System tabs side by side.
+     Screenshot this page at that viewport size. The panels are the self-test screenshots in docs/img. */
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1600px; height: 950px; background: #000; overflow: hidden; }
+  body {
+    color: #fff; font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    display: grid; grid-template-columns: repeat(3, 440px); justify-content: center; column-gap: 64px;
+    padding: 56px 0 0;
+  }
+  figure { display: flex; flex-direction: column; gap: 22px; }
+  img { width: 440px; height: 772px; border-radius: 18px; outline: 1px solid rgba(255,255,255,.1); outline-offset: -1px; }
+  figcaption { font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
+  figcaption span { display: block; margin-top: 4px; font-size: 20px; font-weight: 400; color: #a9abb0; }
+</style>
+</head>
+<body>
+  <figure><img src="../img/expanded-live.png" alt=""><figcaption>Now<span>Watts, cost per hour and where they go</span></figcaption></figure>
+  <figure><img src="../img/history.png" alt=""><figcaption>History<span>Cost per day, forecast, budget</span></figcaption></figure>
+  <figure><img src="../img/system-ports.png" alt=""><figcaption>System<span>CPU, RAM, network, local ports</span></figcaption></figure>
+</body>
+</html>

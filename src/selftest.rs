@@ -146,3 +146,76 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
     })
     .collect();
 }
+
+/// A running example session for the screenshots: 72 minutes of a calm base load with one
+/// render spike, so the Now tab shows a filled chart, session totals and a spike instead of
+/// a session that has just started. Only used with `--self-test-screenshots --demo-data`.
+pub(crate) fn seed_demo_session(mgr: &mut crate::session::SessionManager, price_ct: f64) {
+    use crate::session::{now_ms, LiveSample, MinuteBucket, PeakRecord, Spike};
+
+    let now = now_ms();
+    let minutes: u64 = 72;
+    let start = now - minutes * 60_000;
+    let spike_at = now - 29 * 60_000;
+    // Watts at time `t`: a gently moving base load plus the spike, 2 minutes long.
+    let watts = |t: u64| -> f64 {
+        let m = (now - t) as f64 / 60_000.0;
+        let base = 152.0 + 9.0 * (m / 7.0).sin() + 4.0 * (m * 1.7).sin();
+        if (27.5..29.5).contains(&m) {
+            base + 60.0
+        } else {
+            base
+        }
+    };
+    let in_spike = |t: u64| (spike_at - 30_000..spike_at + 90_000).contains(&t);
+
+    let buckets: Vec<MinuteBucket> = (0..minutes)
+        .map(|i| {
+            let t = start + i * 60_000;
+            let w = watts(t + 30_000);
+            MinuteBucket {
+                t,
+                sum: 0.0,
+                avg: Some(w.round()),
+                max: (w + 6.0).round(),
+                cpu: if in_spike(t + 30_000) { 82.0 } else { 28.0 },
+                gpu: 12.0,
+                n: 1,
+            }
+        })
+        .collect();
+    let wh: f64 = buckets.iter().map(|b| b.avg_w() / 60.0).sum();
+
+    let spike: Spike = serde_json::from_value(serde_json::json!({
+        "start": spike_at - 60_000, "end": spike_at + 60_000, "base": 153.0, "peak": 214.0,
+        "peakT": spike_at, "sum": 0.0, "n": 0, "extraWh": 2.0, "extraCt": 0.7, "seen": true,
+        "cpuRise": 54.0, "gpuRise": 4.0, "procs": [], "fg": "Blender",
+        "baseCpu": 28.0, "baseGpu": 12.0
+    }))
+    .expect("demo spike matches the Spike fields");
+
+    mgr.live = (0..1800u64)
+        .map(|i| {
+            let t = now - (1800 - i) * 2_000;
+            let wobble = ((i as f64) * 0.9).sin() * 3.0;
+            LiveSample {
+                t,
+                w: watts(t) + wobble,
+                cpu: if in_spike(t) { 82.0 } else { 28.0 + wobble },
+                gpu: 12.0,
+                rx: 1_100_000.0 + 350_000.0 * ((i as f64) / 45.0).sin(),
+                tx: 84_000.0 + 20_000.0 * ((i as f64) / 30.0).cos(),
+            }
+        })
+        .collect();
+    let s = &mut mgr.s;
+    s.start = start;
+    s.last = now;
+    s.wh = wh;
+    s.cost = wh / 1000.0 * price_ct;
+    s.wh_measured = wh * 0.68;
+    s.wh_estimated = wh * 0.32;
+    s.peak = PeakRecord { w: 214.0, t: spike_at };
+    s.minutes = buckets;
+    s.spikes = vec![spike];
+}

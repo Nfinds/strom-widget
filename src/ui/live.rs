@@ -4,7 +4,9 @@ use crate::{i18n, ActiveTab, StromWidgetApp};
 use crate::format::{fmt_clock, fmt_euro, fmt_money_ct};
 use crate::i18n::t;
 use crate::power::class_of;
-use crate::theme::{draw_legend_dot, faint, kpi, number_color, section_title, ThemePalette};
+use crate::theme::{
+    card, draw_hatched, draw_legend_dot, faint, is_brand, kpi, number_color, section_title, ThemePalette,
+};
 use eframe::egui::{self, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Rounding, Sense, Vec2};
 
 /// Gap between the segments of the stacked bar.
@@ -36,12 +38,29 @@ impl StromWidgetApp {
     /// One stacked bar for the parts, a two-column legend and the measured/estimated line.
     fn render_breakdown(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let r = &self.reading;
+        let brand = is_brand();
+        // Brand: measured parts in emerald and light grey, estimates in greys (hatched in the bar).
+        let (gpu_col, rest_col, mon_col, psu_col) = if brand {
+            (
+                Color32::from_rgb(0xD9, 0xDA, 0xDC),
+                Color32::from_rgb(0x8A, 0x8C, 0x91),
+                Color32::from_rgb(0x6B, 0x6D, 0x72),
+                Color32::from_rgb(0x4E, 0x50, 0x55),
+            )
+        } else {
+            (
+                Color32::from_rgb(0x5A, 0xA9, 0xFF),
+                pal.ink_muted,
+                Color32::from_rgb(0xB4, 0x8C, 0xFF),
+                pal.rule_strong,
+            )
+        };
         let parts: [(&str, f64, bool, Color32); 5] = [
             (t("Prozessor", "Processor"), r.parts.cpu.w, r.parts.cpu.src == "gem.", pal.action),
-            (t("Grafikkarte", "Graphics card"), r.parts.gpu.w, r.parts.gpu.src == "gem.", Color32::from_rgb(0x5A, 0xA9, 0xFF)),
-            (t("Restsystem", "Rest of system"), r.parts.rest.w, false, pal.ink_muted),
-            (t("Monitore", "Monitors"), r.parts.mon.w, false, Color32::from_rgb(0xB4, 0x8C, 0xFF)),
-            (t("Netzteilverlust", "PSU loss"), r.parts.psu.w, false, pal.rule_strong),
+            (t("Grafikkarte", "Graphics card"), r.parts.gpu.w, r.parts.gpu.src == "gem.", gpu_col),
+            (t("Restsystem", "Rest of system"), r.parts.rest.w, false, rest_col),
+            (t("Monitore", "Monitors"), r.parts.mon.w, false, mon_col),
+            (t("Netzteilverlust", "PSU loss"), r.parts.psu.w, false, psu_col),
         ];
 
         section_title(
@@ -57,10 +76,14 @@ impl StromWidgetApp {
         let shown = parts.iter().filter(|p| p.1 > 0.5).count().max(1);
         let usable = bar_w - SEG_GAP * (shown as f32 - 1.0);
         let mut x = bar_rect.left();
-        for (name, w, _, col) in parts.iter().filter(|p| p.1 > 0.5) {
+        for (name, w, measured, col) in parts.iter().filter(|p| p.1 > 0.5) {
             let seg_w = (usable * (*w / total) as f32).max(2.0);
             let seg = Rect::from_min_size(Pos2::new(x, bar_rect.top()), Vec2::new(seg_w, bar_rect.height()));
-            ui.painter().rect_filled(seg, Rounding::same(2.5), *col);
+            if brand && !*measured {
+                draw_hatched(ui.painter(), seg, pal.card, *col);
+            } else {
+                ui.painter().rect_filled(seg, Rounding::same(2.5), *col);
+            }
             ui.interact(seg, egui::Id::new(("seg", *name)), Sense::hover())
                 .on_hover_text(format!("{} {:.0} W", name, w));
             x += seg_w + SEG_GAP;
@@ -133,18 +156,21 @@ impl StromWidgetApp {
         let kwh = format!("{:.2} kWh", s.wh / 1000.0).replace('.', i18n::dec());
         let (cost, peak_w, peak_t) = (s.cost, s.peak.w, s.peak.t);
 
-        section_title(ui, pal, t("Diese Session", "This session"), &tr!("seit {}", "since {}", fmt_clock(s.start)));
-        ui.columns(3, |cols| {
-            kpi(&mut cols[0], pal, t("Kosten", "Cost"), &fmt_euro(cost), &kwh, None);
-            kpi(&mut cols[1], pal, t("Durchschnitt", "Average"), &avg_txt, &avg_sub, None);
-            kpi(
-                &mut cols[2],
-                pal,
-                t("Spitze", "Peak"),
-                &format!("{:.0} W", peak_w),
-                &tr!("um {}", "at {}", fmt_clock(peak_t)),
-                None,
-            );
+        let start = s.start;
+        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+            section_title(ui, pal, t("Diese Session", "This session"), &tr!("seit {}", "since {}", fmt_clock(start)));
+            ui.columns(3, |cols| {
+                kpi(&mut cols[0], pal, t("Kosten", "Cost"), &fmt_euro(cost), &kwh, None);
+                kpi(&mut cols[1], pal, t("Durchschnitt", "Average"), &avg_txt, &avg_sub, None);
+                kpi(
+                    &mut cols[2],
+                    pal,
+                    t("Spitze", "Peak"),
+                    &format!("{:.0} W", peak_w),
+                    &tr!("um {}", "at {}", fmt_clock(peak_t)),
+                    None,
+                );
+            });
         });
     }
 

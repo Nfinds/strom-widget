@@ -4,7 +4,7 @@ use crate::StromWidgetApp;
 use crate::format::fmt_clock;
 use crate::i18n::t;
 use crate::session::{now_ms, Spike};
-use crate::theme::{draw_gradient_bar, faint, load_color, ThemePalette};
+use crate::theme::{draw_gradient_bar, faint, is_brand, load_color, ThemePalette, EMERALD};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
 /// Width of one bar column in points.
@@ -158,16 +158,50 @@ impl StromWidgetApp {
             }
         }
 
-        for (i, val) in buckets.iter().enumerate() {
-            if let Some(w_val) = *val {
-                let bh = (w_val / max_scale).clamp(0.03, 1.0) as f32 * plot_rect.height();
-                let x = plot_rect.left() + (i as f32) * COL_W;
-                draw_gradient_bar(
-                    painter,
-                    Rect::from_min_max(Pos2::new(x, plot_rect.bottom() - bh), Pos2::new(x + COL_W - 1.2, plot_rect.bottom())),
-                    load_color(w_val),
-                );
+        if is_brand() {
+            // Brand: one emerald line over a soft area, a white dot at the newest value.
+            let y_of = |w: f64| plot_rect.bottom() - (w / max_scale).clamp(0.03, 1.0) as f32 * plot_rect.height();
+            let mut runs: Vec<Vec<Pos2>> = Vec::new();
+            let mut last_i: Option<usize> = None;
+            for (i, val) in buckets.iter().enumerate() {
+                let Some(w_val) = *val else { continue };
+                let p = Pos2::new(plot_rect.left() + (i as f32 + 0.5) * COL_W, y_of(w_val));
+                match last_i {
+                    Some(li) if i - li <= 3 => runs.last_mut().expect("a run exists").push(p),
+                    _ => runs.push(vec![p]),
+                }
+                last_i = Some(i);
             }
+            let fill = Color32::from_rgba_unmultiplied(0x10, 0x93, 0x6B, 22);
+            for run in &runs {
+                let mut mesh = egui::epaint::Mesh::default();
+                for pair in run.windows(2) {
+                    let i0 = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(pair[0], fill);
+                    mesh.colored_vertex(pair[1], fill);
+                    mesh.colored_vertex(Pos2::new(pair[1].x, plot_rect.bottom()), fill);
+                    mesh.colored_vertex(Pos2::new(pair[0].x, plot_rect.bottom()), fill);
+                    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                }
+                painter.add(egui::Shape::Mesh(mesh));
+                painter.add(egui::Shape::line(run.clone(), Stroke::new(1.8_f32, EMERALD)));
+            }
+            if let Some(p) = runs.last().and_then(|r| r.last()) {
+                painter.circle_filled(*p, 3.2, Color32::WHITE);
+            }
+        } else {
+            for (i, val) in buckets.iter().enumerate() {
+                if let Some(w_val) = *val {
+                    let bh = (w_val / max_scale).clamp(0.03, 1.0) as f32 * plot_rect.height();
+                    let x = plot_rect.left() + (i as f32) * COL_W;
+                    draw_gradient_bar(
+                        painter,
+                        Rect::from_min_max(Pos2::new(x, plot_rect.bottom() - bh), Pos2::new(x + COL_W - 1.2, plot_rect.bottom())),
+                        load_color(w_val),
+                    );
+                }
+        }
         }
 
         // Value under the mouse: the nearest filled column within a few columns.
