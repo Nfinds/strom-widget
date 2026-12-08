@@ -6,7 +6,7 @@ use crate::i18n::t;
 use crate::theme::{card, draw_diag_arrow_icon, draw_status_led, pct_color, section_title, ThemePalette};
 use crate::ui::draw_meter_bar;
 use eframe::egui::{
-    self, Align, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, FontId, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
 impl StromWidgetApp {
@@ -22,13 +22,13 @@ impl StromWidgetApp {
                 t("\u{2193} Download", "\u{2193} Download"),
                 fmt_rate(self.sys_view.down),
                 ((self.sys_view.down / 5_242_880.0) as f32).clamp(0.0, 1.0),
-                Color32::from_rgb(0x5A, 0xA9, 0xFF),
+                crate::theme::down_col(),
             ),
             (
                 t("\u{2191} Upload", "\u{2191} Upload"),
                 fmt_rate(self.sys_view.up),
                 ((self.sys_view.up / 2_097_152.0) as f32).clamp(0.0, 1.0),
-                Color32::from_rgb(0xB4, 0x8C, 0xFF),
+                crate::theme::up_col(),
             ),
         ];
         ui.columns(4, |cols| {

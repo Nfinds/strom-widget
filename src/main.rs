@@ -485,6 +485,7 @@ impl eframe::App for StromWidgetApp {
         }
 
         let pal = ThemePalette::for_id(&self.settings.theme);
+        crate::theme::set_brand(self.settings.theme == "brand");
         let alpha = if self.expanded {
             1.0
         } else {

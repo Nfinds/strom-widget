@@ -5,14 +5,12 @@ use crate::daybook::{self, days_in_month, month_before, month_start, DayStats};
 use crate::format::{fmt_clock, fmt_rate, fmt_volume};
 use crate::i18n::t;
 use crate::session::now_ms;
-use crate::theme::{faint, kpi, section_title, ThemePalette};
+use crate::theme::{down_col, up_col, faint, kpi, section_title, ThemePalette};
 use crate::ui::bars::{bar_chart, nice_ceiling, segmented, Bar};
 use crate::StromWidgetApp;
 use chrono::{Datelike, Duration as Days, NaiveDate};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
-const DOWN_COL: Color32 = Color32::from_rgb(0x5A, 0xA9, 0xFF);
-const UP_COL: Color32 = Color32::from_rgb(0xB4, 0x8C, 0xFF);
 
 fn day_label(d: NaiveDate) -> String {
     format!("{:02}.{:02}.", d.day(), d.month())
@@ -23,8 +21,8 @@ impl StromWidgetApp {
         // 1. Now: two big figures and the last 15 minutes.
         ui.columns(2, |cols| {
             for (i, (lbl, v, col)) in [
-                (t("\u{2193} Download jetzt", "\u{2193} Download now"), self.sys_view.down, DOWN_COL),
-                (t("\u{2191} Upload jetzt", "\u{2191} Upload now"), self.sys_view.up, UP_COL),
+                (t("\u{2193} Download jetzt", "\u{2193} Download now"), self.sys_view.down, down_col()),
+                (t("\u{2191} Upload jetzt", "\u{2191} Upload now"), self.sys_view.up, up_col()),
             ]
             .into_iter()
             .enumerate()
@@ -123,7 +121,7 @@ impl StromWidgetApp {
                 }
             })
             .collect();
-        bar_chart(ui, pal, &bars, Some(cur_vol / span), 110.0, DOWN_COL, &fmt_volume);
+        bar_chart(ui, pal, &bars, Some(cur_vol / span), 110.0, down_col(), &fmt_volume);
         ui.add_space(18.0);
 
         // 3. Records within the shown period.
@@ -131,11 +129,11 @@ impl StromWidgetApp {
         let mut any = false;
         if cur.peak_rx > 0.0 {
             any = true;
-            self.record_row(ui, pal, DOWN_COL, t("Schnellster Download", "Fastest download"), &format!("{} \u{00b7} {}", day_label(chrono::DateTime::from_timestamp_millis(cur.peak_rx_t as i64).map(|d| d.with_timezone(&chrono::Local).date_naive()).unwrap_or(today)), fmt_clock(cur.peak_rx_t)), &fmt_rate(cur.peak_rx));
+            self.record_row(ui, pal, down_col(), t("Schnellster Download", "Fastest download"), &format!("{} \u{00b7} {}", day_label(chrono::DateTime::from_timestamp_millis(cur.peak_rx_t as i64).map(|d| d.with_timezone(&chrono::Local).date_naive()).unwrap_or(today)), fmt_clock(cur.peak_rx_t)), &fmt_rate(cur.peak_rx));
         }
         if let Some((day, vol)) = book.busiest_net_day(from, today) {
             any = true;
-            self.record_row(ui, pal, UP_COL, t("Meiste Daten an einem Tag", "Most data in one day"), &day_label(day), &fmt_volume(vol));
+            self.record_row(ui, pal, up_col(), t("Meiste Daten an einem Tag", "Most data in one day"), &day_label(day), &fmt_volume(vol));
         }
         if !any {
             ui.label(
@@ -199,7 +197,7 @@ impl StromWidgetApp {
         };
         let down: Vec<Pos2> = pts.iter().map(|p| to_pos(p.0, p.1)).collect();
         let up: Vec<Pos2> = pts.iter().map(|p| to_pos(p.0, p.2)).collect();
-        ui.painter().add(Shape::line(up, Stroke::new(1.4_f32, UP_COL)));
-        ui.painter().add(Shape::line(down, Stroke::new(1.6_f32, DOWN_COL)));
+        ui.painter().add(Shape::line(up, Stroke::new(1.4_f32, up_col())));
+        ui.painter().add(Shape::line(down, Stroke::new(1.6_f32, down_col())));
     }
 }
