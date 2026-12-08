@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/img/hero.png" alt="Strom-Widget: what your PC costs, right now. The collapsed strip, the EU energy classes and the icon."></p>
+<p align="center"><img src="docs/img/hero.png" alt="Strom-Widget: what your PC costs, right now. The three-phase mark, the open panel and the collapsed strip."></p>
 
 # Strom-Widget
 
