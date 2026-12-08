@@ -603,6 +603,9 @@ fn main() -> eframe::Result<()> {
             }
             let mut app = StromWidgetApp::new(cc, self_test_dir);
             app.demo_data = demo_data;
+            if demo_data && app.self_test_dir.is_some() {
+                selftest::seed_demo_session(&mut app.session_mgr, app.settings.price_ct);
+            }
             Ok(Box::new(app))
         }),
     )
