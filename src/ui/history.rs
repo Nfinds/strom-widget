@@ -39,7 +39,7 @@ fn delta(now: f64, before: f64) -> Option<(String, Color32)> {
     }
     let pct = (now - before) / before * 100.0;
     let sign = if pct >= 0.0 { "+" } else { "\u{2212}" };
-    Some((format!("{}{:.0} %", sign, pct.abs()), if pct > 3.0 { WARN } else { Color32::from_rgb(0x22, 0xC5, 0x5E) }))
+    Some((format!("{}{:.0} %", sign, pct.abs()), if pct > 3.0 { WARN } else if crate::theme::is_brand() { crate::theme::EMERALD } else { Color32::from_rgb(0x22, 0xC5, 0x5E) }))
 }
 
 fn weekday_short(d: NaiveDate) -> &'static str {

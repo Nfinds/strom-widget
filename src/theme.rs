@@ -5,8 +5,28 @@
 
 use crate::power::class_of;
 use egui::{Color32, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The one accent of the brand theme.
+pub const EMERALD: Color32 = Color32::from_rgb(0x10, 0x93, 0x6B);
+/// Figures and the light segment (graphics card) in the brand theme.
+pub const BRAND_INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
+const BRAND_SOFT: Color32 = Color32::from_rgb(0xD9, 0xDA, 0xDC);
+
+static BRAND: AtomicBool = AtomicBool::new(false);
+
+/// Switches the colour helpers below between the brand theme (black, emerald, white; the EU
+/// colours only as a thin ring) and the colourful EU label themes. Set once per frame.
+pub fn set_brand(on: bool) {
+    BRAND.store(on, Ordering::Relaxed);
+}
+
+pub fn is_brand() -> bool {
+    BRAND.load(Ordering::Relaxed)
+}
 
 pub const THEMES: &[(&str, &str)] = &[
+    ("brand", "Strom-Widget"),
     ("label", "Energielabel (EU A-G)"),
     ("graphite", "Graphit"),
     ("mica", "Windows 11 Mica"),
@@ -48,6 +68,20 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn for_id(theme: &str) -> Self {
         match theme {
+            "brand" => Self {
+                ground: Color32::from_rgb(0x0B, 0x0B, 0x0C),
+                outer_shell: Color32::from_rgb(0x0B, 0x0B, 0x0C),
+                card: Color32::from_rgb(0x14, 0x14, 0x16),
+                input_ground: Color32::from_rgb(0x07, 0x07, 0x08),
+                hover: Color32::from_rgb(0x1C, 0x1C, 0x1F),
+                rule: Color32::from_rgb(0x20, 0x20, 0x23),
+                rule_strong: Color32::from_rgb(0x34, 0x34, 0x38),
+                frame: Color32::from_rgb(0x2A, 0x2A, 0x2E),
+                ink: BRAND_INK,
+                ink_muted: Color32::from_rgb(0xA9, 0xAB, 0xB0),
+                action: EMERALD,
+                action_ink: Color32::WHITE,
+            },
             "graphite" => Self {
                 ground: Color32::from_rgb(0x0E, 0x10, 0x13),
                 outer_shell: Color32::from_rgb(0x14, 0x17, 0x1C),
@@ -208,6 +242,9 @@ pub fn class_bg_color(cls: &str) -> Color32 {
 
 /// Lifted number tint for readable figures on dark background
 pub fn class_number_color(cls: &str) -> Color32 {
+    if is_brand() {
+        return BRAND_INK;
+    }
     match cls {
         "A" => Color32::from_rgb(0x26, 0xD0, 0x7C),
         "B" => Color32::from_rgb(0x55, 0xD9, 0x34),
@@ -220,6 +257,9 @@ pub fn class_number_color(cls: &str) -> Color32 {
 }
 
 pub fn load_color(watts: f64) -> Color32 {
+    if is_brand() {
+        return EMERALD;
+    }
     class_bg_color(class_of(watts))
 }
 
@@ -229,6 +269,9 @@ pub fn number_color(watts: f64) -> Color32 {
 
 /// CPU/RAM percentage color in 15% steps (A..G)
 pub fn pct_color(pct: f64) -> Color32 {
+    if is_brand() {
+        return BRAND_SOFT;
+    }
     let idx = ((pct / 15.0).floor() as usize).min(6);
     let cls = ["A", "B", "C", "D", "E", "F", "G"][idx];
     class_number_color(cls)
@@ -243,6 +286,11 @@ pub fn draw_class_ring_badge(
     cls: &str,
     font_size: f32,
 ) {
+    if is_brand() {
+        painter.circle_stroke(center, radius, Stroke::new(1.6_f32, class_bg_color(cls)));
+        painter.text(center, egui::Align2::CENTER_CENTER, cls, egui::FontId::proportional(font_size), BRAND_INK);
+        return;
+    }
     let col = class_number_color(cls);
     // Soft ambient outer halo
     painter.circle_filled(center, radius + 1.5, col.gamma_multiply(0.10));
@@ -270,6 +318,14 @@ pub fn draw_class_arrow(
     text_color: Color32,
     font_size: f32,
 ) {
+    if is_brand() {
+        // Brand: a pill with the class colour only as its outline, the letter in white.
+        let pill = Rect::from_min_size(rect.min, Vec2::new(rect.height() + 6.0, rect.height()));
+        painter.rect(pill, Rounding::same(rect.height() * 0.5), Color32::TRANSPARENT, Stroke::new(1.5_f32, fill));
+        painter.text(pill.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(font_size), BRAND_INK);
+        let _ = (tip_width, text_color);
+        return;
+    }
     let left = rect.left();
     let right = rect.right();
     let top = rect.top();
@@ -313,7 +369,9 @@ pub fn draw_gradient_bar(painter: &egui::Painter, rect: Rect, top_col: Color32) 
 
 /// Draws a glowing status LED dot (emerald for local, sky-blue for LAN)
 pub fn draw_status_led(painter: &egui::Painter, center: Pos2, is_lan: bool) {
-    let col = if is_lan {
+    let col = if is_brand() {
+        if is_lan { BRAND_INK } else { EMERALD }
+    } else if is_lan {
         Color32::from_rgb(0x38, 0xBD, 0xF8)
     } else {
         Color32::from_rgb(0x26, 0xD0, 0x7C)
@@ -535,6 +593,7 @@ pub fn draw_legend_dot(painter: &egui::Painter, center: Pos2, col: Color32, fill
 pub fn theme_label(id: &str) -> &'static str {
     use crate::i18n::t;
     match id {
+        "brand" => "Strom-Widget",
         "label" => t("Energielabel (EU A-G)", "Energy label (EU A-G)"),
         "graphite" => t("Graphit", "Graphite"),
         "mica" => "Windows 11 Mica",
@@ -547,4 +606,61 @@ pub fn theme_label(id: &str) -> &'static str {
         "receipt" => t("Kassenbon", "Receipt"),
         _ => "Theme",
     }
+}
+
+/// Arc as a polyline: `start` and `sweep` in radians, clockwise on screen, 0 = to the right.
+fn arc_points(center: Pos2, radius: f32, start: f32, sweep: f32) -> Vec<Pos2> {
+    let steps = ((sweep.abs() * radius / 2.0).ceil() as usize).clamp(8, 96);
+    (0..=steps)
+        .map(|i| {
+            let a = start + sweep * (i as f32 / steps as f32);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect()
+}
+
+/// The three-phase mark (assets/icon.svg): an ink disc, the emerald ring as its outer edge and
+/// three white arcs, each two thirds of a circle, turned 120 degrees against each other.
+/// `turn` rotates the arcs (radians); below 24 pixels the small cut with two arcs is drawn.
+pub fn draw_three_phase(painter: &egui::Painter, center: Pos2, size: f32, turn: f32) {
+    let k = size / 256.0;
+    // The small cut is for small physical sizes; at 2x zoom 18 points are 36 pixels.
+    let small = size * painter.ctx().pixels_per_point() < 24.0;
+    painter.circle_filled(center, 122.0 * k, Color32::from_rgb(0x0B, 0x0B, 0x0C));
+    let (ring_r, ring_w) = if small { (110.0, 24.0) } else { (114.0, 16.0) };
+    painter.circle_stroke(center, ring_r * k, Stroke::new(ring_w * k, EMERALD));
+    let tau = std::f32::consts::TAU;
+    let arcs: &[(f32, f32)] = if small { &[(36.0, 0.0), (76.0, 0.5)] } else { &[(34.0, 0.0), (60.0, 1.0 / 3.0), (86.0, 2.0 / 3.0)] };
+    let stroke_w = if small { 26.0 } else { 15.0 } * k;
+    for &(r, offset) in arcs {
+        let pts = arc_points(center, r * k, turn + offset * tau, tau * 2.0 / 3.0);
+        painter.add(Shape::line(pts.clone(), Stroke::new(stroke_w, Color32::WHITE)));
+        // Round caps.
+        for p in [pts[0], pts[pts.len() - 1]] {
+            painter.circle_filled(p, stroke_w * 0.5, Color32::WHITE);
+        }
+    }
+}
+
+/// A rounded bar segment with diagonal hatching: the brand way of showing an estimate.
+pub fn draw_hatched(painter: &egui::Painter, rect: Rect, base: Color32, line: Color32) {
+    painter.rect_filled(rect, Rounding::same(2.5), base);
+    let clip = painter.with_clip_rect(rect.shrink(0.5));
+    let stroke = Stroke::new(1.6_f32, line);
+    let h = rect.height();
+    let mut x = rect.left() - h;
+    while x < rect.right() + h {
+        clip.line_segment([Pos2::new(x, rect.bottom()), Pos2::new(x + h, rect.top())], stroke);
+        x += 4.5;
+    }
+}
+
+/// Download colour in network charts: emerald in the brand theme, sky blue otherwise.
+pub fn down_col() -> Color32 {
+    if is_brand() { EMERALD } else { Color32::from_rgb(0x5A, 0xA9, 0xFF) }
+}
+
+/// Upload colour in network charts: light grey in the brand theme, violet otherwise.
+pub fn up_col() -> Color32 {
+    if is_brand() { BRAND_SOFT } else { Color32::from_rgb(0xB4, 0x8C, 0xFF) }
 }

@@ -8,7 +8,7 @@ use crate::i18n::t;
 use crate::power::class_of;
 use crate::theme::{
     class_bg_color, draw_class_arrow, draw_close_icon, draw_gear_icon, draw_moon_icon,
-    draw_pin_icon, number_color, ThemePalette,
+    draw_pin_icon, draw_three_phase, number_color, ThemePalette,
 };
 use eframe::egui::{self, Color32, FontId, Margin, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
@@ -93,7 +93,8 @@ impl StromWidgetApp {
             });
     }
 
-    /// One line: watts, energy class, cost per hour and session, then pin and close.
+    /// Two lines. A title line with the turning three-phase mark, the session and the pin and
+    /// close buttons; under it the two figures of the same size: watts and cost per hour.
     fn render_expanded_header(
         &mut self,
         ui: &mut egui::Ui,
@@ -103,57 +104,22 @@ impl StromWidgetApp {
         let watts = self.reading.watts;
         let cls = class_of(watts);
         let num_col = number_color(watts);
-
         let avail_w = ui.available_width();
-        let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 42.0), Sense::hover());
-        let cy = hero_rect.center().y;
-        let mut x = hero_rect.left();
 
-        let w_galley = ui.painter().layout_no_wrap(
-            format!("{:.0}", watts),
-            FontId::proportional(34.0),
-            num_col,
-        );
-        let w_w = w_galley.size().x;
-        let w_h = w_galley.size().y;
-        ui.painter().galley(Pos2::new(x, cy - w_h * 0.5), w_galley, num_col);
-        x += w_w + 3.0;
-
-        let u_galley = ui.painter().layout_no_wrap("W".to_string(), FontId::proportional(14.0), pal.ink_muted);
-        let u_h = u_galley.size().y;
-        ui.painter().galley(Pos2::new(x, cy + w_h * 0.5 - u_h - 4.0), u_galley.clone(), pal.ink_muted);
-        x += u_galley.size().x + 10.0;
-
-        // Energy class: the arrow alone; the A-G scale is in its tooltip.
-        let arrow_rect = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(30.0, 20.0));
-        draw_class_arrow(
-            ui.painter(),
-            arrow_rect,
-            7.0,
-            class_bg_color(cls),
-            cls,
-            Color32::from_rgb(0x07, 0x09, 0x0C),
-            12.0,
-        );
-        ui.interact(arrow_rect, egui::Id::new("hdr_class"), Sense::hover()).on_hover_text(t(
-            "EU-Energieklasse nach Leistung\nA unter 150 W, je Klasse +100 W, G ab 650 W",
-            "EU energy class by power\nA below 150 W, +100 W per class, G from 650 W",
-        ));
-        x += 30.0 + 12.0;
-
-        let ct_per_h = (watts / 1000.0) * self.settings.price_ct;
+        // Title line.
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(avail_w, 30.0), Sense::hover());
+        let cy = bar.center().y;
+        // The mark turns faster the more the PC draws: one turn in about 20 s at idle, about
+        // one in 4 s at 600 W. Only while the panel is open, so it costs nothing collapsed.
+        let speed = 0.3 + (watts.max(0.0) as f32 / 600.0) * 1.3;
+        let turn = (ctx.input(|i| i.time) as f32 * speed) % std::f32::consts::TAU;
+        draw_three_phase(ui.painter(), Pos2::new(bar.left() + 9.0, cy), 18.0, turn);
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
         ui.painter().text(
-            Pos2::new(x, cy - 7.5),
-            egui::Align2::LEFT_CENTER,
-            format!("{}/h", fmt_money_ct(ct_per_h)),
-            FontId::proportional(14.0),
-            pal.ink,
-        );
-        ui.painter().text(
-            Pos2::new(x, cy + 8.5),
+            Pos2::new(bar.left() + 26.0, cy),
             egui::Align2::LEFT_CENTER,
             tr!(
-                "Session {} \u{00b7} {}", "Session {} \u{00b7} {}",
+                "Live \u{00b7} Session {} \u{00b7} {}", "Live \u{00b7} session {} \u{00b7} {}",
                 fmt_euro(self.session_mgr.s.cost),
                 fmt_dur(self.session_mgr.dur_s())
             ),
@@ -162,7 +128,7 @@ impl StromWidgetApp {
         );
 
         let btn = 28.0;
-        let close_rect = Rect::from_min_size(Pos2::new(hero_rect.right() - btn, cy - btn * 0.5), Vec2::splat(btn));
+        let close_rect = Rect::from_min_size(Pos2::new(bar.right() - btn, cy - btn * 0.5), Vec2::splat(btn));
         let close_resp = icon_button(ui, close_rect, "hdr_close_btn", pal, false);
         draw_close_icon(
             ui.painter(),
@@ -191,6 +157,61 @@ impl StromWidgetApp {
             self.settings.save();
             self.sync_window_geometry(ctx, true);
         }
+
+        ui.add_space(8.0);
+
+        // The two figures, side by side and the same size: watts and money.
+        let (row, _) = ui.allocate_exact_size(Vec2::new(avail_w, 52.0), Sense::hover());
+        let half = row.width() * 0.5;
+        let label_y = row.top() + 7.0;
+        let value_bottom = row.bottom() - 2.0;
+        let ct_per_h = (watts / 1000.0) * self.settings.price_ct;
+
+        let figure = |ui: &egui::Ui, x: f32, label: &str, value: String, unit: &str, col: Color32| -> f32 {
+            let label_rect = ui.painter().text(
+                Pos2::new(x, label_y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                pal.ink_muted,
+            );
+            let v = ui.painter().layout_no_wrap(value, FontId::proportional(32.0), col);
+            let vs = v.size();
+            ui.painter().galley(Pos2::new(x, value_bottom - vs.y), v, col);
+            ui.painter().text(
+                Pos2::new(x + vs.x + 4.0, value_bottom - 7.0),
+                egui::Align2::LEFT_BOTTOM,
+                unit,
+                FontId::proportional(13.0),
+                pal.ink_muted,
+            );
+            label_rect.width()
+        };
+
+        let lw = figure(ui, row.left(), t("Leistung jetzt", "Power now"), format!("{:.0}", watts), "W", num_col);
+        // Energy class next to the label; the A-G scale is in its tooltip.
+        let arrow_rect = Rect::from_min_size(Pos2::new(row.left() + lw + 8.0, label_y - 8.0), Vec2::new(26.0, 16.0));
+        draw_class_arrow(
+            ui.painter(),
+            arrow_rect,
+            6.0,
+            class_bg_color(cls),
+            cls,
+            Color32::from_rgb(0x07, 0x09, 0x0C),
+            10.5,
+        );
+        ui.interact(arrow_rect, egui::Id::new("hdr_class"), Sense::hover()).on_hover_text(t(
+            "EU-Energieklasse nach Leistung\nA unter 150 W, je Klasse +100 W, G ab 650 W",
+            "EU energy class by power\nA below 150 W, +100 W per class, G from 650 W",
+        ));
+
+        // "8.2 ct" becomes the number and "ct/h", like the watts and "W".
+        let money = fmt_money_ct(ct_per_h);
+        let (num, unit) = match money.rsplit_once(' ') {
+            Some((n, u)) => (n.to_string(), format!("{}/h", u)),
+            None => (money.clone(), "/h".to_string()),
+        };
+        figure(ui, row.left() + half, t("Kosten jetzt", "Costs right now"), num, &unit, pal.ink);
     }
 
     /// Tab line with an underline under the open tab; settings as a gear on the right.

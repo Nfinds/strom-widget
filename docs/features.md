@@ -18,8 +18,9 @@ The Now tab splits that number into processor, graphics card, rest of the system
 loss and monitors. Each line says whether it is **measured** or **estimated**, so you always know
 how much of the total is a guess.
 
-The badge next to the watts is the EU energy label. Below 150 W you are in class A, and every
-further 100 W moves you one class towards G.
+The ring next to "Power now" is the EU energy class. Below 150 W you are in class A, and every
+further 100 W moves you one class towards G. The three-phase mark in the title line turns faster
+the more the PC draws.
 
 Under the breakdown you get the session totals: start time, duration, kWh, average, peak and cost
 so far. Above it is a chart for the last 15 minutes, the last hour or the whole session.
@@ -105,6 +106,8 @@ You also choose how it looks and where it sits:
 - **Place.** In the taskbar of your main or second screen, or in a corner (top right, top centre,
   bottom right). Drag the strip sideways along the taskbar, or move it in 10 px steps.
 - **English or German, euro or dollar.** On first start both follow your Windows settings.
+- **Colour scheme.** Black, emerald and white by default; the colourful EU energy label and
+  eight other schemes are one click away.
 - Two sizes, opacity when collapsed, always on top, start with Windows (current user, no admin
   rights).
 

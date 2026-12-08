@@ -60,7 +60,14 @@ pub struct Settings {
     /// Which taskbar the strip docks into: "secondary" (second screen) or "primary".
     #[serde(default = "default_taskbar_display")]
     pub taskbar_display: String,
+    /// Design generation the settings were last saved with; older files on the old default
+    /// theme ("label") move to the brand theme once.
+    #[serde(default)]
+    pub design_v: u32,
 }
+
+/// Version 3 is the black, emerald and white brand design (2.2).
+pub const DESIGN_V: u32 = 3;
 
 fn default_currency() -> String {
     crate::i18n::system_default_currency().to_string()
@@ -98,7 +105,8 @@ impl Default for Settings {
             placement: "taskbar".to_string(),
             autostart: false,
             opacity: 100,
-            theme: "label".to_string(),
+            theme: "brand".to_string(),
+            design_v: DESIGN_V,
             sys_addon: true,
             strip_sys: false,
             monthly_budget: 0.0,
@@ -210,6 +218,10 @@ impl Settings {
                     }
                     if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
                         s.theme = v.to_string();
+                    }
+                    let saved_v = obj.get("designV").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    if saved_v < DESIGN_V && s.theme == "label" {
+                        s.theme = "brand".to_string();
                     }
                     if let Some(v) = obj.get("sysAddon").and_then(|x| x.as_bool()) {
                         s.sys_addon = v;
