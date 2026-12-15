@@ -153,7 +153,7 @@ impl StromWidgetApp {
             .clicked()
         {
             self.settings.pinned = !self.settings.pinned;
-            self.settings.save();
+            self.save_settings_now();
             self.sync_window_geometry(ctx, true);
         }
 
@@ -280,6 +280,9 @@ impl StromWidgetApp {
             }
 
             if resp.clicked() {
+                if self.active_tab == ActiveTab::Settings && tab_id != ActiveTab::Settings {
+                    self.flush_settings_if_dirty(true);
+                }
                 if self.active_tab == ActiveTab::Summary && tab_id != ActiveTab::Summary {
                     self.frozen_chart = None;
                     self.summary_fresh = false;
@@ -383,8 +386,9 @@ impl StromWidgetApp {
             if quit_resp.hovered() { pal.ink } else { pal.ink_muted },
         );
         if quit_resp.clicked() {
+            self.flush_settings_if_dirty(true);
             self.session_mgr.end_on_quit();
-            std::process::exit(0);
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
         }
     }
 }

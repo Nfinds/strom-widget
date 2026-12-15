@@ -1,27 +1,50 @@
 // Native Windows Hardware Sensors + System Add-on (Ports, OAuth-Safe Web UI Discovery, RAM, Network).
 // Zero PowerShell subprocesses, zero nvidia-smi loops, zero unsolicited background port probes.
 
-use crate::power::{RawSensorSample, TopProcSample};
+use crate::power::{BatteryInfo, CpuSource, GpuSource, RawSensorSample, TopProcSample};
 use crate::procs::ProcTable;
 use nvml_wrapper::Nvml;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{MemoryRefreshKind, Networks, System};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
     MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_CSTATUS_NEW_DATA,
+    PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_MORE_DATA,
+};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, BATTERY_CHARGING, BATTERY_DISCHARGING, BATTERY_STATUS,
+    BATTERY_TAG_INVALID, BATTERY_UNKNOWN_RATE, BATTERY_WAIT_STATUS, GUID_DEVICE_BATTERY,
+    IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -134,8 +157,53 @@ const HIDDEN_SYSTEM_PROCS: &[&str] = &[
     "svchost", "lsass", "wininit", "services", "spoolsv", "system",
 ];
 
+/// Background OS processes excluded from user-facing CPU/RAM attribution lists (static, zero alloc).
+const SKIP_PROC_NAMES: &[&str] = &[
+    "Idle",
+    "System",
+    "_Total",
+    "Memory Compression",
+    "Registry",
+    "svchost",
+    "csrss",
+    "smss",
+    "wininit",
+    "services",
+    "lsass",
+];
+
+/// Interval between `Nvml::init()` retry attempts if NVIDIA NVML was unavailable at startup or lost.
+const NVML_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// Collapsed full process-table sampling cadence (~5 ticks * 1.8 s = ~9 s).
+const COLLAPSED_PROC_TICKS: u64 = 5;
+/// Power jump threshold (W) that triggers immediate process sampling while collapsed for spike attribution.
+const POWER_JUMP_PROC_W: f64 = 40.0;
+/// Maximum PDH wildcard array buffer size (16 MiB safety cap).
+const MAX_PDH_ARRAY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Unique socket identity: `(pid, process_create_time, local_port)` so recycled PIDs never inherit cache entries.
 type PortKey = (u32, u64, u16);
+
+mod arc_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<T, S>(v: &Arc<Vec<T>>, s: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize,
+        S: Serializer,
+    {
+        v.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, T, D>(d: D) -> Result<Arc<Vec<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Vec::<T>::deserialize(d).map(Arc::new)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PortScanOpts {
@@ -145,6 +213,10 @@ pub struct PortScanOpts {
     pub auto_probe_web_uis: bool,
     /// One-shot manual trigger from the System tab "Scan Web UIs" button.
     pub scan_web_requested: bool,
+    /// Whether the flyout is currently expanded.
+    pub expanded: bool,
+    /// Whether the collapsed strip displays CPU/RAM/network columns.
+    pub strip_shows_sys: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,9 +258,12 @@ pub struct SysMonView {
     /// Name of the network interface with the most traffic right now.
     #[serde(default)]
     pub net_if: String,
-    pub top: Vec<RamGroup>,
-    pub web: Vec<WebServiceInfo>,
-    pub all_ports: Vec<ListeningPortEntry>,
+    #[serde(default, with = "arc_vec")]
+    pub top: Arc<Vec<RamGroup>>,
+    #[serde(default, with = "arc_vec")]
+    pub web: Arc<Vec<WebServiceInfo>>,
+    #[serde(default, with = "arc_vec")]
+    pub all_ports: Arc<Vec<ListeningPortEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,13 +365,33 @@ impl ProbePool {
 
 pub struct HardwareSampler {
     sys: System,
+    num_cores: f64,
     /// Processes come from one system call instead of sysinfo (see procs.rs).
     procs: ProcTable,
     networks: Networks,
     nvml: Option<Nvml>,
+    last_nvml_retry: Instant,
     pdh_query: isize,
-    rapl_counter: Option<isize>,
+    /// Wildcard `\Energy Meter(*)\Power` for multi-socket EMI RAPL.
+    energy_meter_counter: Option<isize>,
+    /// Fallback `\Power Meter(_Total)\Power` for ACPI 4.0 power meters.
+    power_meter_counter: Option<isize>,
+    /// `\Processor Information(_Total)\% Processor Utility`.
     util_counter: Option<isize>,
+    /// Non-NVIDIA universal GPU utilization `\GPU Engine(*)\Utilization Percentage` (opened only when NVML absent).
+    gpu_engine_counter: Option<isize>,
+    /// Reusable 8-byte aligned buffer for `PdhGetFormattedCounterArrayW`.
+    pdh_array_buf: Vec<u64>,
+    /// Reusable maps to eliminate per-tick heap churn.
+    cpu_by_name: HashMap<String, f64>,
+    mem_by_name: HashMap<String, (usize, u64)>,
+    pid_to_meta: HashMap<u32, (String, u64)>,
+    cached_top_procs: Vec<TopProcSample>,
+    cached_fg_hwnd: isize,
+    cached_fg_name: Option<String>,
+    last_hw_w: f64,
+    /// Cached battery device interface paths (unused/empty on desktops).
+    battery_paths: Vec<Vec<u16>>,
     last_net_time: Instant,
     tick_count: u64,
     /// Whether the previous tick had the System tab open (scan at once when it opens).
@@ -313,28 +408,41 @@ pub struct HardwareSampler {
 
 impl HardwareSampler {
     pub fn new(wake: Option<Arc<Condvar>>) -> Self {
-        // sysinfo only for CPU load, core count and total memory; processes come from ProcTable.
+        // sysinfo only for core count, total memory, and fallback CPU utilization if PDH is absent.
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+        let num_cores = sys.cpus().len().max(1) as f64;
         let networks = Networks::new_with_refreshed_list();
         let nvml = Nvml::init().ok();
 
         let mut pdh_query: isize = 0;
-        let mut rapl_counter: Option<isize> = None;
+        let mut energy_meter_counter: Option<isize> = None;
+        let mut power_meter_counter: Option<isize> = None;
         let mut util_counter: Option<isize> = None;
+        let mut gpu_engine_counter: Option<isize> = None;
 
         unsafe {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut pdh_query) == 0 {
-                let mut c_rapl: isize = 0;
+                let mut c_energy: isize = 0;
                 if PdhAddEnglishCounterW(
                     pdh_query,
-                    w!("\\Energy Meter(rapl_package0_pkg)\\Power"),
+                    w!("\\Energy Meter(*)\\Power"),
                     0,
-                    &mut c_rapl,
+                    &mut c_energy,
                 ) == 0
                 {
-                    rapl_counter = Some(c_rapl);
+                    energy_meter_counter = Some(c_energy);
+                }
+                let mut c_pmeter: isize = 0;
+                if PdhAddEnglishCounterW(
+                    pdh_query,
+                    w!("\\Power Meter(_Total)\\Power"),
+                    0,
+                    &mut c_pmeter,
+                ) == 0
+                {
+                    power_meter_counter = Some(c_pmeter);
                 }
                 let mut c_util: isize = 0;
                 if PdhAddEnglishCounterW(
@@ -346,7 +454,25 @@ impl HardwareSampler {
                 {
                     util_counter = Some(c_util);
                 }
-                if rapl_counter.is_some() || util_counter.is_some() {
+                // Only add GPU Engine wildcard when NVML is absent (prevents iGPU overhead/double-counting
+                // on desktops with a discrete NVIDIA GPU).
+                if nvml.is_none() {
+                    let mut c_gpu: isize = 0;
+                    if PdhAddEnglishCounterW(
+                        pdh_query,
+                        w!("\\GPU Engine(*)\\Utilization Percentage"),
+                        0,
+                        &mut c_gpu,
+                    ) == 0
+                    {
+                        gpu_engine_counter = Some(c_gpu);
+                    }
+                }
+                if energy_meter_counter.is_some()
+                    || power_meter_counter.is_some()
+                    || util_counter.is_some()
+                    || gpu_engine_counter.is_some()
+                {
                     let _ = PdhCollectQueryData(pdh_query);
                 } else {
                     let _ = PdhCloseQuery(pdh_query);
@@ -365,12 +491,25 @@ impl HardwareSampler {
 
         Self {
             sys,
+            num_cores,
             procs: ProcTable::new(),
             networks,
             nvml,
+            last_nvml_retry: Instant::now(),
             pdh_query,
-            rapl_counter,
+            energy_meter_counter,
+            power_meter_counter,
             util_counter,
+            gpu_engine_counter,
+            pdh_array_buf: Vec::new(),
+            cpu_by_name: HashMap::with_capacity(64),
+            mem_by_name: HashMap::with_capacity(128),
+            pid_to_meta: HashMap::with_capacity(512),
+            cached_top_procs: Vec::new(),
+            cached_fg_hwnd: 0,
+            cached_fg_name: None,
+            last_hw_w: 0.0,
+            battery_paths: Vec::new(),
             last_net_time: Instant::now(),
             tick_count: 0,
             ports_were_wanted: false,
@@ -383,33 +522,74 @@ impl HardwareSampler {
         }
     }
 
-    /// One measurement. Port enumeration runs ONLY while the System tab is open (never collapsed);
-    /// active HTTP probing runs ONLY on explicit manual trigger or opt-in `auto_probe_web_uis`.
-    pub fn sample(&mut self, sys_addon: bool, port_opts: PortScanOpts) -> RawSensorSample {
-        // 1. CPU load and memory; the processes follow in step 4
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+    fn ensure_gpu_engine_counter(&mut self) {
+        if self.gpu_engine_counter.is_some() {
+            return;
+        }
+        unsafe {
+            if self.pdh_query == 0 && PdhOpenQueryW(PCWSTR::null(), 0, &mut self.pdh_query) != 0 {
+                self.pdh_query = 0;
+                return;
+            }
+            let mut c_gpu: isize = 0;
+            if PdhAddEnglishCounterW(
+                self.pdh_query,
+                w!("\\GPU Engine(*)\\Utilization Percentage"),
+                0,
+                &mut c_gpu,
+            ) == 0
+            {
+                self.gpu_engine_counter = Some(c_gpu);
+                let _ = PdhCollectQueryData(self.pdh_query);
+            }
+        }
+    }
 
-        // 2. Query PDH (RAPL Power in mW -> W, and Processor Utility %)
+    /// One measurement. Port enumeration runs ONLY while expanded and viewing the System tab
+    /// (zero port scans while collapsed); active HTTP probing runs ONLY on explicit manual
+    /// trigger or opt-in `auto_probe_web_uis` while the System tab is open.
+    pub fn sample(&mut self, sys_addon: bool, port_opts: PortScanOpts) -> RawSensorSample {
+        // 1. Query PDH (multi-socket EMI RAPL, Power Meter fallback, Processor Utility %)
         let mut cpu_w: Option<f64> = None;
+        let mut cpu_source = CpuSource::Estimated;
         let mut pdh_util: Option<f64> = None;
+        let mut pdh_collected = false;
 
         if self.pdh_query != 0 {
             unsafe {
                 if PdhCollectQueryData(self.pdh_query) == 0 {
-                    if let Some(c_rapl) = self.rapl_counter {
-                        let mut val = PDH_FMT_COUNTERVALUE::default();
-                        if PdhGetFormattedCounterValue(c_rapl, PDH_FMT_DOUBLE, None, &mut val) == 0
-                        {
-                            let mw = val.Anonymous.doubleValue;
-                            if mw > 0.1 && mw < 500_000.0 {
-                                cpu_w = Some((mw / 1000.0 * 100.0).round() / 100.0);
+                    pdh_collected = true;
+                    // Tier 1 & Tier 2: Wildcard `\Energy Meter(*)\Power` (sums RAPL_Package*_PKG,
+                    // falls back to *_PP0 / *_CORE, explicitly ignores _Total).
+                    if let Some(c_energy) = self.energy_meter_counter {
+                        let items = read_pdh_double_array(c_energy, &mut self.pdh_array_buf);
+                        if let Some((w, src)) = select_rapl_cpu_power(&items) {
+                            cpu_w = Some(w);
+                            cpu_source = src;
+                        }
+                    }
+                    // Tier 3: `\Power Meter(_Total)\Power` fallback (OEM laptops / ACPI 4.0 meters).
+                    if cpu_w.is_none() {
+                        if let Some(c_pm) = self.power_meter_counter {
+                            let mut val = PDH_FMT_COUNTERVALUE::default();
+                            if PdhGetFormattedCounterValue(c_pm, PDH_FMT_DOUBLE, None, &mut val)
+                                == 0
+                                && (val.CStatus == PDH_CSTATUS_VALID_DATA
+                                    || val.CStatus == PDH_CSTATUS_NEW_DATA)
+                            {
+                                let mw = val.Anonymous.doubleValue;
+                                if mw.is_finite() && mw > 0.1 && mw < 1_000_000.0 {
+                                    cpu_w = Some((mw / 1000.0 * 100.0).round() / 100.0);
+                                    cpu_source = CpuSource::PowerMeter;
+                                }
                             }
                         }
                     }
                     if let Some(c_util) = self.util_counter {
                         let mut val = PDH_FMT_COUNTERVALUE::default();
                         if PdhGetFormattedCounterValue(c_util, PDH_FMT_DOUBLE, None, &mut val) == 0
+                            && (val.CStatus == PDH_CSTATUS_VALID_DATA
+                                || val.CStatus == PDH_CSTATUS_NEW_DATA)
                         {
                             let u = val.Anonymous.doubleValue;
                             if u >= 0.0 && u.is_finite() {
@@ -421,106 +601,176 @@ impl HardwareSampler {
             }
         }
 
-        let sys_cpu_util = self.sys.global_cpu_usage() as f64;
-        let util = pdh_util.unwrap_or(sys_cpu_util).clamp(0.0, 100.0);
+        // Only refresh sysinfo CPU usage when PDH `% Processor Utility` failed.
+        let util = match pdh_util {
+            Some(u) => u.clamp(0.0, 100.0),
+            None => {
+                self.sys.refresh_cpu_usage();
+                (self.sys.global_cpu_usage() as f64).clamp(0.0, 100.0)
+            }
+        };
 
-        // 3. Query GPU via NVML
+        // Only refresh memory when System add-on needs it (expanded panel or strip displays sys).
+        let need_mem = sys_addon && (port_opts.expanded || port_opts.strip_shows_sys);
+        if need_mem {
+            self.sys
+                .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+        }
+
+        // 2. Query GPU: Multi-GPU NVIDIA NVML (with 60 s recovery) -> fallback PDH GPU Engine
+        if self.nvml.is_none() && self.last_nvml_retry.elapsed() >= NVML_RETRY_INTERVAL {
+            self.last_nvml_retry = Instant::now();
+            self.nvml = Nvml::init().ok();
+        }
+
         let mut gpu_w: Option<f64> = None;
         let mut gpu_util: Option<f64> = None;
         let mut gpu_temp: Option<f64> = None;
-        let nv_available = self.nvml.is_some();
+        let mut gpu_source = GpuSource::IdleOnly;
+        let mut nvml_lost = false;
 
         if let Some(ref nvml) = self.nvml {
-            if let Ok(dev) = nvml.device_by_index(0) {
-                if let Ok(mw) = dev.power_usage() {
-                    gpu_w = Some((mw as f64) / 1000.0);
+            match nvml.device_count() {
+                Ok(count) if count > 0 => {
+                    let mut sum_w = 0.0;
+                    let mut any_w = false;
+                    let mut max_util: Option<f64> = None;
+                    let mut max_temp: Option<f64> = None;
+                    let mut any_ok = false;
+
+                    for idx in 0..count {
+                        if let Ok(dev) = nvml.device_by_index(idx) {
+                            if let Ok(mw) = dev.power_usage() {
+                                sum_w += (mw as f64) / 1000.0;
+                                any_w = true;
+                                any_ok = true;
+                            }
+                            if let Ok(rates) = dev.utilization_rates() {
+                                let u = rates.gpu as f64;
+                                max_util = Some(max_util.map_or(u, |m| m.max(u)));
+                                any_ok = true;
+                            }
+                            if let Ok(temp) = dev.temperature(
+                                nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu,
+                            ) {
+                                let t = temp as f64;
+                                max_temp = Some(max_temp.map_or(t, |m| m.max(t)));
+                                any_ok = true;
+                            }
+                        }
+                    }
+
+                    if any_ok {
+                        if any_w {
+                            gpu_w = Some((sum_w * 100.0).round() / 100.0);
+                        }
+                        gpu_util = max_util;
+                        gpu_temp = max_temp;
+                        gpu_source = GpuSource::Nvml;
+                        // Release PDH GPU Engine wildcard if it had been opened while NVML was absent.
+                        if let Some(c_gpu) = self.gpu_engine_counter.take() {
+                            unsafe {
+                                let _ = PdhRemoveCounter(c_gpu);
+                            }
+                        }
+                    } else {
+                        nvml_lost = true;
+                    }
                 }
-                if let Ok(rates) = dev.utilization_rates() {
-                    gpu_util = Some(rates.gpu as f64);
+                _ => {
+                    nvml_lost = true;
                 }
-                if let Ok(temp) =
-                    dev.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
-                {
-                    gpu_temp = Some(temp as f64);
+            }
+        }
+        if nvml_lost {
+            self.nvml = None;
+            self.last_nvml_retry = Instant::now();
+        }
+
+        // Non-NVIDIA fallback: ONLY query PDH `\GPU Engine(*)\Utilization Percentage` when NVML
+        // is NOT active. This guarantees an integrated APU on a desktop with CPU RAPL PKG +
+        // discrete NVIDIA GPU is never double-counted (and saves PDH overhead on NVIDIA rigs).
+        if gpu_source != GpuSource::Nvml {
+            self.ensure_gpu_engine_counter();
+            if pdh_collected {
+                if let Some(c_gpu) = self.gpu_engine_counter {
+                    let items = unsafe { read_pdh_double_array(c_gpu, &mut self.pdh_array_buf) };
+                    if let Some(u) = aggregate_pdh_gpu_engine(&items) {
+                        gpu_util = Some((u * 10.0).round() / 10.0);
+                        gpu_source = GpuSource::PdhEstimated;
+                    }
                 }
             }
         }
 
-        // 4. Aggregate processes by name for CPU & RAM
-        let num_cores = self.sys.cpus().len().max(1) as f64;
-        let skip_names: HashSet<&str> = [
-            "Idle",
-            "System",
-            "_Total",
-            "Memory Compression",
-            "Registry",
-            "svchost",
-            "csrss",
-            "smss",
-            "wininit",
-            "services",
-            "lsass",
-        ]
-        .into_iter()
-        .collect();
+        // 3. Laptop / UPS Battery Sensor (zero overhead on desktops via BatteryFlag & 128)
+        let battery = self.poll_battery();
 
-        let mut cpu_by_name: HashMap<String, f64> = HashMap::new();
-        let mut mem_by_name: HashMap<String, (usize, u64)> = HashMap::new();
-        let mut pid_to_meta: HashMap<u32, (String, u64)> = HashMap::new();
+        // 4. Process attribution & collapsed-mode gating
+        // Estimate instantaneous hardware wattage (with util fallback on non-RAPL/non-NVML PCs)
+        // so sudden >40 W jumps while collapsed immediately trigger full process attribution.
+        let approx_hw_w = cpu_w.unwrap_or(util * 1.2)
+            + gpu_w.unwrap_or(gpu_util.unwrap_or(0.0) * 2.0);
+        let power_jump =
+            self.tick_count > 0 && (approx_hw_w - self.last_hw_w).abs() > POWER_JUMP_PROC_W;
+        self.last_hw_w = approx_hw_w;
 
-        for proc_info in self.procs.sample() {
-            if proc_info.name.is_empty() {
-                continue; // the idle process
+        let system_tab_open = port_opts.expanded && port_opts.ports_wanted;
+        let run_full_procs = port_opts.expanded
+            || self.tick_count == 0
+            || self.tick_count.is_multiple_of(COLLAPSED_PROC_TICKS)
+            || power_jump
+            || (port_opts.expanded && port_opts.scan_web_requested);
+
+        let top_vec = if run_full_procs {
+            self.cpu_by_name.clear();
+            self.pid_to_meta.clear();
+            if system_tab_open {
+                self.mem_by_name.clear();
             }
-            let raw_name = proc_info.name;
-            let clean_name = raw_name
-                .strip_suffix(".exe")
-                .or_else(|| raw_name.strip_suffix(".EXE"))
-                .unwrap_or(&raw_name)
-                .to_string();
-            pid_to_meta.insert(proc_info.pid, (clean_name.clone(), proc_info.create_time));
 
-            if skip_names.contains(clean_name.as_str()) {
-                continue;
-            }
-            let c = proc_info.cpu / num_cores;
-            if c > 0.05 {
-                *cpu_by_name.entry(clean_name.clone()).or_insert(0.0) += c;
-            }
-            let m = proc_info.mem;
-            if m > 0 {
-                let entry = mem_by_name.entry(clean_name).or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 += m;
-            }
-        }
+            for proc_info in self.procs.sample() {
+                if proc_info.name.is_empty() {
+                    continue; // idle process
+                }
+                let raw_name = proc_info.name;
+                let clean_name = strip_exe_suffix(&raw_name).to_string();
+                self.pid_to_meta
+                    .insert(proc_info.pid, (clean_name.clone(), proc_info.create_time));
 
-        let mut top_vec: Vec<TopProcSample> = cpu_by_name
-            .iter()
-            .filter(|(_, &v)| v > 0.2)
-            .map(|(k, &v)| TopProcSample {
-                n: k.clone(),
-                c: (v * 10.0).round() / 10.0,
-            })
-            .collect();
-        top_vec.sort_by(|a, b| b.c.partial_cmp(&a.c).unwrap_or(std::cmp::Ordering::Equal));
-        top_vec.truncate(4);
-
-        // 5. Foreground window process
-        let fg = unsafe {
-            let hwnd: HWND = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                None
-            } else {
-                let mut fpid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut fpid));
-                if fpid != 0 {
-                    pid_to_meta.get(&fpid).map(|(name, _)| name.clone())
-                } else {
-                    None
+                if is_skip_proc(&clean_name) {
+                    continue;
+                }
+                let c = proc_info.cpu / self.num_cores;
+                if c > 0.05 {
+                    *self.cpu_by_name.entry(clean_name.clone()).or_insert(0.0) += c;
+                }
+                if system_tab_open && proc_info.mem > 0 {
+                    let entry = self.mem_by_name.entry(clean_name).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += proc_info.mem;
                 }
             }
+
+            let mut top: Vec<TopProcSample> = self
+                .cpu_by_name
+                .iter()
+                .filter(|(_, &v)| v > 0.2)
+                .map(|(k, &v)| TopProcSample {
+                    n: k.clone(),
+                    c: (v * 10.0).round() / 10.0,
+                })
+                .collect();
+            top.sort_by(|a, b| b.c.partial_cmp(&a.c).unwrap_or(std::cmp::Ordering::Equal));
+            top.truncate(4);
+            self.cached_top_procs = top.clone();
+            top
+        } else {
+            self.cached_top_procs.clone()
         };
+
+        // 5. Foreground window process (1-syscall lookup cached by HWND)
+        let fg = self.lookup_foreground_process();
 
         // 6. System Add-on (RAM, Network, OAuth-Safe Listening TCP Ports & Web UIs)
         if sys_addon {
@@ -551,24 +801,26 @@ impl HardwareSampler {
                 }
             }
 
-            let total_mem = self.sys.total_memory().max(1) as f64;
-            let used_mem = self.sys.used_memory() as f64;
-            let ram_pct = ((used_mem / total_mem) * 100.0).clamp(0.0, 100.0);
-
             self.last_sys_view.cpu = util;
-            self.last_sys_view.ram = ram_pct;
+            if need_mem {
+                let total_mem = self.sys.total_memory().max(1) as f64;
+                let used_mem = self.sys.used_memory() as f64;
+                self.last_sys_view.ram = ((used_mem / total_mem) * 100.0).clamp(0.0, 100.0);
+            }
             self.last_sys_view.down = best_down;
             self.last_sys_view.up = best_up;
 
-            // Every 2 ticks (~4s), update top RAM consumers
-            if self.tick_count.is_multiple_of(2) {
-                let mut ram_groups: Vec<RamGroup> = mem_by_name
-                    .into_iter()
-                    .map(|(n, (count, mem))| {
-                        let c = cpu_by_name.get(&n).copied().unwrap_or(0.0);
+            // Rebuild `sys_view.top` RAM groups ONLY while expanded & viewing the System tab.
+            let opened_system_now = system_tab_open && !self.ports_were_wanted;
+            if system_tab_open && (opened_system_now || self.tick_count.is_multiple_of(2)) {
+                let mut ram_groups: Vec<RamGroup> = self
+                    .mem_by_name
+                    .iter()
+                    .map(|(n, &(count, mem))| {
+                        let c = self.cpu_by_name.get(n).copied().unwrap_or(0.0);
                         RamGroup {
-                            title: friendly_process_title(&n),
-                            n,
+                            title: friendly_process_title(n),
+                            n: n.clone(),
                             count,
                             mem,
                             cpu: (c * 10.0).round() / 10.0,
@@ -577,7 +829,7 @@ impl HardwareSampler {
                     .collect();
                 ram_groups.sort_by_key(|g| std::cmp::Reverse(g.mem));
                 ram_groups.truncate(8);
-                self.last_sys_view.top = ram_groups;
+                self.last_sys_view.top = Arc::new(ram_groups);
             }
 
             // Stage 1 & Stage 2 port discovery: NEVER runs while collapsed!
@@ -585,25 +837,23 @@ impl HardwareSampler {
             // probe results arrive, or every ~7 s while the System tab stays open.
             let cur_gen = self.probe_results_gen.load(Ordering::Relaxed);
             let new_probe_results = cur_gen != self.last_seen_probe_gen;
-            if port_opts.ports_wanted || port_opts.scan_web_requested {
-                let opened_now = port_opts.ports_wanted && !self.ports_were_wanted;
-                if opened_now
+            if port_opts.expanded
+                && (port_opts.ports_wanted || port_opts.scan_web_requested)
+                && (opened_system_now
                     || port_opts.scan_web_requested
                     || new_probe_results
-                    || self.tick_count.is_multiple_of(PORT_SCAN_OPEN_TICKS)
-                {
-                    self.last_seen_probe_gen = cur_gen;
-                    self.refresh_ports_and_web(
-                        &pid_to_meta,
-                        port_opts.auto_probe_web_uis && port_opts.ports_wanted,
-                        port_opts.scan_web_requested,
-                    );
-                }
+                    || self.tick_count.is_multiple_of(PORT_SCAN_OPEN_TICKS))
+            {
+                self.last_seen_probe_gen = cur_gen;
+                self.refresh_ports_and_web(
+                    port_opts.auto_probe_web_uis && port_opts.ports_wanted,
+                    port_opts.scan_web_requested,
+                );
             }
         }
 
         self.tick_count += 1;
-        self.ports_were_wanted = port_opts.ports_wanted;
+        self.ports_were_wanted = system_tab_open;
 
         RawSensorSample {
             cpu_w,
@@ -611,19 +861,93 @@ impl HardwareSampler {
             gpu_w,
             gpu_util,
             gpu_temp,
-            rapl_available: self.rapl_counter.is_some(),
-            nv_available,
+            rapl_available: cpu_source != CpuSource::Estimated,
+            nv_available: gpu_source == GpuSource::Nvml,
+            cpu_source,
+            gpu_source,
+            battery,
+            active_monitor_count: None,
             top: top_vec,
             fg,
         }
     }
 
-    fn refresh_ports_and_web(
-        &mut self,
-        pid_to_meta: &HashMap<u32, (String, u64)>,
-        auto_probe: bool,
-        manual_scan: bool,
-    ) {
+    fn lookup_foreground_process(&mut self) -> Option<String> {
+        let hwnd: HWND = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            self.cached_fg_hwnd = 0;
+            self.cached_fg_name = None;
+            return None;
+        }
+        let hwnd_key = hwnd.0 as isize;
+        if hwnd_key == self.cached_fg_hwnd && self.cached_fg_name.is_some() {
+            return self.cached_fg_name.clone();
+        }
+        let mut fpid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut fpid));
+        }
+        if fpid == 0 {
+            self.cached_fg_hwnd = 0;
+            self.cached_fg_name = None;
+            return None;
+        }
+        let name = query_process_image_basename(fpid)
+            .or_else(|| self.pid_to_meta.get(&fpid).map(|(n, _)| n.clone()));
+        self.cached_fg_hwnd = hwnd_key;
+        self.cached_fg_name = name.clone();
+        name
+    }
+
+    fn poll_battery(&mut self) -> BatteryInfo {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut sps) }.is_err() {
+            return BatteryInfo::default();
+        }
+        // BatteryFlag bit 7 (128) = No system battery; 255 = unknown status. Zero overhead on desktops!
+        if (sps.BatteryFlag & 128) != 0 || sps.BatteryFlag == 255 {
+            self.battery_paths.clear();
+            return BatteryInfo::default();
+        }
+        let on_battery = sps.ACLineStatus == 0;
+        let percent = if sps.BatteryLifePercent <= 100 {
+            Some(sps.BatteryLifePercent)
+        } else {
+            None
+        };
+
+        if self.battery_paths.is_empty() || self.tick_count.is_multiple_of(30) {
+            self.battery_paths = enumerate_battery_device_paths();
+        }
+
+        let mut total_rate = 0.0;
+        let mut any_rate = false;
+        let mut need_refresh = false;
+        for path_wide in &self.battery_paths {
+            match query_battery_device_rate_w(path_wide, on_battery) {
+                BatteryQuery::Rate(w) => {
+                    total_rate += w;
+                    any_rate = true;
+                }
+                BatteryQuery::Unknown => {}
+                BatteryQuery::DeviceGone => {
+                    need_refresh = true;
+                }
+            }
+        }
+        if need_refresh {
+            self.battery_paths.clear();
+        }
+
+        BatteryInfo {
+            present: true,
+            on_battery,
+            percent,
+            rate_w: any_rate.then_some((total_rate * 100.0).round() / 100.0),
+        }
+    }
+
+    fn refresh_ports_and_web(&mut self, auto_probe: bool, manual_scan: bool) {
         // Stage 1: 100% passive IPv4 + IPv6 listener enumeration (zero network packets).
         let raw_listeners = get_listening_tcp_ports();
         let my_pid = std::process::id();
@@ -633,7 +957,8 @@ impl HardwareSampler {
             if pid <= 4 || pid == my_pid || HIDDEN_SYSTEM_PORTS.contains(&port) {
                 continue;
             }
-            let (pname, create_time) = pid_to_meta
+            let (pname, create_time) = self
+                .pid_to_meta
                 .get(&pid)
                 .cloned()
                 .unwrap_or_else(|| (format!("PID {}", pid), 0));
@@ -782,8 +1107,8 @@ impl HardwareSampler {
         });
         all_ports.sort_by(|a, b| b.is_web.cmp(&a.is_web).then_with(|| a.port.cmp(&b.port)));
 
-        self.last_sys_view.web = web_list;
-        self.last_sys_view.all_ports = all_ports;
+        self.last_sys_view.web = Arc::new(web_list);
+        self.last_sys_view.all_ports = Arc::new(all_ports);
     }
 }
 
@@ -794,6 +1119,439 @@ impl Drop for HardwareSampler {
                 let _ = PdhCloseQuery(self.pdh_query);
             }
         }
+    }
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name)
+}
+
+fn is_skip_proc(name: &str) -> bool {
+    SKIP_PROC_NAMES
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedDevInfo(HDEVINFO);
+impl Drop for OwnedDevInfo {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && self.0 .0 != 0 {
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+/// Resolves a single PID's executable basename in 1 Win32 syscall (`PROCESS_QUERY_LIMITED_INFORMATION`).
+fn query_process_image_basename(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let _guard = OwnedHandle(handle);
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len)
+            .ok()?;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let full = String::from_utf16_lossy(slice);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    let clean = strip_exe_suffix(base);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+/// Reads all formatted double items from a wildcard PDH counter using an 8-byte aligned reusable buffer.
+unsafe fn read_pdh_double_array(counter: isize, buf: &mut Vec<u64>) -> Vec<(String, f64)> {
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    let initial =
+        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None);
+    if initial != PDH_MORE_DATA || buf_size == 0 {
+        return Vec::new();
+    }
+
+    for _ in 0..3 {
+        let want_bytes = (buf_size as usize).min(MAX_PDH_ARRAY_BYTES);
+        let want_words = want_bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+        if buf.len() < want_words {
+            buf.resize(want_words, 0);
+        }
+        let mut cap_bytes =
+            u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+        item_count = 0;
+        let status = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut cap_bytes,
+            &mut item_count,
+            Some(buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()),
+        );
+        if status == PDH_MORE_DATA {
+            buf_size = cap_bytes;
+            if (buf_size as usize) > MAX_PDH_ARRAY_BYTES {
+                return Vec::new();
+            }
+            continue;
+        }
+        if status != 0 {
+            return Vec::new();
+        }
+
+        let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+        let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        if item_size == 0 {
+            return Vec::new();
+        }
+        let max_items = buf_bytes / item_size;
+        let count = (item_count as usize).min(max_items);
+        let buf_start = buf.as_ptr() as usize;
+        let Some(buf_end) = buf_start.checked_add(buf_bytes) else {
+            return Vec::new();
+        };
+
+        let items_ptr = buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let item = items_ptr.add(i).read();
+            let cstatus = item.FmtValue.CStatus;
+            if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+                continue;
+            }
+            let val = item.FmtValue.Anonymous.doubleValue;
+            if !val.is_finite() {
+                continue;
+            }
+            let name_ptr = item.szName.0 as usize;
+            if name_ptr < buf_start || name_ptr >= buf_end || !name_ptr.is_multiple_of(2) {
+                continue;
+            }
+            let max_u16 = (buf_end - name_ptr) / 2;
+            let raw_u16 = std::slice::from_raw_parts(item.szName.0 as *const u16, max_u16);
+            let nul_pos = raw_u16.iter().position(|&c| c == 0).unwrap_or(raw_u16.len());
+            if nul_pos == 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&raw_u16[..nul_pos]);
+            out.push((name, val));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn is_rapl_pkg_instance(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("_total") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    bytes.len() >= "rapl_package_pkg".len()
+        && bytes[..12].eq_ignore_ascii_case(b"rapl_package")
+        && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"_pkg")
+}
+
+fn is_rapl_core_instance(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("_total") || is_rapl_pkg_instance(name) {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"_pp0") {
+        return true;
+    }
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"_core") {
+        return true;
+    }
+    if let Some(pos) = find_ascii_ci(bytes, b"_core") {
+        let tail = &bytes[pos + 5..];
+        return !tail.is_empty() && tail.iter().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Multi-socket EMI RAPL selector over `\Energy Meter(*)\Power` instances (mW).
+/// - Tier 1: Sums all `RAPL_Package*_PKG` instances (`0.1 < mw < 1_000_000.0`).
+/// - Tier 2: Only if no PKG instance succeeded, sums `*_PP0` / `*_CORE` instances.
+/// - Explicitly ignores `_Total` (0 W on AMD Ryzen 7000) and NEVER adds `Core*` alongside `PKG`.
+pub(crate) fn select_rapl_cpu_power(items: &[(String, f64)]) -> Option<(f64, CpuSource)> {
+    let mut pkg_sum_mw = 0.0;
+    let mut pkg_count = 0usize;
+    let mut core_sum_mw = 0.0;
+    let mut core_count = 0usize;
+
+    for (name, mw) in items {
+        if name.eq_ignore_ascii_case("_total")
+            || !mw.is_finite()
+            || *mw <= 0.1
+            || *mw >= 1_000_000.0
+        {
+            continue;
+        }
+        if is_rapl_pkg_instance(name) {
+            pkg_sum_mw += *mw;
+            pkg_count += 1;
+        } else if is_rapl_core_instance(name) {
+            core_sum_mw += *mw;
+            core_count += 1;
+        }
+    }
+
+    if pkg_count > 0 && pkg_sum_mw > 0.1 {
+        let w = (pkg_sum_mw / 1000.0 * 100.0).round() / 100.0;
+        return Some((w, CpuSource::RaplPackage));
+    }
+    if core_count > 0 && core_sum_mw > 0.1 {
+        let w = (core_sum_mw / 1000.0 * 100.0).round() / 100.0;
+        return Some((w, CpuSource::RaplCore));
+    }
+    None
+}
+
+fn is_active_gpu_engine_type(engtype: &str) -> bool {
+    let b = engtype.as_bytes();
+    (b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"3d"))
+        || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"compute"))
+        || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"video"))
+}
+
+/// Aggregates PDH `\GPU Engine(*)\Utilization Percentage` across active 3D/Compute/Video engines.
+/// Sums matching instances per adapter LUID (clamped `0.0..=100.0`), then takes the maximum
+/// across adapter LUIDs so an accompanying iGPU is never summed on top of a discrete GPU.
+pub(crate) fn aggregate_pdh_gpu_engine(items: &[(String, f64)]) -> Option<f64> {
+    let mut by_luid: HashMap<&str, f64> = HashMap::new();
+    let mut saw_engine = false;
+
+    for (name, val) in items {
+        let bytes = name.as_bytes();
+        let Some(eng_pos) = find_ascii_ci(bytes, b"engtype_") else {
+            continue;
+        };
+        let engtype = &name[eng_pos + 8..];
+        if !is_active_gpu_engine_type(engtype) {
+            continue;
+        }
+        saw_engine = true;
+        let luid = if let Some(l_pos) = find_ascii_ci(bytes, b"luid_") {
+            let after_luid = &name[l_pos + 5..];
+            if let Some(p_pos) = find_ascii_ci(after_luid.as_bytes(), b"_phys_") {
+                &after_luid[..p_pos]
+            } else {
+                after_luid
+            }
+        } else {
+            "default"
+        };
+
+        let entry = by_luid.entry(luid).or_insert(0.0);
+        if val.is_finite() && *val > 0.0 {
+            *entry = (*entry + *val).clamp(0.0, 100.0);
+        }
+    }
+
+    if !saw_engine {
+        return None;
+    }
+    let max_util = by_luid.values().copied().fold(0.0_f64, f64::max);
+    Some(max_util.clamp(0.0, 100.0))
+}
+
+enum BatteryQuery {
+    Rate(f64),
+    Unknown,
+    DeviceGone,
+}
+
+/// Interprets Win32 `BATTERY_STATUS.Rate` (mW) into watts:
+/// - Positive watts when discharging on battery (`on_battery` or `BATTERY_DISCHARGING`).
+/// - Negative watts when charging on AC (`BATTERY_CHARGING`).
+/// - `None` if `BATTERY_UNKNOWN_RATE`, zero, or out of plausible laptop/UPS bounds.
+pub(crate) fn parse_battery_rate_w(rate_mw: i32, power_state: u32, on_battery: bool) -> Option<f64> {
+    if (rate_mw as u32) == BATTERY_UNKNOWN_RATE || rate_mw == 0 {
+        return None;
+    }
+    let abs_w = (rate_mw.unsigned_abs() as f64) / 1000.0;
+    if !abs_w.is_finite() || abs_w <= 0.1 || abs_w >= 500.0 {
+        return None;
+    }
+    if on_battery || (power_state & BATTERY_DISCHARGING) != 0 {
+        Some(abs_w)
+    } else if (power_state & BATTERY_CHARGING) != 0 {
+        Some(-abs_w)
+    } else {
+        None
+    }
+}
+
+fn enumerate_battery_device_paths() -> Vec<Vec<u16>> {
+    let mut paths = Vec::new();
+    let hdev = unsafe {
+        match SetupDiGetClassDevsW(
+            Some(&GUID_DEVICE_BATTERY),
+            PCWSTR::null(),
+            HWND::default(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        ) {
+            Ok(h) if !h.is_invalid() => h,
+            _ => return paths,
+        }
+    };
+    let _dev_guard = OwnedDevInfo(hdev);
+
+    for idx in 0..8u32 {
+        let mut iface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(hdev, None, &GUID_DEVICE_BATTERY, idx, &mut iface)
+        }
+        .is_err()
+        {
+            break;
+        }
+        let mut req_bytes: u32 = 0;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(hdev, &iface, None, 0, Some(&mut req_bytes), None)
+        };
+        if req_bytes < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32
+            || req_bytes > 16 * 1024
+        {
+            continue;
+        }
+        let words = (req_bytes as usize).div_ceil(4);
+        let mut detail_buf: Vec<u32> = vec![0u32; words];
+        let detail_ptr = detail_buf
+            .as_mut_ptr()
+            .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        unsafe {
+            (*detail_ptr).cbSize =
+                std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                Some(detail_ptr),
+                req_bytes,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+            let avail_u16 = (req_bytes as usize).saturating_sub(path_offset) / 2;
+            let raw_u16 = std::slice::from_raw_parts(
+                (detail_buf.as_ptr() as *const u8)
+                    .add(path_offset)
+                    .cast::<u16>(),
+                avail_u16,
+            );
+            let nul_pos = raw_u16.iter().position(|&c| c == 0).unwrap_or(raw_u16.len());
+            if nul_pos > 0 {
+                let mut wide = Vec::with_capacity(nul_pos + 1);
+                wide.extend_from_slice(&raw_u16[..nul_pos]);
+                wide.push(0);
+                paths.push(wide);
+            }
+        }
+    }
+    paths
+}
+
+fn query_battery_device_rate_w(path_wide: &[u16], on_battery: bool) -> BatteryQuery {
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            HANDLE::default(),
+        )
+        .or_else(|_| {
+            CreateFileW(
+                PCWSTR(path_wide.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                HANDLE::default(),
+            )
+        })
+    };
+    let Ok(handle) = handle else {
+        return BatteryQuery::DeviceGone;
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        return BatteryQuery::DeviceGone;
+    }
+    let _guard = OwnedHandle(handle);
+
+    let wait_timeout: u32 = 0;
+    let mut tag: u32 = BATTERY_TAG_INVALID;
+    let mut bytes_returned: u32 = 0;
+    let tag_ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_TAG,
+            Some(&wait_timeout as *const u32 as *const _),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut tag as *mut u32 as *mut _),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+        .is_ok()
+    };
+    if !tag_ok || tag == BATTERY_TAG_INVALID {
+        return BatteryQuery::Unknown;
+    }
+
+    let bws = BATTERY_WAIT_STATUS {
+        BatteryTag: tag,
+        Timeout: 0,
+        PowerState: 0,
+        LowCapacity: 0,
+        HighCapacity: 0,
+    };
+    let mut status = BATTERY_STATUS::default();
+    let status_ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_STATUS,
+            Some(&bws as *const BATTERY_WAIT_STATUS as *const _),
+            std::mem::size_of::<BATTERY_WAIT_STATUS>() as u32,
+            Some(&mut status as *mut BATTERY_STATUS as *mut _),
+            std::mem::size_of::<BATTERY_STATUS>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+        .is_ok()
+    };
+    if !status_ok {
+        return BatteryQuery::Unknown;
+    }
+
+    match parse_battery_rate_w(status.Rate, status.PowerState, on_battery) {
+        Some(w) => BatteryQuery::Rate(w),
+        None => BatteryQuery::Unknown,
     }
 }
 
@@ -1415,5 +2173,102 @@ mod tests {
         }
         drop(l4);
         drop(l6);
+    }
+
+    #[test]
+    fn select_rapl_sums_multi_socket_pkg_ignores_total_and_never_adds_cores() {
+        // Dual-socket PKG + Core* + bogus _Total => sums ONLY PKG instances
+        let dual = vec![
+            ("_Total".to_string(), 999_000.0),
+            ("RAPL_Package0_PKG".to_string(), 55_000.0),
+            ("RAPL_Package1_PKG".to_string(), 62_500.0),
+            ("RAPL_Package0_Core0".to_string(), 18_000.0),
+            ("RAPL_Package0_PP0".to_string(), 40_000.0),
+        ];
+        assert_eq!(select_rapl_cpu_power(&dual), Some((117.5, CpuSource::RaplPackage)));
+
+        // Single-socket AMD Ryzen 7000 profile where _Total == 0.0
+        let ryzen = vec![
+            ("_Total".to_string(), 0.0),
+            ("RAPL_Package0_PKG".to_string(), 61_240.0),
+            ("RAPL_Package0_Core0".to_string(), 6_000.0),
+            ("RAPL_Package0_Core1".to_string(), 5_500.0),
+        ];
+        assert_eq!(select_rapl_cpu_power(&ryzen), Some((61.24, CpuSource::RaplPackage)));
+
+        // Fallback to PP0 / CORE when PKG is absent
+        let core_only = vec![
+            ("_Total".to_string(), 0.0),
+            ("RAPL_Package0_PP0".to_string(), 34_500.0),
+        ];
+        assert_eq!(select_rapl_cpu_power(&core_only), Some((34.5, CpuSource::RaplCore)));
+
+        // _Total alone is NEVER trusted
+        let total_only = vec![("_Total".to_string(), 45_000.0)];
+        assert_eq!(select_rapl_cpu_power(&total_only), None);
+    }
+
+    #[test]
+    fn aggregate_pdh_gpu_engine_sums_active_engines_and_isolates_luids() {
+        let items = vec![
+            // Adapter A (iGPU): 12% 3D + 50% Copy (ignored)
+            ("pid_100_luid_0x00000000_0x00001111_phys_0_eng_0_engtype_3D".to_string(), 12.0),
+            ("pid_100_luid_0x00000000_0x00001111_phys_0_eng_1_engtype_Copy".to_string(), 50.0),
+            // Adapter B (dGPU): 30% + 25% 3D + 15% VideoDecode = 70%
+            ("pid_200_luid_0x00000000_0x00002222_phys_0_eng_0_engtype_3D".to_string(), 30.0),
+            ("pid_201_luid_0x00000000_0x00002222_phys_0_eng_0_engtype_3D".to_string(), 25.0),
+            ("pid_202_luid_0x00000000_0x00002222_phys_0_eng_2_engtype_VideoDecode".to_string(), 15.0),
+            ("pid_203_luid_0x00000000_0x00002222_phys_0_eng_3_engtype_Security".to_string(), 90.0),
+        ];
+        // Picks max LUID (70%) rather than summing iGPU + dGPU (82%)
+        assert_eq!(aggregate_pdh_gpu_engine(&items), Some(70.0));
+
+        // Clamps above 100%
+        let saturated = vec![
+            ("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_Compute".to_string(), 80.0),
+            ("pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 65.0),
+        ];
+        assert_eq!(aggregate_pdh_gpu_engine(&saturated), Some(100.0));
+
+        // Copy-only yields None (falls back to IdleOnly)
+        let copy_only = vec![
+            ("pid_1_luid_0x0_0x1_phys_0_eng_1_engtype_Copy".to_string(), 40.0),
+        ];
+        assert_eq!(aggregate_pdh_gpu_engine(&copy_only), None);
+    }
+
+    #[test]
+    fn parse_battery_rate_handles_discharging_charging_and_unknown() {
+        // Negative mW while on battery => positive discharge watts
+        assert_eq!(parse_battery_rate_w(-18_500, BATTERY_DISCHARGING, true), Some(18.5));
+        // Positive mW with BATTERY_DISCHARGING flag (EC quirk) => positive discharge watts
+        assert_eq!(parse_battery_rate_w(14_200, BATTERY_DISCHARGING, true), Some(14.2));
+        // Charging on AC => negative watts (not used as discharge)
+        assert_eq!(parse_battery_rate_w(32_000, BATTERY_CHARGING, false), Some(-32.0));
+        // Unknown rate sentinel => None
+        assert_eq!(parse_battery_rate_w(BATTERY_UNKNOWN_RATE as i32, BATTERY_DISCHARGING, true), None);
+        // Zero => None
+        assert_eq!(parse_battery_rate_w(0, BATTERY_DISCHARGING, true), None);
+    }
+
+    #[test]
+    fn collapsed_sampler_never_scans_ports_or_builds_ram_groups() {
+        let mut sampler = HardwareSampler::new(None);
+        // Even if caller mistakenly passes ports_wanted=true while expanded=false,
+        // collapsed mode MUST keep all_ports, web, and top empty (zero port scans).
+        let raw = sampler.sample(
+            true,
+            PortScanOpts {
+                ports_wanted: true,
+                auto_probe_web_uis: true,
+                scan_web_requested: true,
+                expanded: false,
+                strip_shows_sys: false,
+            },
+        );
+        assert!(raw.util.is_finite() && (0.0..=100.0).contains(&raw.util));
+        assert!(sampler.last_sys_view.all_ports.is_empty());
+        assert!(sampler.last_sys_view.web.is_empty());
+        assert!(sampler.last_sys_view.top.is_empty());
     }
 }

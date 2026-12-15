@@ -13,8 +13,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
+use windows::core::GUID;
+
+/// Official Win32 `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`).
+const GUID_CONSOLE_DISPLAY_STATE: GUID =
+    GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
+pub const DISPLAY_OFF: u8 = 0;
+pub const DISPLAY_ON: u8 = 1;
+pub const DISPLAY_DIMMED: u8 = 2;
 
 /// Name of the marker file next to `current.json`.
 pub const MARKER_FILE: &str = "session-end.json";
@@ -39,6 +48,67 @@ pub struct EndMarker {
 static MARKER_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// When Windows announced sleep (ms), 0 = not announced.
 static SUSPENDED_AT: AtomicU64 = AtomicU64::new(0);
+/// Console display DPMS state: 0 = Off, 1 = On, 2 = Dimmed.
+static DISPLAY_STATE: AtomicU8 = AtomicU8::new(DISPLAY_ON);
+/// Whether `RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE)` succeeded.
+static DPMS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Current Windows console display DPMS state (`0` = Off, `1` = On, `2` = Dimmed).
+pub fn display_power_state() -> u8 {
+    DISPLAY_STATE.load(Ordering::Acquire)
+}
+
+/// True when Windows DPMS power-setting notifications are actively registered.
+pub fn dpms_active() -> bool {
+    DPMS_REGISTERED.load(Ordering::Acquire)
+}
+
+/// Pure helper mapping DPMS state (or `GetLastInputInfo` idle fallback) to a monitor power multiplier.
+pub fn monitor_power_factor_for(
+    monitors_off_after_idle: bool,
+    dpms_registered: bool,
+    display_state: u8,
+    idle_secs: u64,
+) -> f64 {
+    if !monitors_off_after_idle {
+        return 1.0;
+    }
+    if dpms_registered {
+        match display_state {
+            DISPLAY_OFF => 0.0,
+            DISPLAY_DIMMED => 0.5,
+            _ => 1.0,
+        }
+    } else if idle_secs < 600 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Effective monitor power multiplier (`0.0` = Off, `0.5` = Dimmed, `1.0` = On).
+/// Uses true DPMS (`GUID_CONSOLE_DISPLAY_STATE`) when registered, falling back to `idle_secs < 600`.
+pub fn monitor_power_factor(monitors_off_after_idle: bool, idle_secs: u64) -> f64 {
+    monitor_power_factor_for(
+        monitors_off_after_idle,
+        dpms_active(),
+        display_power_state(),
+        idle_secs,
+    )
+}
+
+pub(crate) fn parse_display_power_state(guid: GUID, data: &[u8]) -> Option<u8> {
+    if guid != GUID_CONSOLE_DISPLAY_STATE || data.len() < 4 {
+        return None;
+    }
+    let val = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    match val {
+        0 => Some(DISPLAY_OFF),
+        1 => Some(DISPLAY_ON),
+        2 => Some(DISPLAY_DIMMED),
+        _ => None,
+    }
+}
 
 /// Starts the watcher thread; `marker` is where the marker file goes.
 pub fn spawn_watcher(marker: PathBuf) {
@@ -50,10 +120,14 @@ pub fn spawn_watcher(marker: PathBuf) {
 
 unsafe fn run() {
     use windows::core::w;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, MSG, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW,
+        DEVICE_NOTIFY_WINDOW_HANDLE, MSG, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
     };
 
     let Ok(module) = GetModuleHandleW(None) else { return };
@@ -61,16 +135,44 @@ unsafe fn run() {
     let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: module.into(), lpszClassName: class, ..Default::default() };
     RegisterClassW(&wc);
     // A real top-level window that is never shown: message-only windows (HWND_MESSAGE) do not
-    // get the end-of-session broadcast.
-    let created = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Strom-Widget end session"), WS_POPUP, 0, 0, 0, 0, None, None, module, None);
-    if created.is_err() {
+    // get the end-of-session broadcast or power-setting notifications.
+    let Ok(hwnd) = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        w!("Strom-Widget end session"),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        module,
+        None,
+    ) else {
         return;
+    };
+
+    let power_notify = RegisterPowerSettingNotification(
+        HANDLE(hwnd.0),
+        &GUID_CONSOLE_DISPLAY_STATE,
+        DEVICE_NOTIFY_WINDOW_HANDLE,
+    )
+    .ok();
+    if power_notify.is_some() {
+        DPMS_REGISTERED.store(true, Ordering::Release);
     }
+
     // Blocks until a message arrives: no wakeups while nothing happens.
     // GetMessageW returns > 0 on a message, 0 on WM_QUIT, and -1 on error.
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
         DispatchMessageW(&msg);
+    }
+
+    if let Some(handle) = power_notify {
+        DPMS_REGISTERED.store(false, Ordering::Release);
+        let _ = UnregisterPowerSettingNotification(handle);
     }
 }
 
@@ -81,8 +183,10 @@ unsafe extern "system" fn wnd_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, ENDSESSION_LOGOFF, PBT_APMSUSPEND, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+        DefWindowProcW, ENDSESSION_LOGOFF, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WM_ENDSESSION,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION,
     };
     match msg {
         // Never hold up the shutdown.
@@ -96,9 +200,27 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            if wparam.0 as u32 == PBT_APMSUSPEND {
-                SUSPENDED_AT.store(crate::session::now_ms(), Ordering::Relaxed);
-                write_marker(EndKind::Sleep);
+            match wparam.0 as u32 {
+                PBT_APMSUSPEND => {
+                    SUSPENDED_AT.store(crate::session::now_ms(), Ordering::Relaxed);
+                    write_marker(EndKind::Sleep);
+                }
+                PBT_POWERSETTINGCHANGE => {
+                    let ptr = lparam.0 as *const POWERBROADCAST_SETTING;
+                    if !ptr.is_null() {
+                        let setting = &*ptr;
+                        if setting.DataLength >= 4 {
+                            let data_ptr = std::ptr::addr_of!(setting.Data) as *const u8;
+                            let bytes = std::slice::from_raw_parts(data_ptr, 4);
+                            if let Some(state) =
+                                parse_display_power_state(setting.PowerSetting, bytes)
+                            {
+                                DISPLAY_STATE.store(state, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             LRESULT(1)
         }
@@ -204,5 +326,46 @@ mod tests {
         assert_eq!(after_suspend(at, at + 2_000, at + 3_800), AfterSuspend::Pending);
         // Samples went on for over half a minute: the PC did not sleep.
         assert_eq!(after_suspend(at, at + 45_000, at + 46_800), AfterSuspend::DidNotSleep);
+    }
+
+    #[test]
+    fn parse_display_power_state_decodes_dpms_and_rejects_invalid() {
+        assert_eq!(
+            parse_display_power_state(GUID_CONSOLE_DISPLAY_STATE, &0u32.to_ne_bytes()),
+            Some(DISPLAY_OFF)
+        );
+        assert_eq!(
+            parse_display_power_state(GUID_CONSOLE_DISPLAY_STATE, &1u32.to_ne_bytes()),
+            Some(DISPLAY_ON)
+        );
+        assert_eq!(
+            parse_display_power_state(GUID_CONSOLE_DISPLAY_STATE, &2u32.to_ne_bytes()),
+            Some(DISPLAY_DIMMED)
+        );
+        assert_eq!(
+            parse_display_power_state(GUID_CONSOLE_DISPLAY_STATE, &9u32.to_ne_bytes()),
+            None
+        );
+        assert_eq!(
+            parse_display_power_state(GUID_CONSOLE_DISPLAY_STATE, &[1, 0]),
+            None
+        );
+        assert_eq!(
+            parse_display_power_state(GUID::from_u128(0x1234), &1u32.to_ne_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn monitor_power_factor_uses_dpms_and_idle_fallback() {
+        // Feature disabled => always 1.0 even if DPMS Off or long idle
+        assert_eq!(monitor_power_factor_for(false, true, DISPLAY_OFF, 3600), 1.0);
+        // DPMS registered => exact Off / Dimmed / On regardless of keyboard/mouse idle
+        assert_eq!(monitor_power_factor_for(true, true, DISPLAY_OFF, 0), 0.0);
+        assert_eq!(monitor_power_factor_for(true, true, DISPLAY_DIMMED, 10), 0.5);
+        assert_eq!(monitor_power_factor_for(true, true, DISPLAY_ON, 1800), 1.0);
+        // Fallback when DPMS registration failed => < 600 s idle
+        assert_eq!(monitor_power_factor_for(true, false, DISPLAY_OFF, 599), 1.0);
+        assert_eq!(monitor_power_factor_for(true, false, DISPLAY_ON, 600), 0.0);
     }
 }

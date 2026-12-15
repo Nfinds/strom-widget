@@ -42,7 +42,11 @@ impl StromWidgetApp {
         } else {
             21.0
         };
-        let w_str = format!("{:.0}", watts);
+        let w_str = if self.has_real_reading || watts > 0.0 {
+            format!("{:.0}", watts)
+        } else {
+            "\u{2013}".to_string()
+        };
         let w_galley = painter.layout_no_wrap(w_str, FontId::proportional(w_font_sz), num_col);
         let w_w = w_galley.size().x;
         painter.galley(
@@ -277,7 +281,7 @@ impl StromWidgetApp {
             }
             if resp.drag_stopped() {
                 self.strip_drag = None;
-                self.settings.save();
+                self.save_settings_now();
             }
         }
     }

@@ -42,7 +42,7 @@ impl StromWidgetApp {
                         .rounding(Rounding::same(5.0));
                         if ui.add(btn).clicked() {
                             self.settings.placement = code.to_string();
-                            self.settings.save();
+                            self.save_settings_now();
                             self.sync_window_geometry(ctx, true);
                         }
                     }
@@ -73,7 +73,7 @@ impl StromWidgetApp {
                             .rounding(Rounding::same(5.0));
                             if ui.add(btn).clicked() {
                                 self.settings.taskbar_display = code.to_string();
-                                self.settings.save();
+                                self.save_settings_now();
                                 self.sync_window_geometry(ctx, true);
                             }
                         }
@@ -140,7 +140,7 @@ impl StromWidgetApp {
                         if let Some(p) = parse_price(&self.price_input_buf) {
                             self.price_input_valid = true;
                             self.settings.price_ct = (p * 100.0).round() / 100.0;
-                            self.settings.save();
+                            self.mark_settings_dirty();
                         } else {
                             self.price_input_valid = false;
                         }
@@ -170,7 +170,7 @@ impl StromWidgetApp {
                     if resp.changed() {
                         if let Some(v) = parse_budget(&self.budget_buf) {
                             self.settings.monthly_budget = (v * 100.0).round() / 100.0;
-                            self.settings.save();
+                            self.mark_settings_dirty();
                         }
                     }
                 });
@@ -201,7 +201,7 @@ impl StromWidgetApp {
                         .rounding(Rounding::same(5.0));
                         if ui.add(btn).clicked() {
                             self.settings.mode = code.to_string();
-                            self.settings.save();
+                            self.save_settings_now();
                         }
                     }
                 });
@@ -234,7 +234,7 @@ impl StromWidgetApp {
                             if let Ok(v) = self.monitor_w_bufs[i].trim().replace(',', ".").parse::<f64>() {
                                 if v.is_finite() {
                                     self.settings.monitors[i].w = v.clamp(0.0, 400.0);
-                                    self.settings.save();
+                                    self.mark_settings_dirty();
                                 }
                             }
                         }
@@ -260,7 +260,7 @@ impl StromWidgetApp {
                         if let Ok(v) = self.rest_w_buf.trim().replace(',', ".").parse::<f64>() {
                             if v.is_finite() {
                                 self.settings.rest_w = v.clamp(0.0, 300.0);
-                                self.settings.save();
+                                self.mark_settings_dirty();
                             }
                         }
                     }
@@ -282,7 +282,7 @@ impl StromWidgetApp {
                         if let Ok(v) = self.psu_w_buf.trim().replace(',', ".").parse::<f64>() {
                             if v.is_finite() {
                                 self.settings.psu_w = v.clamp(200.0, 2000.0);
-                                self.settings.save();
+                                self.mark_settings_dirty();
                             }
                         }
                     }
@@ -312,7 +312,7 @@ impl StromWidgetApp {
                         .rounding(Rounding::same(5.0));
                         if ui.add(btn).clicked() {
                             self.settings.size = code.to_string();
-                            self.settings.save();
+                            self.save_settings_now();
                             self.sync_window_geometry(ctx, true);
                         }
                     }
@@ -338,7 +338,7 @@ impl StromWidgetApp {
                         if ui.add(btn).clicked() {
                             self.settings.lang = code.to_string();
                             i18n::set_en(code == "en");
-                            self.settings.save();
+                            self.save_settings_now();
                         }
                     }
                 });
@@ -363,7 +363,7 @@ impl StromWidgetApp {
                         if ui.add(btn).clicked() {
                             self.settings.currency = code.to_string();
                             i18n::set_usd(code == "USD");
-                            self.settings.save();
+                            self.save_settings_now();
                         }
                     }
                 });
@@ -391,7 +391,7 @@ impl StromWidgetApp {
                                     .clicked()
                                 {
                                     self.settings.theme = id.to_string();
-                                    self.settings.save();
+                                    self.save_settings_now();
                                 }
                             }
                         });
@@ -408,7 +408,7 @@ impl StromWidgetApp {
                 )
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
             }
             if ui
                 .checkbox(
@@ -417,7 +417,7 @@ impl StromWidgetApp {
                 )
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);
             }
@@ -429,7 +429,7 @@ impl StromWidgetApp {
                     )
                     .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_window_geometry(ctx, true);
             }
             if self.settings.sys_addon
@@ -443,14 +443,14 @@ impl StromWidgetApp {
                     )
                     .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_sensor_flags(false);
             }
             if ui
                 .checkbox(&mut self.settings.pinned, t("Immer im Vordergrund halten", "Keep always on top"))
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_window_geometry(ctx, true);
             }
             if ui
@@ -461,7 +461,7 @@ impl StromWidgetApp {
                 if !autostart::set(want) {
                     self.settings.autostart = autostart::is_enabled();
                 }
-                self.settings.save();
+                self.save_settings_now();
             }
 
             ui.horizontal(|ui| {
@@ -477,7 +477,7 @@ impl StromWidgetApp {
                         .changed()
                     {
                         self.settings.opacity = op as u8;
-                        self.settings.save();
+                        self.mark_settings_dirty();
                     }
                 });
             });

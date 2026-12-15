@@ -244,7 +244,7 @@ impl StromWidgetApp {
 
         if self.show_all_ports && !self.sys_view.all_ports.is_empty() {
             card(ui, pal, 8.0, Vec2::new(10.0, 7.0), |ui| {
-                for p in &self.sys_view.all_ports {
+                for p in self.sys_view.all_ports.iter() {
                     ui.horizontal(|ui| {
                         ui.allocate_ui(Vec2::new(58.0, 17.0), |ui| {
                             ui.label(
@@ -300,7 +300,7 @@ impl StromWidgetApp {
             let name_w = 150.0;
             let cpu_w = 48.0;
             let mem_w = 64.0;
-            for g in &self.sys_view.top {
+            for g in self.sys_view.top.iter() {
                 let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                 let cy = row.center().y;
                 let label = if g.count > 1 {

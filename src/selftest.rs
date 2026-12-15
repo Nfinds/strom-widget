@@ -94,17 +94,18 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
         (5173, 4388, "node", "Vite + React", "http://localhost:5173/"),
         (8000, 5210, "python", "Directory listing for /", "http://localhost:8000/"),
     ];
-    v.web = web
-        .iter()
-        .map(|&(port, pid, name, title, url)| WebServiceInfo {
-            port,
-            pid,
-            name: name.to_string(),
-            title: title.to_string(),
-            url: url.to_string(),
-            lan: false,
-        })
-        .collect();
+    v.web = Arc::new(
+        web.iter()
+            .map(|&(port, pid, name, title, url)| WebServiceInfo {
+                port,
+                pid,
+                name: name.to_string(),
+                title: title.to_string(),
+                url: url.to_string(),
+                lan: false,
+            })
+            .collect(),
+    );
     let mut ports: Vec<ListeningPortEntry> = web
         .iter()
         .map(|&(port, pid, name, title, url)| ListeningPortEntry {
@@ -129,22 +130,24 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
         });
     }
     ports.sort_by_key(|p| p.port);
-    v.all_ports = ports;
-    v.top = [
-        ("chrome", "Google Chrome", 24usize, 2_254_000_000u64, 6.5f64),
-        ("code", "VS Code", 9, 1_380_000_000, 3.1),
-        ("discord", "Discord", 6, 640_000_000, 0.8),
-        ("steam", "Steam", 5, 455_000_000, 0.4),
-    ]
-    .iter()
-    .map(|&(n, title, count, mem, cpu)| RamGroup {
-        n: n.to_string(),
-        title: title.to_string(),
-        count,
-        mem,
-        cpu,
-    })
-    .collect();
+    v.all_ports = Arc::new(ports);
+    v.top = Arc::new(
+        [
+            ("chrome", "Google Chrome", 24usize, 2_254_000_000u64, 6.5f64),
+            ("code", "VS Code", 9, 1_380_000_000, 3.1),
+            ("discord", "Discord", 6, 640_000_000, 0.8),
+            ("steam", "Steam", 5, 455_000_000, 0.4),
+        ]
+        .iter()
+        .map(|&(n, title, count, mem, cpu)| RamGroup {
+            n: n.to_string(),
+            title: title.to_string(),
+            count,
+            mem,
+            cpu,
+        })
+        .collect(),
+    );
 }
 
 /// A running example session for the screenshots: 72 minutes of a calm base load with one

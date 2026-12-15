@@ -68,6 +68,36 @@ pub struct Settings {
     /// Defaults to `false` (OAuth-safe: zero unsolicited packets to local ports).
     #[serde(default)]
     pub auto_probe_web_uis: bool,
+    /// 80 PLUS PSU efficiency profile ("standard" | "bronze" | "silver" | "gold" | "platinum" | "titanium" | "adapter").
+    #[serde(default = "default_psu_rating")]
+    pub psu_rating: String,
+    /// Optional high-wattage alert threshold in watts (0.0 = disabled).
+    #[serde(default)]
+    pub high_watt_alert_w: f64,
+}
+
+/// Supported PSU efficiency rating identifiers.
+pub const PSU_RATINGS: &[&str] = &[
+    "standard",
+    "bronze",
+    "silver",
+    "gold",
+    "platinum",
+    "titanium",
+    "adapter",
+];
+
+pub fn normalize_psu_rating(rating: &str) -> &'static str {
+    for &r in PSU_RATINGS {
+        if rating.eq_ignore_ascii_case(r) {
+            return r;
+        }
+    }
+    "gold"
+}
+
+fn default_psu_rating() -> String {
+    "gold".to_string()
 }
 
 /// Version 3 is the black, emerald and white brand design (2.2).
@@ -123,6 +153,8 @@ impl Default for Settings {
             taskbar_offset_x: 0,
             taskbar_display: default_taskbar_display(),
             auto_probe_web_uis: false,
+            psu_rating: default_psu_rating(),
+            high_watt_alert_w: 0.0,
         }
     }
 }
@@ -268,6 +300,16 @@ impl Settings {
                 if let Some(v) = obj.get("autoProbeWebUis").and_then(|x| x.as_bool()) {
                     s.auto_probe_web_uis = v;
                 }
+                if let Some(v) = obj.get("psuRating").and_then(|x| x.as_str()) {
+                    s.psu_rating = normalize_psu_rating(v).to_string();
+                }
+                if let Some(v) = obj
+                    .get("highWattAlertW")
+                    .and_then(|x| x.as_f64())
+                    .filter(|v| v.is_finite())
+                {
+                    s.high_watt_alert_w = v.clamp(0.0, 5000.0);
+                }
             }
         }
         // Always ensure taskbar mode by default if coming from old Electron config "custom"
@@ -284,25 +326,53 @@ impl Settings {
     }
 }
 
-const EFF: [(f64, f64); 6] = [
-    (0.0, 0.70),
-    (0.05, 0.80),
-    (0.10, 0.85),
-    (0.20, 0.89),
-    (0.50, 0.91),
-    (1.0, 0.88),
-];
+/// Standard 80 PLUS / adapter load fractions: 2%, 10%, 20%, 50%, 100%.
+const PSU_LOAD_POINTS: [f64; 5] = [0.02, 0.10, 0.20, 0.50, 1.00];
 
-pub fn psu_efficiency(dc_w: f64, psu_w: f64) -> f64 {
-    let f = (dc_w / psu_w.max(1.0)).max(0.0);
-    for i in 1..EFF.len() {
-        let (x1, y1) = EFF[i];
-        let (x0, y0) = EFF[i - 1];
+/// Returns the 5 efficiency anchor points `(2%, 10%, 20%, 50%, 100%)` for a PSU rating.
+fn psu_curve_points(rating: &str) -> [f64; 5] {
+    match normalize_psu_rating(rating) {
+        "standard" => [0.62, 0.75, 0.80, 0.82, 0.80],
+        "bronze" => [0.66, 0.79, 0.85, 0.88, 0.85],
+        "silver" => [0.68, 0.82, 0.87, 0.90, 0.87],
+        "platinum" => [0.74, 0.88, 0.92, 0.94, 0.90],
+        "titanium" => [0.78, 0.90, 0.94, 0.96, 0.92],
+        "adapter" => [0.78, 0.86, 0.89, 0.90, 0.88],
+        _ => [0.70, 0.85, 0.89, 0.91, 0.88], // "gold" default
+    }
+}
+
+/// Piecewise-linear PSU efficiency for a given DC load, PSU wattage rating, and 80 PLUS tier.
+/// Includes realistic low-load drop below 2% (controller/standby overhead) and overload droop above 100%.
+pub fn psu_efficiency_for(dc_w: f64, psu_w: f64, rating: &str) -> f64 {
+    let dc = if dc_w.is_finite() { dc_w.max(0.0) } else { 0.0 };
+    let cap = if psu_w.is_finite() && psu_w > 1.0 { psu_w } else { 750.0 };
+    let f = dc / cap;
+    let pts = psu_curve_points(rating);
+
+    // Below 2% load: linear drop toward realistic standby controller efficiency floor.
+    if f < PSU_LOAD_POINTS[0] {
+        let e0 = (pts[0] - 0.12).max(0.45);
+        let t = (f / PSU_LOAD_POINTS[0]).clamp(0.0, 1.0);
+        return (e0 + t * (pts[0] - e0)).clamp(0.45, 0.99);
+    }
+
+    for i in 1..PSU_LOAD_POINTS.len() {
+        let x0 = PSU_LOAD_POINTS[i - 1];
+        let x1 = PSU_LOAD_POINTS[i];
         if f <= x1 {
-            return y0 + ((f - x0) / (x1 - x0)) * (y1 - y0);
+            let t = (f - x0) / (x1 - x0);
+            return (pts[i - 1] + t * (pts[i] - pts[i - 1])).clamp(0.45, 0.99);
         }
     }
-    EFF[EFF.len() - 1].1
+
+    // Above 100% rated load: gentle thermal/saturation efficiency droop.
+    (pts[4] - (f - 1.0) * 0.10).clamp(0.65, 0.99)
+}
+
+/// Default 80 PLUS Gold efficiency curve (kept for backwards compatibility).
+pub fn psu_efficiency(dc_w: f64, psu_w: f64) -> f64 {
+    psu_efficiency_for(dc_w, psu_w, "gold")
 }
 
 /// Accepts "35", "0,35", "35 ct", "0.35 €", "$0.17", "17¢": values below 2 are whole euros/dollars, otherwise cents.
@@ -381,7 +451,37 @@ pub struct TopProcSample {
     pub c: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CpuSource {
+    RaplPackage,
+    RaplCore,
+    PowerMeter,
+    #[default]
+    Estimated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuSource {
+    Nvml,
+    PdhEstimated,
+    #[default]
+    IdleOnly,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryInfo {
+    pub present: bool,
+    pub on_battery: bool,
+    /// Remaining charge percentage (0..=100), or None if unknown.
+    pub percent: Option<u8>,
+    /// Positive watts when discharging on battery; negative watts when charging on AC.
+    pub rate_w: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawSensorSample {
     pub cpu_w: Option<f64>,
     pub util: f64,
@@ -390,6 +490,14 @@ pub struct RawSensorSample {
     pub gpu_temp: Option<f64>,
     pub rapl_available: bool,
     pub nv_available: bool,
+    #[serde(default)]
+    pub cpu_source: CpuSource,
+    #[serde(default)]
+    pub gpu_source: GpuSource,
+    #[serde(default)]
+    pub battery: BatteryInfo,
+    #[serde(default)]
+    pub active_monitor_count: Option<usize>,
     pub top: Vec<TopProcSample>,
     pub fg: Option<String>,
 }
@@ -406,8 +514,53 @@ pub struct ComputedReading {
     pub gpu_temp: Option<f64>,
     pub rapl: bool,
     pub nv: bool,
+    #[serde(default)]
+    pub cpu_source: CpuSource,
+    #[serde(default)]
+    pub gpu_source: GpuSource,
+    #[serde(default)]
+    pub battery: BatteryInfo,
+    #[serde(default)]
+    pub monitor_factor: f64,
+    #[serde(default)]
+    pub active_monitor_count: Option<usize>,
     pub top: Vec<TopProcSample>,
     pub fg: Option<String>,
+}
+
+impl ComputedReading {
+    /// Clean zero placeholder shown only for the few milliseconds before tick 0 finishes.
+    pub fn placeholder(s: &Settings) -> Self {
+        let zero_part = |src: &str| PartReading {
+            w: 0.0,
+            src: src.to_string(),
+        };
+        Self {
+            watts: 0.0,
+            measured_w: 0.0,
+            estimated_w: 0.0,
+            parts: PartsBreakdown {
+                cpu: zero_part("gesch."),
+                gpu: zero_part("gesch."),
+                rest: zero_part("gesch."),
+                psu: zero_part("gesch."),
+                mon: zero_part("aus"),
+            },
+            eff: psu_efficiency_for(0.0, s.psu_w, &s.psu_rating),
+            util: 0.0,
+            gpu_util: None,
+            gpu_temp: None,
+            rapl: false,
+            nv: false,
+            cpu_source: CpuSource::Estimated,
+            gpu_source: GpuSource::IdleOnly,
+            battery: BatteryInfo::default(),
+            monitor_factor: 1.0,
+            active_monitor_count: None,
+            top: Vec::new(),
+            fg: None,
+        }
+    }
 }
 
 fn safe_bounds(a: f64, b: f64, def_lo: f64, def_hi: f64) -> (f64, f64) {
@@ -416,7 +569,42 @@ fn safe_bounds(a: f64, b: f64, def_lo: f64, def_hi: f64) -> (f64, f64) {
     (a.min(b), a.max(b))
 }
 
+/// Computes active monitor wattage respecting DPMS factor (`0.0` = Off, `0.5` = Dimmed, `1.0` = On)
+/// and detected physical active display count (when > 0 and smaller than configured list).
+pub fn effective_monitor_watts(
+    monitors: &[MonitorConfig],
+    active_count: Option<usize>,
+    monitor_factor: f64,
+) -> f64 {
+    let factor = if monitor_factor.is_finite() {
+        monitor_factor.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if factor <= 0.0 {
+        return 0.0;
+    }
+    let limit = match active_count {
+        Some(n) if n > 0 && n < monitors.len() => n,
+        _ => monitors.len(),
+    };
+    let sum: f64 = monitors
+        .iter()
+        .take(limit)
+        .map(|m| if m.w.is_finite() { m.w.max(0.0) } else { 0.0 })
+        .sum();
+    sum * factor
+}
+
 pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> ComputedReading {
+    compute_with_monitor_factor(raw, s, if monitors_on { 1.0 } else { 0.0 })
+}
+
+pub fn compute_with_monitor_factor(
+    raw: &RawSensorSample,
+    s: &Settings,
+    monitor_factor: f64,
+) -> ComputedReading {
     let util = if raw.util.is_finite() {
         raw.util.clamp(0.0, 100.0)
     } else {
@@ -430,17 +618,17 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
 
     let (cpu_lo, cpu_hi) = safe_bounds(s.cpu_idle_w, s.cpu_max_w, 30.0, 120.0);
     let (gpu_lo, gpu_hi) = safe_bounds(s.gpu_idle_w, s.gpu_max_w, 30.0, 250.0);
-    let cpu_est = (cpu_lo + util * ((cpu_hi - cpu_lo) / 110.0)).clamp(cpu_lo, cpu_hi);
+    // Concave boost-aware CPU power curve (fixes legacy /110.0 clamp bug).
+    let cpu_est = (cpu_lo + (cpu_hi - cpu_lo) * (util / 100.0).clamp(0.0, 1.0).powf(0.75))
+        .clamp(cpu_lo, cpu_hi);
     let gpu_est = (gpu_lo + (gpu_util / 100.0) * (gpu_hi - gpu_lo)).clamp(gpu_lo, gpu_hi);
 
-    let monitors: f64 = if monitors_on {
-        s.monitors
-            .iter()
-            .map(|m| if m.w.is_finite() { m.w.max(0.0) } else { 0.0 })
-            .sum()
+    let factor = if monitor_factor.is_finite() {
+        monitor_factor.clamp(0.0, 1.0)
     } else {
-        0.0
+        1.0
     };
+    let monitors = effective_monitor_watts(&s.monitors, raw.active_monitor_count, factor);
     let rest_w = if s.rest_w.is_finite() {
         s.rest_w.max(0.0)
     } else {
@@ -452,28 +640,35 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
         750.0
     };
 
-    let wall = |cpu: f64, gpu: f64| -> (f64, f64, f64, f64) {
-        let dc = cpu + gpu + rest_w;
-        let eff = psu_efficiency(dc, psu_w);
-        let loss = dc / eff - dc;
-        let total = dc / eff + monitors;
-        (dc, eff, loss, total)
-    };
-
     let cpu_meas = raw.cpu_w.filter(|v| v.is_finite() && *v >= 0.0);
     let gpu_meas = raw.gpu_w.filter(|v| v.is_finite() && *v >= 0.0);
+    let bat_discharge_w = if raw.battery.on_battery {
+        raw.battery
+            .rate_w
+            .filter(|v| v.is_finite() && *v > 0.1 && *v < 500.0)
+    } else {
+        None
+    };
+
+    let wall = |cpu: f64, gpu: f64| -> (f64, f64, f64, f64) {
+        let dc = cpu + gpu + rest_w;
+        if raw.battery.on_battery {
+            // Running on battery bypasses ATX PSU conversion loss.
+            (dc, 1.0, 0.0, dc + monitors)
+        } else {
+            let eff = psu_efficiency_for(dc, psu_w, &s.psu_rating);
+            let loss = dc / eff - dc;
+            let total = dc / eff + monitors;
+            (dc, eff, loss, total)
+        }
+    };
+
     let (_est_dc, est_eff, est_loss, est_total) = wall(cpu_est, gpu_est);
-    let (_meas_dc, meas_eff, meas_loss, meas_total) =
+    let (_meas_dc, mut meas_eff, mut meas_loss, mut meas_total) =
         wall(cpu_meas.unwrap_or(cpu_est), gpu_meas.unwrap_or(gpu_est));
 
     let use_meas = s.mode == "measured";
-    let (chosen_eff, chosen_loss, chosen_total) = if use_meas {
-        (meas_eff, meas_loss, meas_total)
-    } else {
-        (est_eff, est_loss, est_total)
-    };
-
-    let cpu_part = match cpu_meas {
+    let mut cpu_part = match cpu_meas {
         Some(w) if use_meas => PartReading {
             w,
             src: "gem.".to_string(),
@@ -483,8 +678,7 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
             src: "gesch.".to_string(),
         },
     };
-
-    let gpu_part = match gpu_meas {
+    let mut gpu_part = match gpu_meas {
         Some(w) if use_meas => PartReading {
             w,
             src: "gem.".to_string(),
@@ -494,6 +688,70 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
             src: "gesch.".to_string(),
         },
     };
+    let mut rest_part = PartReading {
+        w: rest_w,
+        src: "gesch.".to_string(),
+    };
+    let mut mon_part = PartReading {
+        w: monitors,
+        src: if factor > 0.0 && monitors > 0.0 {
+            "gesch.".to_string()
+        } else {
+            "aus".to_string()
+        },
+    };
+
+    // Measured battery discharge rate directly captures whole-system laptop draw
+    // (including built-in screen and DC-DC regulation, bypassing ATX PSU losses).
+    if let Some(bat_w) = bat_discharge_w {
+        meas_total = bat_w;
+        meas_eff = 1.0;
+        meas_loss = 0.0;
+        if use_meas {
+            // Cap component parts so the stacked bar never exceeds measured battery total.
+            if cpu_part.w > bat_w {
+                cpu_part.w = bat_w;
+            }
+            if gpu_part.w > (bat_w - cpu_part.w).max(0.0) {
+                gpu_part.w = (bat_w - cpu_part.w).max(0.0);
+            }
+            rest_part = PartReading {
+                w: (bat_w - cpu_part.w - gpu_part.w).max(0.0),
+                src: "gem.".to_string(),
+            };
+            mon_part = PartReading {
+                w: 0.0,
+                src: "aus".to_string(),
+            };
+        }
+    }
+
+    let (chosen_eff, chosen_loss, chosen_total) = if use_meas {
+        (meas_eff, meas_loss, meas_total)
+    } else {
+        (est_eff, est_loss, est_total)
+    };
+
+    let effective_cpu_source = if cpu_meas.is_some() && use_meas {
+        if raw.cpu_source != CpuSource::Estimated {
+            raw.cpu_source
+        } else if raw.rapl_available {
+            CpuSource::RaplPackage
+        } else {
+            CpuSource::Estimated
+        }
+    } else {
+        CpuSource::Estimated
+    };
+    let effective_gpu_source = if gpu_meas.is_some() && use_meas {
+        GpuSource::Nvml
+    } else if raw.gpu_source != GpuSource::IdleOnly {
+        raw.gpu_source
+    } else if raw.gpu_util.is_some() {
+        GpuSource::PdhEstimated
+    } else {
+        GpuSource::IdleOnly
+    };
 
     ComputedReading {
         watts: chosen_total,
@@ -502,29 +760,29 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
         parts: PartsBreakdown {
             cpu: cpu_part,
             gpu: gpu_part,
-            rest: PartReading {
-                w: rest_w,
-                src: "gesch.".to_string(),
-            },
+            rest: rest_part,
             psu: PartReading {
                 w: chosen_loss,
-                src: "gesch.".to_string(),
-            },
-            mon: PartReading {
-                w: monitors,
-                src: if monitors_on {
-                    "gesch.".to_string()
-                } else {
+                src: if raw.battery.on_battery {
                     "aus".to_string()
+                } else {
+                    "gesch.".to_string()
                 },
             },
+            mon: mon_part,
         },
         eff: chosen_eff,
         util,
         gpu_util: raw.gpu_util,
         gpu_temp: raw.gpu_temp,
-        rapl: raw.rapl_available && cpu_meas.is_some(),
-        nv: raw.nv_available && gpu_meas.is_some(),
+        rapl: (raw.rapl_available || effective_cpu_source != CpuSource::Estimated)
+            && cpu_meas.is_some(),
+        nv: (raw.nv_available || raw.gpu_source == GpuSource::Nvml) && gpu_meas.is_some(),
+        cpu_source: effective_cpu_source,
+        gpu_source: effective_gpu_source,
+        battery: raw.battery,
+        monitor_factor: factor,
+        active_monitor_count: raw.active_monitor_count,
         top: raw.top.clone(),
         fg: raw.fg.clone(),
     }
@@ -582,8 +840,7 @@ mod tests {
             gpu_temp: None,
             rapl_available: true,
             nv_available: false,
-            top: Vec::new(),
-            fg: None,
+            ..Default::default()
         };
         let r = compute(&raw, &s, true);
         assert!(r.watts.is_finite() && r.watts > 0.0);
@@ -629,13 +886,113 @@ mod tests {
         // Swapped cpuIdleW/cpuMaxW sanitized cleanly
         assert_eq!(loaded.cpu_idle_w, 30.0);
         assert_eq!(loaded.cpu_max_w, 120.0);
+        // New v2.3 defaults applied cleanly to legacy settings.json
+        assert_eq!(loaded.psu_rating, "gold");
+        assert_eq!(loaded.high_watt_alert_w, 0.0);
 
         let mut updated = loaded.clone();
         updated.auto_probe_web_uis = true;
+        updated.psu_rating = "titanium".to_string();
+        updated.high_watt_alert_w = 450.0;
         updated.save_to(&dir);
         let reloaded = Settings::load_from(&dir);
         assert!(reloaded.auto_probe_web_uis);
+        assert_eq!(reloaded.psu_rating, "titanium");
+        assert_eq!(reloaded.high_watt_alert_w, 450.0);
         assert_eq!(reloaded.taskbar_offset_x, -30);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn psu_efficiency_curves_match_80_plus_tiers_and_bounds() {
+        // Exact 50% load anchors
+        assert!((psu_efficiency_for(500.0, 1000.0, "standard") - 0.82).abs() < 1e-6);
+        assert!((psu_efficiency_for(500.0, 1000.0, "bronze") - 0.88).abs() < 1e-6);
+        assert!((psu_efficiency_for(500.0, 1000.0, "silver") - 0.90).abs() < 1e-6);
+        assert!((psu_efficiency_for(500.0, 1000.0, "gold") - 0.91).abs() < 1e-6);
+        assert!((psu_efficiency_for(500.0, 1000.0, "platinum") - 0.94).abs() < 1e-6);
+        assert!((psu_efficiency_for(500.0, 1000.0, "titanium") - 0.96).abs() < 1e-6);
+        assert!((psu_efficiency_for(50.0, 100.0, "adapter") - 0.90).abs() < 1e-6);
+        // Unknown rating falls back to gold
+        assert!((psu_efficiency_for(500.0, 1000.0, "unknown") - 0.91).abs() < 1e-6);
+        // Low load (< 2%) drops realistically below 2% anchor, never dividing by zero
+        let low = psu_efficiency_for(5.0, 1000.0, "gold");
+        assert!((0.45..0.70).contains(&low), "low-load eff={low}");
+        // Overload (> 100%) droops below 100% anchor and stays sane
+        let over = psu_efficiency_for(1200.0, 1000.0, "gold");
+        assert!((0.65..0.88).contains(&over), "overload eff={over}");
+    }
+
+    #[test]
+    fn concave_cpu_curve_reaches_max_without_legacy_110_bug() {
+        let s = Settings {
+            mode: "estimated".to_string(),
+            cpu_idle_w: 20.0,
+            cpu_max_w: 120.0,
+            ..Default::default()
+        };
+        let raw_0 = RawSensorSample { util: 0.0, ..Default::default() };
+        let raw_50 = RawSensorSample { util: 50.0, ..Default::default() };
+        let raw_100 = RawSensorSample { util: 100.0, ..Default::default() };
+        let r0 = compute(&raw_0, &s, false);
+        let r50 = compute(&raw_50, &s, false);
+        let r100 = compute(&raw_100, &s, false);
+        assert!((r0.parts.cpu.w - 20.0).abs() < 1e-6);
+        assert!((r100.parts.cpu.w - 120.0).abs() < 1e-6);
+        // Concave powf(0.75): 50% load draws more than linear midpoint (70 W)
+        assert!(r50.parts.cpu.w > 75.0 && r50.parts.cpu.w < 85.0, "cpu_50={}", r50.parts.cpu.w);
+    }
+
+    #[test]
+    fn battery_discharge_uses_measured_system_power_and_bypasses_psu() {
+        let s = Settings {
+            mode: "measured".to_string(),
+            monitors: vec![MonitorConfig { name: "Built-in".into(), w: 15.0 }],
+            ..Default::default()
+        };
+        let raw = RawSensorSample {
+            cpu_w: Some(8.0),
+            util: 15.0,
+            gpu_w: None,
+            gpu_util: Some(0.0),
+            gpu_source: GpuSource::PdhEstimated,
+            cpu_source: CpuSource::RaplPackage,
+            rapl_available: true,
+            battery: BatteryInfo {
+                present: true,
+                on_battery: true,
+                percent: Some(74),
+                rate_w: Some(18.5),
+            },
+            ..Default::default()
+        };
+        let r = compute(&raw, &s, true);
+        assert!((r.watts - 18.5).abs() < 1e-6);
+        assert_eq!(r.eff, 1.0);
+        assert_eq!(r.parts.psu.w, 0.0);
+        assert_eq!(r.parts.mon.w, 0.0);
+        let sum = r.parts.cpu.w + r.parts.gpu.w + r.parts.rest.w;
+        assert!((sum - 18.5).abs() < 1e-6, "parts sum {sum} != 18.5");
+    }
+
+    #[test]
+    fn dpms_dimmed_and_active_monitor_count_scale_monitors_cleanly() {
+        let s = Settings {
+            monitors: vec![
+                MonitorConfig { name: "Mon A".into(), w: 40.0 },
+                MonitorConfig { name: "Mon B".into(), w: 60.0 },
+            ],
+            ..Default::default()
+        };
+        // Both active, full brightness -> 100 W
+        let raw_both = RawSensorSample { active_monitor_count: Some(2), ..Default::default() };
+        assert!((compute_with_monitor_factor(&raw_both, &s, 1.0).parts.mon.w - 100.0).abs() < 1e-6);
+        // Dimmed -> 50% (50 W)
+        assert!((compute_with_monitor_factor(&raw_both, &s, 0.5).parts.mon.w - 50.0).abs() < 1e-6);
+        // Off -> 0 W
+        assert_eq!(compute_with_monitor_factor(&raw_both, &s, 0.0).parts.mon.w, 0.0);
+        // Only 1 physical display active -> counts only first configured monitor (40 W)
+        let raw_one = RawSensorSample { active_monitor_count: Some(1), ..Default::default() };
+        assert!((compute_with_monitor_factor(&raw_one, &s, 1.0).parts.mon.w - 40.0).abs() < 1e-6);
     }
 }

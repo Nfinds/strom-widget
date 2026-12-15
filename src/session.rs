@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DT: f64 = 10.0; // s; larger gaps are sleep or a stall, not energy
 const LIVE_KEEP: usize = 1800; // samples (~1 h at 2 s)
@@ -158,6 +158,36 @@ impl Spike {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetricStats {
+    pub min: Option<f64>,
+    pub max: f64,
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl MetricStats {
+    pub fn record(&mut self, v: f64) {
+        if !v.is_finite() || v < 0.0 {
+            return;
+        }
+        self.min = Some(self.min.map_or(v, |m| m.min(v)));
+        if self.count == 0 || v > self.max {
+            self.max = v;
+        }
+        self.sum += v;
+        self.count += 1;
+    }
+
+    pub fn avg(&self) -> f64 {
+        if self.count > 0 {
+            self.sum / (self.count as f64)
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
@@ -169,6 +199,8 @@ pub struct SessionState {
     pub wh_measured: f64,
     pub wh_estimated: f64,
     pub peak: PeakRecord,
+    #[serde(default)]
+    pub min_w: Option<f64>,
     pub minutes: Vec<MinuteBucket>,
     pub spikes: Vec<Spike>,
     pub top_procs: HashMap<String, f64>,
@@ -236,11 +268,15 @@ pub struct SessionManager {
     pub s: SessionState,
     /// Last ~hour of samples; a ring buffer, old samples drop off the front.
     pub live: VecDeque<LiveSample>,
-    last_t: Option<u64>,
+    /// In-memory session min/avg/max telemetry for total, CPU, and GPU power.
+    pub total_stats: MetricStats,
+    pub cpu_stats: MetricStats,
+    pub gpu_stats: MetricStats,
+    last_instant: Option<Instant>,
     active_spike: Option<usize>,
     calm: u32,
     above: u32,
-    last_save: u64,
+    last_save_at: Option<Instant>,
 }
 
 impl SessionManager {
@@ -257,11 +293,14 @@ impl SessionManager {
             recovered: None,
             s: Self::fresh_state(),
             live: VecDeque::with_capacity(LIVE_KEEP + 1),
-            last_t: None,
+            total_stats: MetricStats::default(),
+            cpu_stats: MetricStats::default(),
+            gpu_stats: MetricStats::default(),
+            last_instant: None,
             active_spike: None,
             calm: 0,
             above: 0,
-            last_save: 0,
+            last_save_at: None,
         };
         // Recover first: it writes the interrupted session's archive, which the index and the
         // one-time day book rebuild then include.
@@ -331,6 +370,7 @@ impl SessionManager {
             wh_measured: 0.0,
             wh_estimated: 0.0,
             peak: PeakRecord { w: 0.0, t: now },
+            min_w: None,
             minutes: Vec::new(),
             spikes: Vec::new(),
             top_procs: HashMap::new(),
@@ -340,11 +380,14 @@ impl SessionManager {
     pub fn reset(&mut self) {
         self.s = Self::fresh_state();
         self.live.clear();
-        self.last_t = None;
+        self.total_stats = MetricStats::default();
+        self.cpu_stats = MetricStats::default();
+        self.gpu_stats = MetricStats::default();
+        self.last_instant = None;
         self.active_spike = None;
         self.calm = 0;
         self.above = 0;
-        self.last_save = 0;
+        self.last_save_at = None;
     }
 
     /// Where the end-of-session watcher leaves its marker (see endsession.rs).
@@ -382,17 +425,34 @@ impl SessionManager {
         Some(summary)
     }
 
-    /// Adds one reading. `net` is (download, upload) in bytes/s.
+    /// Adds one reading using monotonic `Instant` for `dt` (immune to NTP wall-clock jumps).
+    /// `net` is (download, upload) in bytes/s.
     pub fn add(&mut self, r: &ComputedReading, price_ct: f64, net: (f64, f64)) -> Option<Spike> {
-        let now = now_ms();
+        let now_inst = Instant::now();
         let dt = self
-            .last_t
-            .map(|lt| (now.saturating_sub(lt) as f64) / 1000.0)
+            .last_instant
+            .map(|lt| now_inst.duration_since(lt).as_secs_f64())
             .unwrap_or(2.0);
-        self.last_t = Some(now);
-        self.s.last = now;
+        self.last_instant = Some(now_inst);
+        self.add_with_timing(r, price_ct, net, now_ms(), dt)
+    }
 
-        if dt > 0.0 && dt <= MAX_DT {
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
+    /// Used when draining buffered samples captured while collapsed repaints were skipped.
+    pub fn add_with_timing(
+        &mut self,
+        r: &ComputedReading,
+        price_ct: f64,
+        net: (f64, f64),
+        now: u64,
+        dt: f64,
+    ) -> Option<Spike> {
+        self.last_instant = Some(Instant::now());
+        if now >= self.s.last {
+            self.s.last = now;
+        }
+
+        if dt.is_finite() && dt > 0.0 && dt <= MAX_DT {
             let h = dt / 3600.0;
             self.s.wh += r.watts * h;
             self.s.wh_measured += r.measured_w * h;
@@ -403,9 +463,15 @@ impl SessionManager {
             }
             self.days.add(now, dt, r.watts, price_ct, net.0, net.1);
         }
-        if r.watts > self.s.peak.w {
-            self.s.peak = PeakRecord { w: r.watts, t: now };
+        if r.watts.is_finite() && r.watts > 0.0 {
+            self.s.min_w = Some(self.s.min_w.map_or(r.watts, |m| m.min(r.watts)));
+            if r.watts > self.s.peak.w {
+                self.s.peak = PeakRecord { w: r.watts, t: now };
+            }
         }
+        self.total_stats.record(r.watts);
+        self.cpu_stats.record(r.parts.cpu.w);
+        self.gpu_stats.record(r.parts.gpu.w);
 
         self.live.push_back(LiveSample {
             t: now,
@@ -441,7 +507,10 @@ impl SessionManager {
         }
 
         let evt = self.detect_spike(r, now, dt, price_ct);
-        if now.saturating_sub(self.last_save) > 30_000 {
+        if self
+            .last_save_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
             self.save();
         }
         evt
@@ -588,7 +657,7 @@ impl SessionManager {
     }
 
     pub fn save(&mut self) {
-        self.last_save = now_ms();
+        self.last_save_at = Some(Instant::now());
         if self.days.is_dirty() {
             self.days.flush();
         }
@@ -712,5 +781,76 @@ impl SessionManager {
         }
         let file = self.sessions_dir.join(format!("{}.json", id));
         storage::read_json_with_fallback(&file).ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::power::{compute, RawSensorSample, Settings};
+
+    #[test]
+    fn tracks_session_min_avg_max_and_deserializes_legacy_state() {
+        let dir = std::env::temp_dir().join(format!("sw-session-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let s = Settings {
+            mode: "measured".to_string(),
+            rest_w: 30.0,
+            monitors: Vec::new(),
+            ..Default::default()
+        };
+
+        let samples = [
+            (30.0, 20.0), // low
+            (95.0, 180.0), // peak
+            (55.0, 60.0), // mid
+        ];
+        let base_t = now_ms();
+        for (idx, (cpu, gpu)) in samples.iter().enumerate() {
+            let raw = RawSensorSample {
+                cpu_w: Some(*cpu),
+                gpu_w: Some(*gpu),
+                util: 25.0,
+                rapl_available: true,
+                nv_available: true,
+                ..Default::default()
+            };
+            let r = compute(&raw, &s, false);
+            mgr.add_with_timing(&r, 35.0, (0.0, 0.0), base_t + (idx as u64) * 2000, 2.0);
+        }
+
+        assert!(mgr.s.min_w.is_some());
+        let min_w = mgr.s.min_w.unwrap();
+        assert!(min_w < mgr.s.peak.w);
+        assert_eq!(mgr.total_stats.count, 3);
+        assert_eq!(mgr.total_stats.min, Some(min_w));
+        assert_eq!(mgr.total_stats.max, mgr.s.peak.w);
+        assert!(mgr.total_stats.avg() > min_w && mgr.total_stats.avg() < mgr.s.peak.w);
+        assert_eq!(mgr.cpu_stats.min, Some(30.0));
+        assert_eq!(mgr.cpu_stats.max, 95.0);
+        assert!((mgr.cpu_stats.avg() - 60.0).abs() < 1e-6);
+        assert_eq!(mgr.gpu_stats.min, Some(20.0));
+        assert_eq!(mgr.gpu_stats.max, 180.0);
+
+        // Legacy current.json without "minW" deserializes cleanly with min_w = None
+        let legacy_json = r#"{
+            "id": "2026-01-01T00-00-00-000Z",
+            "start": 1000,
+            "last": 5000,
+            "wh": 1.2,
+            "cost": 0.04,
+            "whMeasured": 1.2,
+            "whEstimated": 1.1,
+            "peak": {"w": 150.0, "t": 3000},
+            "minutes": [],
+            "spikes": [],
+            "topProcs": {}
+        }"#;
+        let legacy: SessionState = serde_json::from_str(legacy_json).expect("legacy SessionState");
+        assert_eq!(legacy.min_w, None);
+        assert_eq!(legacy.peak.w, 150.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
