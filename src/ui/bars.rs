@@ -49,6 +49,15 @@ pub(crate) fn nice_binary_ceiling(v: f64) -> f64 {
     1024.0 * unit
 }
 
+/// Pure bounds-safe hover index mapper (guards empty bar slices and invalid slot widths).
+pub(crate) fn hovered_bar_index(bar_count: usize, rel_x: f32, slot: f32) -> Option<usize> {
+    if bar_count == 0 || !rel_x.is_finite() || !slot.is_finite() || slot <= 0.0 {
+        return None;
+    }
+    let idx = (rel_x / slot).floor().max(0.0) as usize;
+    Some(idx.min(bar_count - 1))
+}
+
 /// Draws a decimal-scaled bar chart (e.g. currency/cost in History).
 pub(crate) fn bar_chart(
     ui: &mut egui::Ui,
@@ -91,7 +100,7 @@ fn bar_chart_with_ceiling(
     let painter = ui.painter_at(rect.expand2(Vec2::new(0.0, 16.0)));
     let has_labels = bars.iter().any(|b| !b.label.is_empty());
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 44.0, rect.top() + 6.0),
+        Pos2::new(rect.left() + 50.0, rect.top() + 6.0),
         Pos2::new(
             rect.right(),
             rect.bottom() - if has_labels { 16.0 } else { 2.0 },
@@ -129,15 +138,10 @@ fn bar_chart_with_ceiling(
     let n = bars.len().max(1);
     let slot = plot.width() / n as f32;
     let gap = (slot * 0.25).min(3.0);
-    let hovered = if bars.is_empty() {
-        None
-    } else {
-        resp.hover_pos()
-            .filter(|p| plot.expand2(Vec2::new(0.0, 4.0)).contains(*p))
-            .map(|p| {
-                (((p.x - plot.left()) / slot).floor().max(0.0) as usize).min(bars.len() - 1)
-            })
-    };
+    let hovered = resp
+        .hover_pos()
+        .filter(|p| plot.expand2(Vec2::new(0.0, 4.0)).contains(*p))
+        .and_then(|p| hovered_bar_index(bars.len(), p.x - plot.left(), slot));
 
     for (i, b) in bars.iter().enumerate() {
         let x0 = plot.left() + i as f32 * slot + gap * 0.5;
@@ -380,5 +384,29 @@ mod tests {
         assert_eq!(nice_binary_ceiling(6.0 * mib), 8.0 * mib);
         assert_eq!(nice_binary_ceiling(9.2 * mib), 10.0 * mib);
         assert_eq!(nice_binary_ceiling(8.5 * gib), 10.0 * gib);
+        assert_eq!(nice_binary_ceiling(f64::NAN), 1024.0);
+    }
+
+    #[test]
+    fn decimal_ceiling_handles_steps_and_invalid_inputs() {
+        assert_eq!(nice_ceiling(0.0), 1.0);
+        assert_eq!(nice_ceiling(-10.0), 1.0);
+        assert_eq!(nice_ceiling(f64::NAN), 1.0);
+        assert!((nice_ceiling(0.3) - 0.5).abs() < 1e-9);
+        assert!((nice_ceiling(1.2) - 2.0).abs() < 1e-9);
+        assert!((nice_ceiling(2.4) - 2.5).abs() < 1e-9);
+        assert!((nice_ceiling(4.8) - 5.0).abs() < 1e-9);
+        assert!((nice_ceiling(8.5) - 10.0).abs() < 1e-9);
+        assert!((nice_ceiling(125.0) - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn empty_slice_hover_index_never_panics_and_clamps_bounds() {
+        assert_eq!(hovered_bar_index(0, 12.0, 10.0), None);
+        assert_eq!(hovered_bar_index(5, 12.0, 0.0), None);
+        assert_eq!(hovered_bar_index(5, f32::NAN, 10.0), None);
+        assert_eq!(hovered_bar_index(5, -4.0, 10.0), Some(0));
+        assert_eq!(hovered_bar_index(5, 25.0, 10.0), Some(2));
+        assert_eq!(hovered_bar_index(5, 999.0, 10.0), Some(4));
     }
 }

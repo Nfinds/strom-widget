@@ -144,9 +144,8 @@ impl Spike {
         }
         let mut who: Vec<String> = self.procs.iter().take(2).map(|p| p.n.clone()).collect();
         if let Some(ref fg) = self.fg {
-            if !who.contains(fg) {
-                who.insert(0, fg.clone());
-            }
+            who.retain(|w| !w.eq_ignore_ascii_case(fg));
+            who.insert(0, fg.clone());
         }
         if !who.is_empty() {
             parts.push(who.into_iter().take(2).collect::<Vec<_>>().join(", "));
@@ -879,11 +878,201 @@ mod tests {
         assert!(!out.contains("bigSpikes"));
 
         // Localizes both DE and EN stored reason strings cleanly.
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
         crate::i18n::set_en(true);
         assert_eq!(localize_reason("Gute Nacht"), "Good night");
         assert_eq!(localize_reason("Energiesparmodus"), "Sleep");
         crate::i18n::set_en(false);
         assert_eq!(localize_reason("Good night"), "Gute Nacht");
         assert_eq!(localize_reason("widget closed"), "Widget beendet");
+        crate::i18n::set_en(prev_en);
+    }
+
+    fn make_reading(watts: f64, cpu_w: f64, gpu_w: f64, fg: Option<&str>) -> ComputedReading {
+        let mut r = ComputedReading::placeholder(&Settings::default());
+        r.watts = watts;
+        r.measured_w = watts;
+        r.estimated_w = watts * 0.95;
+        r.parts.cpu.w = cpu_w;
+        r.parts.gpu.w = gpu_w;
+        r.fg = fg.map(str::to_string);
+        r.top = vec![TopProcSample {
+            n: "blender".to_string(),
+            c: 75.0,
+        }];
+        r
+    }
+
+    #[test]
+    fn spike_detection_triggers_accumulates_and_closes_after_calm() {
+        let dir = std::env::temp_dir().join(format!("sw-session-spike-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+
+        // 20 calm baseline samples at 150 W (threshold = 150 + max(52.5, 60) = 210 W).
+        for i in 0..20u64 {
+            let r = make_reading(150.0, 30.0, 20.0, Some("Code"));
+            assert!(mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + i * 2000, 2.0).is_none());
+        }
+        assert_eq!(mgr.s.spikes.len(), 0);
+
+        // 1st high sample does NOT trigger yet (requires above >= 2).
+        let hi1 = make_reading(260.0, 110.0, 50.0, Some("Blender"));
+        assert!(mgr.add_with_timing(&hi1, 35.0, (0.0, 0.0), t0 + 40_000, 2.0).is_none());
+        assert_eq!(mgr.s.spikes.len(), 0);
+
+        // 2nd consecutive high sample triggers the spike!
+        let hi2 = make_reading(290.0, 130.0, 60.0, Some("Blender"));
+        let started = mgr.add_with_timing(&hi2, 35.0, (0.0, 0.0), t0 + 42_000, 2.0);
+        assert!(started.is_some());
+        assert_eq!(mgr.s.spikes.len(), 1);
+        assert_eq!(mgr.unseen(), 1);
+
+        // 3rd high sample raises peak and accumulates extra Wh/ct.
+        let hi3 = make_reading(320.0, 150.0, 70.0, Some("Blender"));
+        assert!(mgr.add_with_timing(&hi3, 35.0, (0.0, 0.0), t0 + 44_000, 2.0).is_none());
+
+        // 3 calm samples close the active spike cleanly.
+        let calm = make_reading(150.0, 30.0, 20.0, Some("Code"));
+        assert!(mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 46_000, 2.0).is_none());
+        assert!(mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 48_000, 2.0).is_none());
+        let closed = mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 50_000, 2.0);
+        let sp = closed.expect("spike closes on 3rd calm sample");
+        assert!((sp.peak - 320.0).abs() < 1e-6);
+        assert!(sp.extra_wh > 0.1);
+        assert!(sp.extra_ct > 0.0);
+        assert!((sp.cpu_rise - 120.0).abs() < 1e-6);
+        let cause = sp.cause_line();
+        assert!(cause.contains("Blender"), "cause={cause}");
+        assert!(!cause.contains("blender"), "duplicate lowercase entry in cause={cause}");
+
+        mgr.mark_seen();
+        assert_eq!(mgr.unseen(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_accumulation_ignores_gaps_over_max_dt_and_compacts_minutes() {
+        let dir = std::env::temp_dir().join(format!("sw-session-accum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+
+        let r = make_reading(180.0, 40.0, 30.0, None);
+        // Normal 2 s sample adds 180 * (2/3600) = 0.1 Wh, cost = 0.0001 * 40 = 0.004 ct.
+        mgr.add_with_timing(&r, 40.0, (0.0, 0.0), t0 + 2_000, 2.0);
+        let wh_after_one = mgr.s.wh;
+        assert!((wh_after_one - 0.1).abs() < 1e-6);
+        assert!((mgr.s.cost - 0.004).abs() < 1e-9);
+
+        // Gap of 25 s (> MAX_DT = 10 s) must NOT integrate bogus energy.
+        mgr.add_with_timing(&r, 40.0, (0.0, 0.0), t0 + 27_000, 25.0);
+        assert!((mgr.s.wh - wh_after_one).abs() < 1e-9);
+
+        // compact_minute averages raw sum/n buckets and preserves pre-averaged buckets.
+        let raw_bucket = MinuteBucket {
+            t: t0,
+            sum: 400.0,
+            avg: None,
+            max: 120.0,
+            cpu: 100.0,
+            gpu: 80.0,
+            n: 4,
+        };
+        let cm = compact_minute(&raw_bucket);
+        assert_eq!(cm.avg, 100.0);
+        assert_eq!(cm.cpu, 25.0);
+        assert_eq!(cm.gpu, 20.0);
+
+        let pre_avg = MinuteBucket {
+            t: t0,
+            sum: 0.0,
+            avg: Some(152.4),
+            max: 160.2,
+            cpu: 28.0,
+            gpu: 12.0,
+            n: 1,
+        };
+        let cm2 = compact_minute(&pre_avg);
+        assert_eq!(cm2.avg, 152.0);
+        assert_eq!(cm2.max, 160.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_archive_roundtrip_and_path_traversal_rejection() {
+        let dir = std::env::temp_dir().join(format!("sw-session-fin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+
+        let r = make_reading(200.0, 50.0, 60.0, Some("Game"));
+        for i in 1..=35u64 {
+            mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + i * 2000, 2.0);
+        }
+        let summary = mgr.finalize("Good night");
+        assert_eq!(mgr.session_count(), 1);
+        assert!(!mgr.current_file.exists());
+
+        let loaded = mgr
+            .load_session_detail(&summary.id)
+            .expect("archived session detail loads cleanly");
+        assert_eq!(loaded.summary.id, summary.id);
+        assert!((loaded.summary.avg_w - 200.0).abs() < 2.0);
+
+        // Path traversal IDs must always be rejected.
+        assert!(mgr.load_session_detail("../settings").is_none());
+        assert!(mgr.load_session_detail(r"..\settings").is_none());
+        assert!(mgr.load_session_detail("").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_previous_uses_shutdown_marker_and_archives_session() {
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+        crate::i18n::set_en(true);
+
+        let dir = std::env::temp_dir().join(format!("sw-session-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let state = SessionState {
+            id: "2026-12-15T10-00-00-000Z".to_string(),
+            start: 1_000_000,
+            last: 1_120_000, // 120 s >= 60 s minimum
+            wh: 6.0,
+            cost: 0.21,
+            wh_measured: 4.0,
+            wh_estimated: 2.0,
+            peak: PeakRecord { w: 220.0, t: 1_060_000 },
+            min_w: Some(150.0),
+            minutes: Vec::new(),
+            spikes: Vec::new(),
+            top_procs: HashMap::new(),
+        };
+        storage::atomic_write_json(&dir.join("current.json"), &state).unwrap();
+        let marker = EndMarker {
+            kind: EndKind::Shutdown,
+            t: 1_130_000,
+        };
+        storage::atomic_write_json(&dir.join(endsession::MARKER_FILE), &marker).unwrap();
+
+        let mgr = SessionManager::new(dir.clone());
+        let rec = mgr.recovered.as_ref().expect("previous session recovered");
+        assert_eq!(rec.id, "2026-12-15T10-00-00-000Z");
+        assert_eq!(rec.reason, "PC shut down or restarted");
+        assert_eq!(mgr.session_count(), 1);
+        assert!(!dir.join("current.json").exists());
+        assert!(!dir.join(endsession::MARKER_FILE).exists());
+
+        crate::i18n::set_en(prev_en);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

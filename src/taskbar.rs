@@ -960,4 +960,57 @@ mod tests {
             assert!(!m.is_empty());
         }
     }
+
+    #[test]
+    fn collapsed_strip_rect_clamps_offsets_and_centers_vertically() {
+        let tb = TaskbarGeometry {
+            taskbar_left: 0,
+            taskbar_top: 1020,
+            taskbar_right: 1920,
+            taskbar_bottom: 1080,
+            tray_left: 1620,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1020,
+            scale_factor: 1.5, // 1280 x 720 logical, taskbar height 40 pt, tray_left 1080 pt
+        };
+        let (x0, y0, w0, h0, grows_up) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 0);
+        assert!(grows_up);
+        assert_eq!(w0, 248.0);
+        assert_eq!(h0, 36.0);
+        assert!((y0 - 682.0).abs() < 0.5, "expected centered y=682, got {y0}");
+        assert!((x0 - (1080.0 - 8.0 - 248.0)).abs() < 0.5);
+
+        // Extreme negative offset must stay >= taskbar_left + 40 pt.
+        let (x_min, _, _, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, -5000);
+        assert!(x_min >= 40.0 - 0.5, "x_min={x_min}");
+
+        // Extreme positive offset must keep strip right edge <= taskbar_right - 20 pt.
+        let (x_max, _, w_max, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 5000);
+        assert!(x_max + w_max <= 1280.0 - 20.0 + 0.5, "right={}", x_max + w_max);
+    }
+
+    #[test]
+    fn flyout_stays_within_negative_coordinate_secondary_monitor_work_area() {
+        // Secondary monitor to the left of primary (x = -1920..0, y = 0..1080, 100% DPI).
+        let tb = TaskbarGeometry {
+            taskbar_left: -1920,
+            taskbar_top: 1032,
+            taskbar_right: 0,
+            taskbar_bottom: 1080,
+            tray_left: -108,
+            work_left: -1920,
+            work_top: 0,
+            work_right: 0,
+            work_bottom: 1032,
+            scale_factor: 1.0,
+        };
+        let (x, y, w, h, grows_up) = compute_taskbar_rect_pure(tb, true, 138, 456, 800, 0);
+        assert!(grows_up);
+        assert_eq!(w, 456.0);
+        assert_eq!(h, 800.0);
+        assert!(x >= -1912.0 && x + w <= -8.0, "x={x}, right={}", x + w);
+        assert!(y >= 8.0 && y + h <= 1032.0, "y={y}, bottom={}", y + h);
+    }
 }

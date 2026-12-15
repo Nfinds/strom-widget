@@ -44,9 +44,10 @@ and start it. It docks into the taskbar.
 
 ## Your data stays on your PC
 
-Settings and sessions live in `%APPDATA%\Strom-Widget`, and the widget sends nothing anywhere. It
-only talks to your own local ports (for System & Ports) and, if you ask it something, to the
-Claude CLI on your machine.
+Settings and sessions live in `%APPDATA%\Strom-Widget`, and the widget sends nothing anywhere.
+Local listening ports are listed passively (active local Web-UI checks only run when you click
+**Scan Web UIs** or opt in, protected by an OAuth/DB safety shield), and if you ask it a question
+it talks only to the Claude CLI on your machine.
 
 ## Build it yourself
 
@@ -55,5 +56,5 @@ in [development](docs/development.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Made by [Nfinds](https://github.com/Nfinds) together with
+MIT, see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Made by [Nfinds](https://github.com/Nfinds) together with
 [Claude](https://claude.com/claude-code) (Anthropic), which wrote most of the code.

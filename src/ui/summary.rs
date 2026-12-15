@@ -159,9 +159,17 @@ impl StromWidgetApp {
                             .color(pal.ink),
                     );
                     ui.label(
-                        RichText::new(tr!("{} Spikes", "{} spikes", sum.spikes))
-                            .font(FontId::monospace(TYPE_MD))
-                            .color(pal.ink_muted),
+                        RichText::new(format!(
+                            "{} {}",
+                            sum.spikes,
+                            if sum.spikes == 1 {
+                                t("Spike", "spike")
+                            } else {
+                                t("Spikes", "spikes")
+                            }
+                        ))
+                        .font(FontId::monospace(TYPE_MD))
+                        .color(pal.ink_muted),
                     );
                 });
 

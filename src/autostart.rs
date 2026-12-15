@@ -117,6 +117,18 @@ mod tests {
     }
 
     #[test]
+    fn encode_reg_sz_wide_handles_unicode_and_empty_safely() {
+        let empty = encode_reg_sz_wide("");
+        assert_eq!(empty, vec![0u16]);
+
+        let unicode_path = format_run_command(r"D:\Tools\Übersicht\Strom-Widget.exe");
+        let wide = encode_reg_sz_wide(&unicode_path);
+        assert_eq!(wide.last(), Some(&0));
+        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(decoded, r#""D:\Tools\Übersicht\Strom-Widget.exe""#);
+    }
+
+    #[test]
     #[ignore = "mutates live HKCU Windows Registry; run explicitly with -- --ignored"]
     fn roundtrip_test_value() {
         let name = "Strom-Widget-SelfTest";

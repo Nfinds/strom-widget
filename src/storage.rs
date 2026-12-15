@@ -300,4 +300,41 @@ mod tests {
         assert!(!is_valid_session_id("foo.json"));
         assert!(!is_valid_session_id("with space"));
     }
+
+    #[test]
+    fn atomic_write_pretty_creates_nested_parent_directories() {
+        let dir = temp_dir("nested_pretty");
+        let path = dir.join("deep").join("sub").join("settings.json");
+        let val = Sample {
+            count: 7,
+            label: "nested".to_string(),
+        };
+        atomic_write_json_pretty(&path, &val).expect("pretty write");
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains('\n'), "pretty JSON should be multi-line");
+        let loaded: Sample = read_json_with_fallback(&path).unwrap().unwrap();
+        assert_eq!(loaded, val);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_truncated_primary_recovers_from_bak_and_quarantines() {
+        let dir = temp_dir("empty_primary");
+        let path = dir.join("current.json");
+        let good = Sample {
+            count: 99,
+            label: "power-cut-safe".to_string(),
+        };
+        atomic_write_json(&path, &good).expect("write 1");
+        atomic_write_json(&path, &good).expect("write 2 -> .bak");
+        // Simulate NTFS zero-length truncation after sudden power loss.
+        fs::write(&path, b"").expect("truncate primary");
+
+        let recovered: Sample = read_json_with_fallback(&path)
+            .expect("recovers via .bak")
+            .expect("some");
+        assert_eq!(recovered, good);
+        assert!(corrupt_path(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

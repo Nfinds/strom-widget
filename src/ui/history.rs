@@ -46,18 +46,115 @@ pub(crate) fn fmt_kwh(wh: f64) -> String {
     format!("{} kWh", fmt_dec(wh / 1000.0, 1))
 }
 
-/// RFC 4180 CSV field escaping: quotes fields containing the delimiter, quotes, CR, or LF,
-/// and doubles internal double-quotes.
+/// RFC 4180 CSV field escaping with spreadsheet formula-injection protection:
+/// - Neutralizes leading formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) with a leading `'`.
+/// - Quotes fields containing the delimiter, quotes, CR, or LF, doubling internal quotes.
 pub(crate) fn csv_escape(field: &str, delim: char) -> String {
-    if field.contains(delim)
-        || field.contains('"')
-        || field.contains('\n')
-        || field.contains('\r')
+    let safe = match field.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{}", field),
+        _ => field.to_string(),
+    };
+    if safe.contains(delim)
+        || safe.contains('"')
+        || safe.contains('\n')
+        || safe.contains('\r')
     {
-        format!("\"{}\"", field.replace('"', "\"\""))
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        field.to_string()
+        safe
     }
+}
+
+/// Builds the RFC 4180 CSV string for all recorded days (without BOM; caller prepends BOM).
+pub(crate) fn build_csv_export(days: &crate::daybook::DayBook, currency: &str, en: bool) -> String {
+    let delim = if en { ',' } else { ';' };
+    let dec = if en { "." } else { "," };
+    let num = |v: f64, p: usize| format!("{:.*}", p, v).replace('.', dec);
+    let headers = if en {
+        [
+            "Date",
+            "kWh",
+            "Cost",
+            "Currency",
+            "Running h",
+            "Average W",
+            "Peak W",
+            "Download GB",
+            "Upload GB",
+        ]
+    } else {
+        [
+            "Datum",
+            "kWh",
+            "Kosten",
+            "W\u{00e4}hrung",
+            "Laufzeit h",
+            "Durchschnitt W",
+            "Spitze W",
+            "Download GB",
+            "Upload GB",
+        ]
+    };
+    let sep = delim.to_string();
+    let mut out = headers
+        .iter()
+        .map(|h| csv_escape(h, delim))
+        .collect::<Vec<_>>()
+        .join(&sep);
+    out.push_str("\r\n");
+
+    for (day, s) in days.all() {
+        let fields = [
+            day.to_string(),
+            num(s.wh / 1000.0, 3),
+            num(s.cost / 100.0, 2),
+            currency.to_string(),
+            num(s.on_s / 3600.0, 2),
+            num(s.avg_w(), 0),
+            num(s.peak_w, 0),
+            num(s.rx / 1_073_741_824.0, 3),
+            num(s.tx / 1_073_741_824.0, 3),
+        ];
+        let row = fields
+            .iter()
+            .map(|f| csv_escape(f, delim))
+            .collect::<Vec<_>>()
+            .join(&sep);
+        out.push_str(&row);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Builds the structured JSON export payload for daily totals and completed sessions.
+pub(crate) fn build_json_export(
+    days: &crate::daybook::DayBook,
+    sessions: &[SessionSummary],
+    currency: &str,
+    price_ct: f64,
+) -> serde_json::Value {
+    let days_json: Vec<serde_json::Value> = days
+        .all()
+        .map(|(day, s)| {
+            serde_json::json!({
+                "date": day.to_string(),
+                "kwh": (s.wh / 1000.0 * 1000.0).round() / 1000.0,
+                "cost": (s.cost / 100.0 * 100.0).round() / 100.0,
+                "runningHours": (s.on_s / 3600.0 * 100.0).round() / 100.0,
+                "avgW": s.avg_w().round(),
+                "peakW": s.peak_w.round(),
+                "downloadBytes": s.rx.round(),
+                "uploadBytes": s.tx.round(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "exportedAt": chrono::Utc::now().to_rfc3339(),
+        "currency": currency,
+        "priceCtPerKwh": price_ct,
+        "days": days_json,
+        "sessions": sessions,
+    })
 }
 
 /// "+8 %" / "−5 %" of `now` against `before`, using theme-verified semantic colors.
@@ -855,63 +952,11 @@ impl StromWidgetApp {
 
     /// Exports all recorded days as RFC 4180 CSV (semicolon in DE, comma in EN, UTF-8 BOM).
     fn export_csv(&self) -> Result<PathBuf, String> {
-        let en = i18n::is_en();
-        let delim = if en { ',' } else { ';' };
-        let num = |v: f64, p: usize| fmt_dec(v, p);
-        let headers = if en {
-            [
-                "Date",
-                "kWh",
-                "Cost",
-                "Currency",
-                "Running h",
-                "Average W",
-                "Peak W",
-                "Download GB",
-                "Upload GB",
-            ]
-        } else {
-            [
-                "Datum",
-                "kWh",
-                "Kosten",
-                "W\u{00e4}hrung",
-                "Laufzeit h",
-                "Durchschnitt W",
-                "Spitze W",
-                "Download GB",
-                "Upload GB",
-            ]
-        };
-        let mut out = headers
-            .iter()
-            .map(|h| csv_escape(h, delim))
-            .collect::<Vec<_>>()
-            .join(&delim.to_string());
-        out.push_str("\r\n");
-
-        let cur = self.settings.currency.as_str();
-        for (day, s) in self.session_mgr.days.all() {
-            let fields = [
-                day.to_string(),
-                num(s.wh / 1000.0, 3),
-                num(s.cost / 100.0, 2),
-                cur.to_string(),
-                num(s.on_s / 3600.0, 2),
-                num(s.avg_w(), 0),
-                num(s.peak_w, 0),
-                num(s.rx / 1_073_741_824.0, 3),
-                num(s.tx / 1_073_741_824.0, 3),
-            ];
-            let row = fields
-                .iter()
-                .map(|f| csv_escape(f, delim))
-                .collect::<Vec<_>>()
-                .join(&delim.to_string());
-            out.push_str(&row);
-            out.push_str("\r\n");
-        }
-
+        let out = build_csv_export(
+            &self.session_mgr.days,
+            self.settings.currency.as_str(),
+            i18n::is_en(),
+        );
         let dir = export_directory()?;
         let stamp = daybook::today().format("%Y-%m-%d");
         let path = dir.join(format!("strom-widget-history-{}.csv", stamp));
@@ -923,31 +968,13 @@ impl StromWidgetApp {
 
     /// Exports daily history and completed sessions as formatted JSON.
     fn export_json(&self) -> Result<PathBuf, String> {
-        let days: Vec<serde_json::Value> = self
-            .session_mgr
-            .days
-            .all()
-            .map(|(day, s)| {
-                serde_json::json!({
-                    "date": day.to_string(),
-                    "kwh": (s.wh / 1000.0 * 1000.0).round() / 1000.0,
-                    "cost": (s.cost / 100.0 * 100.0).round() / 100.0,
-                    "runningHours": (s.on_s / 3600.0 * 100.0).round() / 100.0,
-                    "avgW": s.avg_w().round(),
-                    "peakW": s.peak_w.round(),
-                    "downloadBytes": s.rx.round(),
-                    "uploadBytes": s.tx.round(),
-                })
-            })
-            .collect();
         let sessions = self.session_mgr.list_sessions(usize::MAX);
-        let payload = serde_json::json!({
-            "exportedAt": chrono::Utc::now().to_rfc3339(),
-            "currency": self.settings.currency,
-            "priceCtPerKwh": self.settings.price_ct,
-            "days": days,
-            "sessions": sessions,
-        });
+        let payload = build_json_export(
+            &self.session_mgr.days,
+            &sessions,
+            &self.settings.currency,
+            self.settings.price_ct,
+        );
         let dir = export_directory()?;
         let stamp = daybook::today().format("%Y-%m-%d");
         let path = dir.join(format!("strom-widget-history-{}.json", stamp));
@@ -959,14 +986,76 @@ impl StromWidgetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daybook::DayBook;
+    use crate::session::PeakRecord;
+    use chrono::TimeZone;
 
     #[test]
-    fn csv_escape_handles_rfc4180_special_characters() {
+    fn csv_escape_handles_rfc4180_and_formula_injection_safety() {
         assert_eq!(csv_escape("plain", ','), "plain");
         assert_eq!(csv_escape("1,23", ','), "\"1,23\"");
         assert_eq!(csv_escape("1,23", ';'), "1,23");
         assert_eq!(csv_escape("a;b", ';'), "\"a;b\"");
         assert_eq!(csv_escape("say \"hi\"", ','), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_escape("line1\nline2", ','), "\"line1\nline2\"");
+
+        // Spreadsheet formula injection prefixes are neutralized with a leading apostrophe.
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0", ','), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+SUM(A1:A2)", ','), "'+SUM(A1:A2)");
+        assert_eq!(csv_escape("-2+3", ','), "'-2+3");
+        assert_eq!(csv_escape("@SUM(1,2)", ','), "\"'@SUM(1,2)\"");
+        assert_eq!(csv_escape("\t=1+1", ','), "'\t=1+1");
+    }
+
+    #[test]
+    fn csv_and_json_export_builders_match_locale_and_schema() {
+        let mut book = DayBook::empty(&std::env::temp_dir());
+        let ts = Local
+            .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        book.add(ts, 3600.0, 200.0, 35.0, 1_048_576.0, 262_144.0);
+
+        let csv_en = build_csv_export(&book, "USD", true);
+        let lines_en: Vec<&str> = csv_en.lines().collect();
+        assert_eq!(
+            lines_en[0],
+            "Date,kWh,Cost,Currency,Running h,Average W,Peak W,Download GB,Upload GB"
+        );
+        assert!(lines_en[1].starts_with("2026-12-15,0.200,0.07,USD,1.00,200,200,"));
+
+        let csv_de = build_csv_export(&book, "EUR", false);
+        let lines_de: Vec<&str> = csv_de.lines().collect();
+        assert_eq!(
+            lines_de[0],
+            "Datum;kWh;Kosten;W\u{00e4}hrung;Laufzeit h;Durchschnitt W;Spitze W;Download GB;Upload GB"
+        );
+        assert!(lines_de[1].starts_with("2026-12-15;0,200;0,07;EUR;1,00;200;200;"));
+
+        let sessions = vec![SessionSummary {
+            id: "2026-12-15T12-00-00-000Z".to_string(),
+            start: ts,
+            end: ts + 3_600_000,
+            reason: "Good night".to_string(),
+            dur_s: 3600.0,
+            wh: 200.0,
+            cost: 7.0,
+            avg_w: 200.0,
+            wh_measured: 150.0,
+            wh_estimated: 50.0,
+            peak: PeakRecord { w: 260.0, t: ts + 1000 },
+            spikes: 1,
+            top: Vec::new(),
+        }];
+        let json = build_json_export(&book, &sessions, "EUR", 35.0);
+        assert!(json.get("exportedAt").and_then(|v| v.as_str()).is_some());
+        assert_eq!(json["currency"], "EUR");
+        assert_eq!(json["priceCtPerKwh"], 35.0);
+        assert_eq!(json["days"].as_array().unwrap().len(), 1);
+        assert_eq!(json["days"][0]["date"], "2026-12-15");
+        assert_eq!(json["days"][0]["avgW"], 200.0);
+        assert_eq!(json["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(json["sessions"][0]["id"], "2026-12-15T12-00-00-000Z");
     }
 }

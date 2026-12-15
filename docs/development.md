@@ -2,12 +2,15 @@
 
 [Back to the README](../README.md) · [Features](features.md) · [How it measures](how-it-measures.md)
 
-Strom-Widget is written in Rust with [egui](https://github.com/emilk/egui). The interface uses the
-Windows system fonts; no fonts are bundled.
+Strom-Widget is written in Rust (edition 2021) with [egui](https://github.com/emilk/egui) /
+`eframe` (`default-features = false`, `glow` + `accesskit`). **Zero fonts are bundled**:
+`epaint_default_fonts` is excluded at build time, and the interface loads Windows system fonts
+(`SegUIVar.ttf` / `segoeui.ttf`, `CascadiaMono.ttf` / `consola.ttf`, `seguisym.ttf`) directly from
+`%WINDIR%\Fonts`.
 
 ## Build it yourself
 
-You need the stable Rust toolchain (MSVC).
+You need the stable Rust toolchain (`x86_64-pc-windows-msvc`).
 
 ```powershell
 git clone https://github.com/Nfinds/strom-widget.git
@@ -15,25 +18,65 @@ cd strom-widget
 .\build-release.ps1
 ```
 
-The script builds a release exe with no local paths inside it and puts `Strom-Widget.exe` next to
-the script. Plain `cargo build --release` works too.
+The script remaps local paths out of the binary and writes `Strom-Widget.exe` next to the script.
+Plain `cargo build --release --locked` works too.
 
-Check a change with `cargo test` and `cargo clippy --all-targets -- -D warnings`. CI runs both on
-every push.
+## Tests, linting & license compliance
 
-## Rebuild the images
+Run the full local verification suite before opening a PR (CI enforces all four checks on Windows):
 
 ```powershell
-Strom-Widget.exe --self-test-screenshots <folder> --demo-data --zoom 2
+cargo build --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo deny check licenses
 ```
 
-It opens every tab once, saves a PNG of each and exits. It can run next to a running widget, but
-reads its data from `%APPDATA%`, so point `APPDATA` at a folder with example data first.
-`--demo-data` swaps your ports and programs for example ones and fills the current session with
-72 minutes of example readings and one spike.
+- **Unit tests (`cargo test --locked`):** 85+ deterministic unit tests covering atomic `.bak`
+  storage, all 7 PSU 80 PLUS efficiency curves, GPU `Nvml`/`PdhEstimated`/`IdleOnly` paths,
+  battery discharge mode, DPMS scaling, v2.2.0 `settings.json` backwards compatibility, the 5-layer
+  OAuth port-probing shield (including a live loopback zero-probe test), UTF-8 `<title>` parsing,
+  multi-socket RAPL filtering, IPv6 formatting, WCAG 2.1 AA contrast across all 12 themes, spike
+  detection, hysteresis alerts, RFC 4180 CSV + formula-injection safety, JSON export schema,
+  locale formatting, Claude CLI path safety, and multi-monitor/HiDPI taskbar geometry. Zero tests
+  touch the live HKCU registry or `%APPDATA%\Strom-Widget` (the live HKCU round-trip test is
+  `#[ignore]`).
+- **Zero-warning hygiene:** Zero crate-level lint suppressions; `cargo clippy --all-targets --locked -- -D warnings` must pass with 0 warnings.
+- **Permissive license policy (`deny.toml` & `THIRD_PARTY_NOTICES.md`):** `deny.toml` enforces a
+  strict permissive-only SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `0BSD`, `ISC`,
+  `Zlib`, `Unlicense`, `CC0-1.0`, `BSL-1.0`, `Unicode-3.0`) and rejects `OFL-1.1`, `UFL-1.0`,
+  `MPL-2.0`, `GPL-*`, `LGPL-*`, and non-OSI licenses. `THIRD_PARTY_NOTICES.md` documents every
+  compiled Windows dependency and is published with every release.
 
-The pictures in [`docs/img`](img) built from HTML are screenshots of their source pages at the
-stated size:
+## Visual self-test & screenshots
+
+```powershell
+.\Strom-Widget.exe --self-test-screenshots <folder> --demo-data --zoom 2
+```
+
+- **Auto-isolated `%APPDATA%`:** Before loading settings or spawning threads, `--self-test-screenshots`
+  automatically redirects `%APPDATA%` to a temporary directory and deletes it on exit — it never
+  reads or modifies your real `%APPDATA%\Strom-Widget` and can run safely beside a live widget.
+- **Frozen deterministic demo data:** `--demo-data` disables live hardware polling completely and
+  seeds a 72-minute session with a Blender spike, 28 days of history/network data, two archived
+  sessions, and IPv4 + IPv6 demo ports.
+- **Shot matrix & validation:** Captures 9 PNGs (`compact-strip.png`, `expanded-live.png`,
+  `history.png`, `network.png`, `system-ports.png`, `settings.png`, `brand-light-live.png`,
+  `summary.png`, and `claude-open.png`), enforces a 60-second watchdog timeout, and verifies every
+  saved PNG on disk (`> 2 KB`, valid PNG decoding, expected minimum dimensions, and non-solid color
+  content) before exiting `0`.
+
+## Background footprint benchmarking
+
+Measure idle CPU %, thread wakeups/s, working set, and private memory of a running collapsed
+instance with the included PowerShell scripts:
+
+```powershell
+powershell -NoProfile -File tools\measure.ps1 -Seconds 30 -Name Strom-Widget
+powershell -NoProfile -File tools\threads.ps1 -Seconds 10 -Name Strom-Widget
+```
+
+The composite images in [`docs/img`](img) built from HTML are screenshots of their source pages:
 
 | Image | Source | Size |
 |---|---|---|
@@ -47,35 +90,35 @@ The icon is [`assets/icon.svg`](../assets/icon.svg); sizes of 32 px and below in
 
 | Path | Content |
 |---|---|
-| `src/main.rs` | The app state, the sensor thread, the window geometry and start-up |
-| `src/ui/strip.rs` | The collapsed strip, in the taskbar or in a screen corner |
-| `src/ui/flyout.rs`, `chart.rs`, `bars.rs` | The expanded panel: header, tab bar, footer, the power chart and the bar charts |
-| `src/ui/live.rs`, `history.rs`, `net.rs`, `system.rs` | One file per tab: Now, History, Network, System & Ports |
-| `src/ui/spikes.rs` | The spike details, opened from the Now tab |
-| `src/ui/settings.rs`, `summary.rs`, `claude_bar.rs` | The settings page, the session receipt and the questions to Claude |
-| `src/power.rs` | The power model: measured and estimated watts, settings |
-| `src/sensors.rs` | RAPL, NVML, network, RAM, listening ports and the probe for local web interfaces |
-| `src/procs.rs` | All processes with CPU and memory from one Windows call |
-| `src/session.rs` | Sessions, spikes, the session index, and saving them continuously |
-| `src/daybook.rs` | Energy, cost and network volume per day and hour (`days.json`), and the forecast |
-| `src/endsession.rs` | Notices shutdown, sign-out and sleep, so a session says how it ended |
-| `src/taskbar.rs` | Docking into the Windows taskbar and the corner placements |
-| `src/theme.rs` | Colours, the energy label and the drawn icons |
-| `src/claude.rs` | Asking the local Claude CLI, off the UI thread |
-| `src/i18n.rs`, `src/autostart.rs` | German and English, start with Windows |
-| `src/format.rs` | Money, time and size formatting |
-| `src/selftest.rs` | The screenshot self-test and its example data |
-| `assets/` | The icon |
-| `docs/` | These pages, the images and the sources of the hero and tabs pictures |
+| `src/main.rs` | App state, Condvar-driven sensor thread, EcoQoS/WS trim, keyboard shortcuts, and start-up |
+| `src/storage.rs` | Atomic durable writes (`sync_all` + `MoveFileExW`), `.bak` fallback recovery, `.corrupt` quarantine, and session ID validation |
+| `src/power.rs` | Power model (measured/estimated/battery), 80 PLUS PSU curves, DPMS monitor scaling, and backwards-compatible settings |
+| `src/sensors.rs` | Multi-socket PDH RAPL, multi-GPU NVML + PDH GPU Engine fallback, battery IOCTL, RAM/network, IPv4+IPv6 listeners, and 5-layer OAuth-safe Web-UI scanner |
+| `src/procs.rs` | Bounds-checked `NtQuerySystemInformation` process sampler (CPU & working set in one syscall) |
+| `src/session.rs` | Session energy integration, spike detection, Min/Avg/Max stats, localized reasons, and crash recovery |
+| `src/daybook.rs` | Per-day and per-hour energy/cost/network totals (`days.json`) and month/year projections |
+| `src/endsession.rs` | Hidden top-level Win32 watcher for `WM_ENDSESSION`, sleep, and `GUID_CONSOLE_DISPLAY_STATE` DPMS notifications |
+| `src/taskbar.rs` | Event-driven z-order guardian, PID-verified HWND lookup, per-monitor HiDPI & work-area clamping, and `QueryDisplayConfig` active display detection |
+| `src/theme.rs` | Design-DNA `brand` & `brand_light` palettes, EU energy label A–G, WCAG 2.1 AA contrast math, `egui::Visuals` sync, and vector icons |
+| `src/ui/strip.rs` | Clipped tabular collapsed strip for taskbar or desktop corners |
+| `src/ui/flyout.rs`, `chart.rs`, `bars.rs` | Expanded panel shell, interactive power chart, decimal/binary bar charts, and weekday × hour heatmap |
+| `src/ui/live.rs`, `history.rs`, `net.rs`, `system.rs` | Now, History (CSV/JSON export), Network, and System & Ports tabs |
+| `src/ui/spikes.rs`, `settings.rs`, `summary.rs`, `claude_bar.rs` | Spike details, Settings, Good Night receipt, and Claude prompt bar |
+| `src/claude.rs` | Safe local `claude.exe` resolution, 90 s timeout, cancelable background runner |
+| `src/i18n.rs`, `autostart.rs`, `format.rs` | German/English localization, per-user HKCU autostart, and locale-aware formatting |
+| `src/selftest.rs` | Auto-isolated visual self-test harness, 60 s watchdog, PNG validator, and frozen demo data |
+| `deny.toml`, `THIRD_PARTY_NOTICES.md` | Strict permissive SPDX license policy and compiled dependency notices |
+| `tools/` | Live CPU, memory, and thread-wakeup measurement scripts (`measure.ps1`, `threads.ps1`) |
+| `assets/`, `docs/` | App icon sources, documentation, and screenshot assets |
 
 ## How a release is made
 
 Raise `version` in `Cargo.toml` (through a pull request), then push a tag with the same number:
 
 ```powershell
-git tag v2.1.2
-git push origin v2.1.2
+git tag v2.3.0
+git push origin v2.3.0
 ```
 
-GitHub Actions checks that the tag matches `Cargo.toml`, builds the exe with
-`build-release.ps1` and publishes it with `SHA256SUMS.txt`.
+GitHub Actions checks that the tag matches `Cargo.toml`, builds the exe with `build-release.ps1`,
+and publishes `Strom-Widget.exe`, `SHA256SUMS.txt`, and `THIRD_PARTY_NOTICES.md`.

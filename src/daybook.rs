@@ -439,4 +439,88 @@ mod tests {
         assert!(storage::corrupt_path(&path).exists());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn total_first_net_day_and_busiest_net_day_aggregate_correctly() {
+        let mut b = DayBook {
+            path: PathBuf::new(),
+            days: BTreeMap::new(),
+            last_save: u64::MAX,
+            dirty: false,
+            load_failed: false,
+            generation: 0,
+        };
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        // Day 1 has energy only (no network)
+        b.days.insert(d1, DayStats { wh: 100.0, cost: 3.5, on_s: 3600.0, peak_w: 180.0, ..Default::default() });
+        // Day 2 has 500 MB total
+        b.days.insert(d2, DayStats { wh: 200.0, cost: 7.0, on_s: 3600.0, rx: 400.0, tx: 100.0, peak_w: 250.0, peak_rx: 50.0, peak_rx_t: 1000, ..Default::default() });
+        // Day 3 has 900 MB total
+        b.days.insert(d3, DayStats { wh: 150.0, cost: 5.25, on_s: 1800.0, rx: 700.0, tx: 200.0, peak_w: 210.0, peak_rx: 90.0, peak_rx_t: 2000, ..Default::default() });
+
+        assert_eq!(b.first_day(d1, d3), Some(d1));
+        assert_eq!(b.first_net_day(d1, d3), Some(d2));
+        assert_eq!(b.busiest_net_day(d1, d3), Some((d3, 900.0)));
+
+        let tot = b.total(d1, d3);
+        assert!((tot.wh - 450.0).abs() < 1e-6);
+        assert!((tot.cost - 15.75).abs() < 1e-6);
+        assert!((tot.rx - 1100.0).abs() < 1e-6);
+        assert!((tot.tx - 300.0).abs() < 1e-6);
+        assert_eq!(tot.peak_w, 250.0);
+        assert_eq!(tot.peak_rx, 90.0);
+        assert_eq!(tot.peak_rx_t, 2000);
+    }
+
+    #[test]
+    fn backfill_reconstructs_energy_and_cost_from_archived_sessions() {
+        use crate::session::{CompactMinute, PeakRecord, SessionSummary};
+
+        let dir = std::env::temp_dir().join(format!("sw-daybook-backfill-{}", std::process::id()));
+        let sessions = dir.join("sessions");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&sessions);
+
+        let ts = Local
+            .with_ymd_and_hms(2026, 12, 10, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let arch = SessionFileArchive {
+            summary: SessionSummary {
+                id: "2026-12-10T14-00-00-000Z".to_string(),
+                start: ts,
+                end: ts + 120_000,
+                reason: "Good night".to_string(),
+                dur_s: 120.0,
+                wh: 6.0,
+                cost: 0.24, // 0.04 ct/Wh
+                avg_w: 180.0,
+                wh_measured: 6.0,
+                wh_estimated: 6.0,
+                peak: PeakRecord { w: 240.0, t: ts + 60_000 },
+                spikes: 0,
+                top: Vec::new(),
+            },
+            minutes: vec![
+                CompactMinute { t: ts, avg: 180.0, max: 200.0, cpu: 40.0, gpu: 30.0 },
+                CompactMinute { t: ts + 60_000, avg: 180.0, max: 240.0, cpu: 45.0, gpu: 35.0 },
+            ],
+            spikes: Vec::new(),
+        };
+        storage::atomic_write_json(&sessions.join("2026-12-10T14-00-00-000Z.json"), &arch).unwrap();
+
+        let book = DayBook::load(&dir, &sessions);
+        let d = book
+            .day(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap())
+            .expect("backfilled day exists");
+        assert!((d.wh - 6.0).abs() < 1e-6);
+        assert!((d.cost - 0.24).abs() < 1e-6);
+        assert!((d.hours[14] - 6.0).abs() < 1e-6);
+        assert_eq!(d.peak_w, 240.0);
+        assert!(dir.join("days.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

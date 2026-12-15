@@ -58,7 +58,7 @@ impl StromWidgetApp {
             Pos2::new(content_right, content_bot),
         );
         let painter = ui.painter().with_clip_rect(content_clip);
-        let mut x = avail.left() + if in_taskbar { 9.0 } else { 11.0 };
+        let mut x = avail.left() + if in_taskbar { 7.5 } else { 11.0 };
 
         // Optional battery badge when running on battery power.
         if self.reading.battery.on_battery {
@@ -95,14 +95,14 @@ impl StromWidgetApp {
             u_galley,
             pal.ink_muted,
         );
-        x += u_w + 6.5;
+        x += u_w + 5.0;
 
         // Crisp 1px vertical hairline divider
         painter.line_segment(
             [Pos2::new(x, cy - 10.5), Pos2::new(x, cy + 10.5)],
             Stroke::new(1.0_f32, pal.rule_strong),
         );
-        x += 6.5;
+        x += 5.0;
 
         // 2. Session so far: cost on top, running time below (tabular monospace).
         let cost_galley = painter.layout_no_wrap(
@@ -126,7 +126,7 @@ impl StromWidgetApp {
             dur_galley,
             pal.ink_muted,
         );
-        x += col3_w + 7.0;
+        x += col3_w + 5.5;
 
         // 3. In Taskbar Mode with System-Addon: Clean aligned CPU/RAM & Down/Up columns
         if in_taskbar && show_sys && x + 36.0 < content_right {
@@ -134,7 +134,7 @@ impl StromWidgetApp {
                 [Pos2::new(x, cy - 10.5), Pos2::new(x, cy + 10.5)],
                 Stroke::new(1.0_f32, pal.rule_strong),
             );
-            x += 6.5;
+            x += 5.0;
 
             let cpu_lbl = painter.layout_no_wrap(
                 "CPU".to_string(),
@@ -159,7 +159,7 @@ impl StromWidgetApp {
                 pal.ink_muted,
             );
 
-            let val_x = x + lbl_w + 3.5;
+            let val_x = x + lbl_w + 3.0;
             let cpu_col = pct_color(self.sys_view.cpu, pal);
             let ram_col = pct_color(self.sys_view.ram, pal);
             let cpu_val = painter.layout_no_wrap(
@@ -172,7 +172,7 @@ impl StromWidgetApp {
                 FontId::monospace(TYPE_XS),
                 ram_col,
             );
-            let val_w = cpu_val.size().x.max(ram_val.size().x).max(22.0);
+            let val_w = cpu_val.size().x.max(ram_val.size().x).max(20.0);
 
             painter.galley(
                 Pos2::new(val_x, row1_y - cpu_val.size().y * 0.5),
@@ -184,13 +184,13 @@ impl StromWidgetApp {
                 ram_val,
                 ram_col,
             );
-            x = val_x + val_w + 6.0;
+            x = val_x + val_w + 4.5;
 
             if x + 16.0 < content_right {
-                draw_net_arrow(&painter, Pos2::new(x + 3.0, row1_y), true, pal.net_down);
-                draw_net_arrow(&painter, Pos2::new(x + 3.0, row2_y), false, pal.ink_muted);
+                draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
+                draw_net_arrow(&painter, Pos2::new(x + 2.5, row2_y), false, pal.ink_muted);
 
-                let net_x = x + 8.5;
+                let net_x = x + 7.0;
                 let down_galley = painter.layout_no_wrap(
                     fmt_rate(self.sys_view.down),
                     FontId::monospace(TYPE_XS),

@@ -42,7 +42,10 @@ pub(crate) fn fmt_dur(secs: f64) -> String {
 
 pub(crate) fn fmt_clock(ms: u64) -> String {
     use chrono::{Local, TimeZone};
-    if let Some(dt) = Local.timestamp_millis_opt(ms as i64).single() {
+    if let Some(dt) = i64::try_from(ms)
+        .ok()
+        .and_then(|m| Local.timestamp_millis_opt(m).single())
+    {
         dt.format("%H:%M").to_string()
     } else {
         "--:--".to_string()
@@ -51,7 +54,10 @@ pub(crate) fn fmt_clock(ms: u64) -> String {
 
 pub(crate) fn fmt_day(ms: u64) -> String {
     use chrono::{Datelike, Local, TimeZone, Weekday};
-    if let Some(dt) = Local.timestamp_millis_opt(ms as i64).single() {
+    if let Some(dt) = i64::try_from(ms)
+        .ok()
+        .and_then(|m| Local.timestamp_millis_opt(m).single())
+    {
         if crate::i18n::is_en() {
             return dt.format("%a %b %d").to_string();
         }
@@ -123,4 +129,99 @@ pub(crate) fn fmt_short_date(d: chrono::NaiveDate) -> String {
 /// Formats a floating-point number with `places` decimals using the active locale separator.
 pub(crate) fn fmt_dec(v: f64, places: usize) -> String {
     format!("{:.*}", places, v).replace('.', crate::i18n::dec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, NaiveDate, TimeZone};
+
+    #[test]
+    fn german_and_english_price_and_currency_formatting() {
+        let _lock = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+        let prev_usd = i18n::is_usd();
+
+        i18n::set_en(false);
+        i18n::set_usd(false);
+        assert_eq!(format_de_price(35.0), "35");
+        assert_eq!(format_de_price(32.5), "32,50");
+        assert_eq!(fmt_money_ct(0.45), "0,45 ct");
+        assert_eq!(fmt_money_ct(7.3), "7,3 ct");
+        assert_eq!(fmt_money_ct(150.0), "1,50 \u{20ac}");
+        assert_eq!(fmt_euro(245.0), "2,45 \u{20ac}");
+        assert_eq!(fmt_dec(12.34, 1), "12,3");
+
+        i18n::set_en(true);
+        i18n::set_usd(true);
+        assert_eq!(format_de_price(32.5), "32.50");
+        assert_eq!(fmt_money_ct(0.45), "0.45\u{00a2}");
+        assert_eq!(fmt_money_ct(7.3), "7.3\u{00a2}");
+        assert_eq!(fmt_money_ct(150.0), "$1.50");
+        assert_eq!(fmt_euro(245.0), "$2.45");
+        assert_eq!(fmt_dec(12.34, 2), "12.34");
+
+        i18n::set_en(prev_en);
+        i18n::set_usd(prev_usd);
+    }
+
+    #[test]
+    fn duration_clock_and_date_formatting_respects_locale() {
+        let _lock = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+
+        assert_eq!(fmt_dur(0.0), "0 min");
+        assert_eq!(fmt_dur(59.0), "0 min");
+        assert_eq!(fmt_dur(60.0), "1 min");
+        assert_eq!(fmt_dur(3600.0), "1:00 h");
+        assert_eq!(fmt_dur(7500.0), "2:05 h");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let ts = Local
+            .with_ymd_and_hms(2026, 12, 8, 9, 5, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(fmt_clock(ts), "09:05");
+        assert_eq!(fmt_clock(u64::MAX), "--:--");
+
+        i18n::set_en(false);
+        assert_eq!(fmt_short_date(d), "08.12.");
+        assert_eq!(fmt_day(ts), "Di 08.12.");
+
+        i18n::set_en(true);
+        assert_eq!(fmt_short_date(d), "Dec 08");
+        assert_eq!(fmt_day(ts), "Tue Dec 08");
+
+        i18n::set_en(prev_en);
+    }
+
+    #[test]
+    fn binary_byte_volume_and_rate_formatting() {
+        let _lock = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+
+        let mib = 1_048_576.0;
+        let gib = 1_073_741_824.0;
+
+        i18n::set_en(false);
+        assert_eq!(fmt_bytes(512 * 1024 * 1024), "512 MB");
+        assert_eq!(fmt_bytes((2.5 * gib) as u64), "2,5 GB");
+        assert_eq!(fmt_volume(0.0), "0 MB");
+        assert_eq!(fmt_volume(512.0), "1 KB");
+        assert_eq!(fmt_volume(2.5 * mib), "2,5 MB");
+        assert_eq!(fmt_volume(25.0 * mib), "25 MB");
+        assert_eq!(fmt_volume(10.0 * gib), "10,0 GB");
+        assert_eq!(fmt_rate(512.0 * 1024.0), "512 KB/s");
+        assert_eq!(fmt_rate(8.0 * mib), "8,0 MB/s");
+        assert_eq!(fmt_rate_short(512.0 * 1024.0), "512K");
+        assert_eq!(fmt_rate_short(8.0 * mib), "8,0M");
+
+        i18n::set_en(true);
+        assert_eq!(fmt_volume(10.0 * gib), "10.0 GB");
+        assert_eq!(fmt_rate(8.0 * mib), "8.0 MB/s");
+        assert_eq!(fmt_rate_short(8.0 * mib), "8.0M");
+
+        i18n::set_en(prev_en);
+    }
 }

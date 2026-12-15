@@ -2271,4 +2271,143 @@ mod tests {
         assert!(sampler.last_sys_view.web.is_empty());
         assert!(sampler.last_sys_view.top.is_empty());
     }
+
+    #[test]
+    fn live_loopback_ephemeral_listener_receives_zero_probes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().unwrap().port();
+
+        // Layer 3 & Layer 4 shield: OS-assigned ephemeral ports (>= 49152) and fresh sockets
+        // must NEVER be probed automatically (and ephemeral ports are blocked even manually).
+        if port >= EPHEMERAL_PORT_MIN {
+            assert!(!should_probe_port("node", port, Duration::from_secs(60), false));
+            assert!(!should_probe_port("node", port, Duration::from_secs(60), true));
+        }
+        assert!(!should_probe_port("node", port, Duration::from_secs(5), false));
+        assert!(!should_probe_port("rclone", port, Duration::from_secs(60), false));
+        assert!(!should_probe_port("rclone", port, Duration::from_secs(60), true));
+
+        // Run live HardwareSampler with auto_probe_web_uis = false AND true on the System tab.
+        let mut sampler = HardwareSampler::new(None);
+        let _ = sampler.sample(
+            true,
+            PortScanOpts {
+                ports_wanted: true,
+                auto_probe_web_uis: false,
+                scan_web_requested: false,
+                expanded: true,
+                strip_shows_sys: false,
+            },
+        );
+        let _ = sampler.sample(
+            true,
+            PortScanOpts {
+                ports_wanted: true,
+                auto_probe_web_uis: true,
+                scan_web_requested: false,
+                expanded: true,
+                strip_shows_sys: false,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Zero TCP connections must ever have been attempted on our ephemeral loopback listener.
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok((_, peer)) => panic!("unexpected probe connection from {peer} to ephemeral :{port}"),
+            Err(e) => panic!("unexpected accept error on :{port}: {e}"),
+        }
+    }
+
+    #[test]
+    fn extract_html_title_handles_empty_long_invalid_utf8_and_8kb_cap() {
+        assert_eq!(extract_html_title(b"<title></title>"), "");
+        assert_eq!(extract_html_title(b"<TITLE>   \r\n\t  </TITLE>"), "");
+
+        // Long titles are safely truncated to 100 chars without splitting UTF-8 code points.
+        let long_inner = "\u{00fc}".repeat(150);
+        let long_html = format!("<title>{long_inner}</title>");
+        let parsed_long = extract_html_title(long_html.as_bytes());
+        assert_eq!(parsed_long.chars().count(), 100);
+
+        // Invalid UTF-8 bytes outside/inside HTML never panic.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+        raw.extend_from_slice(b"<title>Safe \xFF Title</title>");
+        let parsed = extract_html_title(&raw);
+        assert!(parsed.starts_with("Safe "));
+        assert!(parsed.ends_with(" Title"));
+
+        // Live 8 KB GET read cap: server sends > 16 KB padding before </title>; probe must
+        // stop cleanly at MAX_GET_BYTES without hanging or panicking.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    if req[..n].starts_with(b"HEAD ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                        );
+                    } else if req[..n].starts_with(b"GET ") {
+                        let mut payload =
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head>"
+                                .to_vec();
+                        payload.extend(std::iter::repeat_n(b'A', MAX_GET_BYTES * 2));
+                        payload.extend_from_slice(b"<title>TooLate</title></head></html>");
+                        let _ = stream.write_all(&payload);
+                    }
+                }
+            }
+        });
+        let res = probe_http_port(IpAddr::V4(Ipv4Addr::LOCALHOST), port).expect("200 html ok");
+        server.join().unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.title, "");
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_listener_formatting_and_probe_targets() {
+        let v4_lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v4_any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let v4_lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let v6_lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let v6_any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        let v6_lan = IpAddr::V6("fd00::1".parse().unwrap());
+
+        assert_eq!(format_listener_addr(v4_lo), "127.0.0.1");
+        assert_eq!(format_listener_addr(v6_lo), "[::1]");
+        assert_eq!(format_listener_addr(v6_any), "[::]");
+
+        assert_eq!(format_listener_url(v4_lo, 5173), "http://localhost:5173/");
+        assert_eq!(format_listener_url(v6_lo, 5173), "http://localhost:5173/");
+        assert_eq!(format_listener_url(v6_any, 8080), "http://localhost:8080/");
+        assert_eq!(format_listener_url(v4_lan, 3000), "http://192.168.1.20:3000/");
+        assert_eq!(format_listener_url(v6_lan, 3000), "http://[fd00::1]:3000/");
+
+        assert_eq!(format_host_header(v6_lo, 5173), "localhost:5173");
+        assert_eq!(format_host_header(v6_lan, 8080), "[fd00::1]:8080");
+        assert_eq!(probe_target_ip(v4_any), v4_lo);
+        assert_eq!(probe_target_ip(v6_any), v6_lo);
+    }
+
+    #[test]
+    fn select_rapl_handles_case_insensitivity_and_rejects_bogus_values() {
+        let items = vec![
+            ("rapl_package0_pkg".to_string(), 42_345.0),
+            ("RAPL_PACKAGE1_PKG".to_string(), f64::NAN),
+            ("RAPL_Package2_PKG".to_string(), 1_500_000.0), // >= 1_000_000 mW ignored
+            ("RAPL_Package3_PKG".to_string(), 0.05),        // <= 0.1 mW ignored
+        ];
+        assert_eq!(select_rapl_cpu_power(&items), Some((42.35, CpuSource::RaplPackage)));
+
+        let core_suffix = vec![("RAPL_Package0_Core".to_string(), 28_000.0)];
+        assert_eq!(select_rapl_cpu_power(&core_suffix), Some((28.0, CpuSource::RaplCore)));
+
+        let empty: Vec<(String, f64)> = Vec::new();
+        assert_eq!(select_rapl_cpu_power(&empty), None);
+    }
 }

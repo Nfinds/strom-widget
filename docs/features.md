@@ -4,26 +4,34 @@
 
 <p align="center"><img src="img/compact-strip.png" width="496" alt="The collapsed strip in the taskbar: watts, session cost and time, CPU, RAM and network"></p>
 
-The collapsed strip sits in the taskbar: watts, session cost and running time, and optionally CPU,
-RAM and network. Click it to open the panel.
+The collapsed strip docks into the Windows taskbar (primary or secondary screen) or a screen
+corner, displaying live watts, session cost and running time, plus optional CPU, RAM and network
+columns in jitter-free tabular monospace numerals. Click it to open the panel; drag it sideways
+along the taskbar to reposition it.
 
 ## Now
 
 <img align="right" src="img/expanded-live.png" width="300" alt="Now tab: power chart, breakdown per component, session totals and spikes">
 
-The number in the strip is the whole PC at the wall socket. The panel also shows it as cost per
-hour, updating live.
+The primary figures show wall-socket watts and live cost per hour side by side, accompanied by the
+EU energy class badge (`A` below 150 W, +100 W per class up to `G` at 650 W+).
 
-The Now tab splits that number into processor, graphics card, rest of the system, power supply
-loss and monitors. Each line says whether it is **measured** or **estimated**, so you always know
-how much of the total is a guess.
-
-The ring next to "Power now" is the EU energy class. Below 150 W you are in class A, and every
-further 100 W moves you one class towards G. The three-phase mark in the title line turns faster
-the more the PC draws.
-
-Under the breakdown you get the session totals: start time, duration, kWh, average, peak and cost
-so far. Above it is a chart for the last 15 minutes, the last hour or the whole session.
+- **Interactive power chart.** Switch between **15 min**, **1 h**, and **Session**. Hover anywhere
+  to scrub with a vertical crosshair and see exact timestamp, total watts, CPU W, GPU W, and
+  cost/h. Includes X-axis time ticks, a dashed average line, a peak marker pill, and high-contrast
+  amber spike highlights.
+- **Honest component breakdown.** Splits total draw into processor, graphics card, rest of system,
+  monitors (showing DPMS dimmed/off or active monitor count), and PSU loss. Filled dots mark
+  measured values, open rings and hatched segments mark estimates, GPU temperature tints amber at
+  `>= 80 °C` and red at `>= 90 °C`, and the footer lists the exact active sensor sources (`RAPL`,
+  `NVML`, `PDH Est.`, `Battery`, PSU tier & efficiency).
+- **Session totals & Min / Avg / Max.** Shows session cost, kWh, average, peak, plus session
+  `Min · Avg · Max` total watts and `CPU avg · GPU avg`.
+- **High-wattage alert.** Configure an optional watt limit in Settings; sustained draw above the
+  limit (3 consecutive samples, clearing below 95% hysteresis) displays an alert banner and tints
+  the strip and header.
+- **Laptop battery badge.** On battery-powered devices, shows charge percentage and measured
+  discharge/charge watts.
 
 <br clear="right">
 
@@ -31,18 +39,21 @@ so far. Above it is a chart for the last 15 minutes, the last hour or the whole 
 
 <img align="right" src="img/history.png" width="300" alt="History tab: cost per day of the month, average, forecast, budget, heat map by hour and the session list">
 
-What the PC cost per day, week, month or year, with the average and a comparison with the period
-before.
+Tracks energy and cost per **Day**, **Week**, **Month**, or **Year**, with average lines and period
+comparisons.
 
-- **Forecast for the month.** It takes your typical day from the last two weeks, adds what is
-  still to come today from your usual hourly pattern, and does the same for the days left in the
-  month. The year view works the same way from your first recorded day.
-- **Monthly budget.** Set one and the forecast tells you whether you will stay under it.
-- **When the PC draws power.** A heat map of the average watts per weekday and hour over the last
-  four weeks.
-- **Sessions** with start, end, duration, kWh and cost, and how each one ended: sleep, shut down,
-  signed out or closed.
-- **Export.** All days as CSV into your Documents folder.
+- **Month & year forecast.** Uses your typical day from the last two weeks plus your hourly pattern
+  for the rest of today to project month-end cost.
+- **Monthly budget & proactive alerts.** Set a budget in your currency to see progress and pace,
+  with an amber badge at `>= 80%` and a red badge at `>= 100%` (actual or projected).
+- **When the PC draws power.** A 7 × 24 weekday-by-hour heat map over the last four weeks with
+  hover tooltips.
+- **Localized sessions.** Lists every completed session with duration, kWh, cost, average class,
+  and localized end reason (Good night, Sleep, PC shut down, Signed out, Widget closed, or Ended
+  unexpectedly). Click any session to open its receipt and frozen session chart.
+- **CSV & JSON export.** Export daily history as **RFC 4180 CSV** (UTF-8 BOM, locale-aware `;` in
+  German / `,` in English, spreadsheet formula-injection safe) or export daily + session history as
+  structured **JSON** to your `Downloads` folder (with a one-click **Open folder** link).
 
 <br clear="right">
 
@@ -50,70 +61,79 @@ before.
 
 <img align="right" src="img/network.png" width="300" alt="Network tab: download and upload now, data volume per day, records">
 
-Download and upload right now with a chart for the last 15 minutes, and below it the data volume
-per day for the week or month, with the daily average and a comparison with last month. Records
-show the fastest download and the day with the most data.
+Live download and upload speeds with an interactive 15-minute sparkline (hover crosshair for exact
+timestamp and Down/Up rates, clean gap breaks across pauses `> 10 s`), daily volume bars over a
+week or month using clean base-2 binary axes (`8.0 MB/s`, `10.0 GB`), period records (fastest
+download and busiest day), and active network adapter name.
 
-Usage per program would need admin rights, so the widget does not show it.
+Per-program network accounting would require admin kernel tracing, so the widget deliberately runs
+without it.
 
 <br clear="right">
 
-## System & Ports
+## System & Ports (OAuth-safe)
 
 <img align="right" src="img/system-ports.png" width="300" alt="System & Ports tab: detected local web interfaces, all listening ports with process and PID, biggest programs">
 
-On a developer's machine, half a dozen things listen on localhost and nobody remembers which. This
-tab shows them.
+Built for developers running local servers, databases, and CLI tools — without breaking local OAuth
+callbacks (`rclone`, `gh`, `gcloud`, `wrangler`, etc.).
 
-- **Detected web interfaces.** The widget sends a plain HTTP request to each listening port, reads
-  each page's title and lists what answers: your dev server, a dashboard, a local tool. One click
-  opens it in the browser.
-- **All listening ports**, each with the program behind it, its PID and the address it is bound to.
-  You see what is blocking port 3000, and what is reachable from your network.
-- **Biggest RAM and CPU consumers**, grouped by program rather than by process, so 24 browser
-  processes show up as one line.
-
-The tab label shows the count, so you notice when something new starts listening.
+- **Zero background probing.** Port enumeration never runs while the widget is collapsed. Opening
+  the System tab passively lists all IPv4 and IPv6 (`[::1]:port`, `[::]:port`) listening TCP
+  sockets with zero network packets sent, and passively recognizes common dev servers (Vite,
+  Next.js, Ollama, Grafana, ComfyUI, etc.) for one-click opening.
+- **Safe on-demand Web-UI scan.** Click **Scan Web UIs** (or enable opt-in auto-scan in Settings,
+  default **OFF**) to probe safe local ports through a five-layer safety shield:
+  1. Hard process denylist (OAuth CLIs, browsers, IDEs, databases, tunnels, Windows services).
+  2. Strict web/dev server allowlist for automatic probing.
+  3. Ephemeral port (`>= 49152`) and known OAuth/DB port blocklist.
+  4. 15-second continuous `LISTEN` dwell gate for automatic probing.
+  5. `HEAD /` first (500 ms timeout), capped 8 KB `GET /` only for `200..=399` `text/html`, and
+     socket-lifetime negative caching on bounded worker threads.
+- **Search, copy & sort.** Filter across web interfaces, ports, and programs in real time; copy a
+  service URL or PID with one click; sort biggest programs by **RAM**, **CPU**, or **Name**
+  (grouped by program so multi-process browsers appear as one row).
 
 <br clear="right">
 
 ## Spikes, sessions and the receipt
 
-- **Spikes.** When the draw is at least 60 W and 35 % above the load of the last two minutes, the
-  widget records a spike and the programs that were busy at that moment. The Now tab lists them.
-- **Sessions survive a power cut.** They are saved every 30 seconds, so even a hard power-off
-  loses half a minute at most. The session is closed on the next start.
-- **Sessions know how they ended.** Sleep ends a session and waking starts a new one, so a night
-  of sleep does not count as one long session. Shutting down, restarting and signing out are noted
-  too, and only a real crash or power cut shows up as "ended unexpectedly".
-- **Good night.** One button closes the session and prints a receipt with duration, kWh, cost,
-  average and peak, the spikes, the CPU load per program, and what a month like this would cost.
+- **Spikes.** Power rises of at least 60 W and 35% above the two-minute rolling median baseline
+  record a spike with extra Wh, extra cost, CPU/GPU delta, and busy programs.
+- **Atomic crash-safe persistence.** Settings, `current.json`, `days.json`, and session archives
+  are written atomically (`sync_all` + Win32 `MoveFileExW` write-through + `.bak` fallback and
+  `.corrupt` quarantine) so power cuts never wipe history.
+- **Clean session boundaries.** Sleep, shutdown, restart, and sign-out end sessions cleanly;
+  sessions survive hard power-offs with at most ~30 s lost.
+- **Good night.** Closes the running session and displays a receipt with frozen session chart,
+  kWh, cost, 4 h/day monthly projection, peak, spikes, top CPU programs, and a two-click Windows
+  shutdown timer (`%SystemRoot%\System32\shutdown.exe`).
 
-## Your setup, your numbers
+## Settings, themes & shortcuts
 
 <img align="right" src="img/settings.png" width="300" alt="Settings: position, tariff, monitors, size, language, currency">
 
-The more you tell the widget about your PC, the better its estimates get. In the settings you
-enter:
+Configure your setup directly in the Settings tab:
 
-- your tariff in your currency (`20`, `0,20`, `20 ct` and `$0.20` all mean 20 cents per kWh)
-- your monitors and what each one draws
-- what the rest of your system draws
-- your power supply's rating
-
-You also choose how it looks and where it sits:
-
-- **Place.** In the taskbar of your main or second screen, or in a corner (top right, top centre,
-  bottom right). Drag the strip sideways along the taskbar, or move it in 10 px steps.
-- **English or German, euro or dollar.** On first start both follow your Windows settings.
-- **Colour scheme.** Black, emerald and white by default; the colourful EU energy label and
-  eight other schemes are one click away.
-- Two sizes, opacity when collapsed, always on top, start with Windows (current user, no admin
-  rights).
+- **Tariff, budget & alerts:** electricity price (`35`, `0,35`, `35 ct`, `$0.17`), monthly budget,
+  and optional high-wattage alert threshold.
+- **Hardware model:** measurement mode (Measured vs. Estimated), 80 PLUS PSU efficiency tier
+  (`Standard` through `Titanium` + `Laptop / DC Adapter`), PSU rated wattage, rest-of-system watts,
+  and detected active displays with one-click **Use detected** sync.
+- **Themes (WCAG 2.1 AA verified):** obsidian **`Strom-Widget (Dark)`** by default, matching
+  **`Strom-Widget (Light)` (`brand_light`)**, EU Energy Label, and 9 classic dark/light themes —
+  all verified `>= 4.5:1` contrast with synced native light/dark controls.
+- **Placement & behavior:** main or secondary taskbar (with drag or 10 px offset controls), desktop
+  corners (`tr`, `tc`, `br`), compact `XS`/`M` size, collapsed opacity, English/German, Euro/USD,
+  DPMS monitor standby, OAuth-safe auto-probe toggle (default OFF), always on top, and per-user
+  Start with Windows.
+- **Keyboard shortcuts (when expanded):** `1`–`6` switch tabs (`Now`, `History`, `Network`,
+  `System`, `Settings`, `Spikes`), `Ctrl+K` toggles the Claude prompt bar, and `Esc` cancels/closes
+  the Claude drawer or collapses the panel.
 
 **Optional: ask Claude.** If the [Claude CLI](https://docs.claude.com/en/docs/claude-code) is
-installed and signed in, you can ask questions about the session or about a single spike. The
-widget runs the CLI on your machine and stores no API key. Without the CLI the question field
-simply stays unused.
+installed and signed in, you can ask questions about your session, RAM usage, or a specific spike
+via `Ctrl+K` or the quick buttons. The widget resolves `claude.exe` safely (never from the download
+folder or CWD), enforces a 90 s timeout with instant cancel, and stores no API keys.
 
 <br clear="right">

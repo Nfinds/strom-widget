@@ -401,7 +401,11 @@ fn run_claude_request(
 
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr_str = String::from_utf8_lossy(&stderr_bytes).to_string();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
+    parse_claude_output(&stdout_str, &stderr_str)
+}
+
+fn parse_claude_output(stdout_str: &str, stderr_str: &str) -> Result<String, String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout_str) {
         let is_err = v
             .get("is_error")
             .and_then(|x| x.as_bool())
@@ -414,7 +418,7 @@ fn run_claude_request(
             .to_string();
         if is_err {
             Err(login_hint(if result_txt.is_empty() {
-                &stderr_str
+                stderr_str
             } else {
                 &result_txt
             }))
@@ -423,9 +427,9 @@ fn run_claude_request(
         }
     } else {
         Err(login_hint(if !stderr_str.is_empty() {
-            &stderr_str
+            stderr_str
         } else {
-            &stdout_str
+            stdout_str
         }))
     }
 }
@@ -494,5 +498,49 @@ mod tests {
         assert!(is_loopback_base_url("http://127.0.0.1:4000"));
         assert!(is_loopback_base_url("http://[::1]:4000"));
         assert!(!is_loopback_base_url("https://api.anthropic.com"));
+    }
+
+    #[test]
+    fn resolves_userprofile_local_bin_before_path() {
+        let base = std::env::temp_dir().join(format!("sw-claude-prof-{}", std::process::id()));
+        let prof = base.join("user");
+        let local_bin = prof.join(".local").join("bin");
+        let path_bin = base.join("path-bin");
+        let _ = std::fs::create_dir_all(&local_bin);
+        let _ = std::fs::create_dir_all(&path_bin);
+        let local_exe = local_bin.join("claude.exe");
+        let path_exe = path_bin.join("claude.exe");
+        std::fs::write(&local_exe, b"local").unwrap();
+        std::fs::write(&path_exe, b"path").unwrap();
+
+        assert_eq!(
+            resolve_claude_in_paths(Some(&prof), &[path_bin], None, None),
+            Some(local_exe)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn login_hint_and_output_parser_handle_auth_truncation_and_json() {
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+
+        crate::i18n::set_en(true);
+        assert!(login_hint("Please log in first").contains("/login"));
+        assert!(login_hint("Missing auth credentials").contains("/login"));
+        assert!(login_hint("   ").contains("No answer"));
+        let long = "x".repeat(400);
+        assert_eq!(login_hint(&long).chars().count(), 300);
+
+        let ok = parse_claude_output(r#"{"is_error":false,"result":"  142 W average  "}"#, "");
+        assert_eq!(ok.unwrap(), "142 W average");
+
+        let err_json = parse_claude_output(r#"{"is_error":true,"result":"auth token expired"}"#, "");
+        assert!(err_json.unwrap_err().contains("/login"));
+
+        let err_plain = parse_claude_output("not json", "rate limit exceeded");
+        assert_eq!(err_plain.unwrap_err(), "rate limit exceeded");
+
+        crate::i18n::set_en(prev_en);
     }
 }

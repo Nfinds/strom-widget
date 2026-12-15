@@ -488,6 +488,10 @@ impl StromWidgetApp {
                     );
                 });
             } else {
+                let any_open_btn = port_indices
+                    .iter()
+                    .any(|&idx| self.sys_view.all_ports[idx].web_url.is_some());
+                let open_w = if any_open_btn { 46.0 } else { 0.0 };
                 card(ui, pal, 8.0, Vec2::new(10.0, 7.0), |ui| {
                     for idx in port_indices {
                         let p = &self.sys_view.all_ports[idx];
@@ -496,7 +500,6 @@ impl StromWidgetApp {
                             Sense::hover(),
                         );
                         let cy = row.center().y;
-                        let open_w = if p.web_url.is_some() { 46.0 } else { 0.0 };
                         let pid_w = 72.0;
                         let addr_w = 112.0;
                         let name_right =
@@ -785,6 +788,7 @@ mod tests {
         assert!(!is_safe_http_url("file:///C:/Windows/win.ini"));
         assert!(!is_safe_http_url(r"\\server\share\evil.exe"));
         assert!(!is_safe_http_url("ms-msdt:/id"));
+        assert!(!is_safe_http_url("cmd:calc.exe"));
         assert!(!is_safe_http_url("javascript:alert(1)"));
         assert!(!is_safe_http_url("http://"));
         assert!(!is_safe_http_url("http://localhost:3000/bad path"));
@@ -798,5 +802,13 @@ mod tests {
         assert_eq!(format_host_port("::", 8080), "[::]:8080");
         assert_eq!(format_host_port("[::1]", 4173), "[::1]:4173");
         assert_eq!(format_host_port("", 9000), ":9000");
+    }
+
+    #[test]
+    fn matches_query_filters_fields_case_insensitively() {
+        assert!(matches_query("", &["node", "5173"]));
+        assert!(matches_query("vite", &["Vite + React", "node", "5173"]));
+        assert!(matches_query("5173", &["Vite + React", "node", "5173"]));
+        assert!(!matches_query("postgres", &["Vite + React", "node", "5173"]));
     }
 }

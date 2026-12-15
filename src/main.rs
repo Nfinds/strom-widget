@@ -324,11 +324,12 @@ struct StromWidgetApp {
 
     // Optional automated visual verification mode (--self-test-screenshots <dir>)
     self_test_dir: Option<String>,
+    self_test_isolated_appdata: Option<PathBuf>,
     self_test_step: u32,
     self_test_timer: Instant,
     self_test_waiting: bool,
     self_test_scroll: Option<f32>,
-    // --demo-data: example ports/web UIs/processes instead of this machine's (for public screenshots)
+    // --demo-data: frozen example readings/ports/history instead of this machine's
     demo_data: bool,
 }
 
@@ -379,6 +380,8 @@ impl StromWidgetApp {
         cc: &eframe::CreationContext<'_>,
         settings: Settings,
         self_test_dir: Option<String>,
+        self_test_isolated_appdata: Option<PathBuf>,
+        demo_data: bool,
     ) -> Self {
         Self::configure_fonts(&cc.egui_ctx);
         let init_pal = ThemePalette::for_id(&settings.theme);
@@ -386,21 +389,42 @@ impl StromWidgetApp {
         theme::apply_egui_visuals(&cc.egui_ctx, &init_pal);
         let applied_theme_id = settings.theme.clone();
 
-        // Start collapsed in EcoQoS mode to keep idle CPU & power minimal.
-        set_eco_qos(true);
+        let in_self_test = self_test_dir.is_some();
+        if !in_self_test {
+            // Start collapsed in EcoQoS mode to keep idle CPU & power minimal.
+            set_eco_qos(true);
+        }
 
         let app_dir = Settings::app_data_dir();
-        let session_mgr = SessionManager::new(app_dir);
-        endsession::spawn_watcher(session_mgr.end_marker_path());
+        let mut session_mgr = SessionManager::new(app_dir);
+        if !in_self_test {
+            endsession::spawn_watcher(session_mgr.end_marker_path());
+        }
 
-        let detected_monitors = taskbar::detect_active_monitors();
-        // Clean zero placeholder until tick 0 arrives (never pollute sessions with fake watts).
-        let reading = ComputedReading::placeholder(&settings);
+        let (detected_monitors, reading, has_real_reading, sys_view) = if demo_data {
+            selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+            selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+            let mut sv = SysMonView::default();
+            apply_demo_system_data(&mut sv);
+            (
+                vec!["Main Display".to_string(), "Side Display".to_string()],
+                selftest::demo_reading(),
+                true,
+                sv,
+            )
+        } else {
+            (
+                taskbar::detect_active_monitors(),
+                ComputedReading::placeholder(&settings),
+                false,
+                SysMonView::default(),
+            )
+        };
 
         let shared = Arc::new(Mutex::new(SharedSensorData {
             seq: 0,
             pending: VecDeque::with_capacity(8),
-            sys: SysMonView::default(),
+            sys: sys_view.clone(),
             settings_snap: settings.clone(),
             expanded: false,
             ports_wanted: false,
@@ -414,165 +438,168 @@ impl StromWidgetApp {
             active_monitors: detected_monitors.clone(),
             last_strip_sig: None,
             // Trim working set once 5 s after launch.
-            ws_trim_at: Some(Instant::now() + Duration::from_secs(5)),
+            ws_trim_at: (!in_self_test).then(|| Instant::now() + Duration::from_secs(5)),
         }));
         let sensor_wake = Arc::new(Condvar::new());
 
-        let shared_bg = Arc::clone(&shared);
-        let wake_bg = Arc::clone(&sensor_wake);
-        let ctx_bg = cc.egui_ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("sampler".into())
-            .spawn(move || {
-                let mut sampler = HardwareSampler::new(Some(Arc::clone(&wake_bg)));
-                let mut last_sample_inst: Option<Instant> = None;
-                let mut monitor_refresh_ticks: u64 = 0;
+        // Freeze hardware sampling completely in `--demo-data` mode so live sensors never leak.
+        if !demo_data {
+            let shared_bg = Arc::clone(&shared);
+            let wake_bg = Arc::clone(&sensor_wake);
+            let ctx_bg = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("sampler".into())
+                .spawn(move || {
+                    let mut sampler = HardwareSampler::new(Some(Arc::clone(&wake_bg)));
+                    let mut last_sample_inst: Option<Instant> = None;
+                    let mut monitor_refresh_ticks: u64 = 0;
 
-                loop {
-                    let (
-                        settings_snap,
-                        port_opts,
-                        session_start_ms,
-                        session_cost_ct,
-                        pending_cost_ct,
-                        unseen_spikes,
-                        mut active_monitors,
-                    ) = {
-                        let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
-                        let expanded = guard.expanded;
-                        let ports_wanted = guard.ports_wanted && expanded;
-                        (
-                            guard.settings_snap.clone(),
-                            PortScanOpts {
-                                ports_wanted,
-                                auto_probe_web_uis: guard.auto_probe_web_uis,
-                                scan_web_requested,
-                                expanded,
-                                strip_shows_sys: guard.settings_snap.strip_shows_sys(),
-                            },
-                            guard.session_start_ms,
-                            guard.session_cost_ct,
-                            guard.pending_cost_ct,
-                            guard.unseen_spikes,
-                            guard.active_monitors.clone(),
-                        )
-                    };
-
-                    // Periodically refresh active physical display count (~54 s) or when expanding.
-                    if monitor_refresh_ticks > 0
-                        && (monitor_refresh_ticks.is_multiple_of(30) || port_opts.expanded)
-                    {
-                        active_monitors = taskbar::detect_active_monitors();
-                    }
-                    monitor_refresh_ticks += 1;
-
-                    let mut raw = sampler.sample(settings_snap.sys_addon, port_opts);
-                    if !active_monitors.is_empty() {
-                        raw.active_monitor_count = Some(active_monitors.len());
-                    }
-
-                    let idle_secs = if settings_snap.monitors_off_after_idle
-                        && !endsession::dpms_active()
-                    {
-                        system_idle_seconds()
-                    } else {
-                        0
-                    };
-                    let monitor_factor = endsession::monitor_power_factor(
-                        settings_snap.monitors_off_after_idle,
-                        idle_secs,
-                    );
-
-                    let now_inst = Instant::now();
-                    let dt_s = last_sample_inst
-                        .map(|t| now_inst.duration_since(t).as_secs_f64())
-                        .unwrap_or(2.0);
-                    last_sample_inst = Some(now_inst);
-                    let at_ms = session::now_ms();
-
-                    let preview =
-                        compute_with_monitor_factor(&raw, &settings_snap, monitor_factor);
-                    let delta_cost_ct = if dt_s.is_finite() && dt_s > 0.0 && dt_s <= 10.0 {
-                        (preview.watts * (dt_s / 3600.0) / 1000.0) * settings_snap.price_ct
-                    } else {
-                        0.0
-                    };
-                    let est_cost_ct = session_cost_ct + pending_cost_ct + delta_cost_ct;
-                    let dur_s = (at_ms.saturating_sub(session_start_ms)) as f64 / 1000.0;
-                    let net = if settings_snap.sys_addon {
-                        (sampler.last_sys_view.down, sampler.last_sys_view.up)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let strip_sig = compute_strip_sig(
-                        &preview,
-                        &sampler.last_sys_view,
-                        &settings_snap,
-                        est_cost_ct,
-                        dur_s,
-                        unseen_spikes,
-                    );
-                    let sys_snapshot = sampler.last_sys_view.clone();
-
-                    let (should_repaint, do_ws_trim) = {
-                        let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.seq = guard.seq.wrapping_add(1);
-                        let seq = guard.seq;
-                        if guard.pending.len() >= MAX_PENDING_SAMPLES {
-                            guard.pending.pop_front();
-                        }
-                        guard.pending.push_back(BufferedSample {
-                            seq,
-                            at_ms,
-                            dt_s,
-                            raw,
-                            net,
-                            monitor_factor,
-                        });
-                        guard.pending_cost_ct += delta_cost_ct;
-                        guard.sys = sys_snapshot;
-                        guard.active_monitors = active_monitors;
-
-                        let display_on =
-                            endsession::display_power_state() != endsession::DISPLAY_OFF;
-                        let repaint = if !display_on {
-                            false
-                        } else if guard.expanded {
-                            true
-                        } else if guard.last_strip_sig != Some(strip_sig) {
-                            guard.last_strip_sig = Some(strip_sig);
-                            true
-                        } else {
-                            false
+                    loop {
+                        let (
+                            settings_snap,
+                            port_opts,
+                            session_start_ms,
+                            session_cost_ct,
+                            pending_cost_ct,
+                            unseen_spikes,
+                            mut active_monitors,
+                        ) = {
+                            let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
+                            let expanded = guard.expanded;
+                            let ports_wanted = guard.ports_wanted && expanded;
+                            (
+                                guard.settings_snap.clone(),
+                                PortScanOpts {
+                                    ports_wanted,
+                                    auto_probe_web_uis: guard.auto_probe_web_uis,
+                                    scan_web_requested,
+                                    expanded,
+                                    strip_shows_sys: guard.settings_snap.strip_shows_sys(),
+                                },
+                                guard.session_start_ms,
+                                guard.session_cost_ct,
+                                guard.pending_cost_ct,
+                                guard.unseen_spikes,
+                                guard.active_monitors.clone(),
+                            )
                         };
 
-                        let trim = if let Some(deadline) = guard.ws_trim_at {
-                            if now_inst >= deadline {
-                                guard.ws_trim_at = None;
+                        // Periodically refresh active physical display count (~54 s) or when expanding.
+                        if monitor_refresh_ticks > 0
+                            && (monitor_refresh_ticks.is_multiple_of(30) || port_opts.expanded)
+                        {
+                            active_monitors = taskbar::detect_active_monitors();
+                        }
+                        monitor_refresh_ticks += 1;
+
+                        let mut raw = sampler.sample(settings_snap.sys_addon, port_opts);
+                        if !active_monitors.is_empty() {
+                            raw.active_monitor_count = Some(active_monitors.len());
+                        }
+
+                        let idle_secs = if settings_snap.monitors_off_after_idle
+                            && !endsession::dpms_active()
+                        {
+                            system_idle_seconds()
+                        } else {
+                            0
+                        };
+                        let monitor_factor = endsession::monitor_power_factor(
+                            settings_snap.monitors_off_after_idle,
+                            idle_secs,
+                        );
+
+                        let now_inst = Instant::now();
+                        let dt_s = last_sample_inst
+                            .map(|t| now_inst.duration_since(t).as_secs_f64())
+                            .unwrap_or(2.0);
+                        last_sample_inst = Some(now_inst);
+                        let at_ms = session::now_ms();
+
+                        let preview =
+                            compute_with_monitor_factor(&raw, &settings_snap, monitor_factor);
+                        let delta_cost_ct = if dt_s.is_finite() && dt_s > 0.0 && dt_s <= 10.0 {
+                            (preview.watts * (dt_s / 3600.0) / 1000.0) * settings_snap.price_ct
+                        } else {
+                            0.0
+                        };
+                        let est_cost_ct = session_cost_ct + pending_cost_ct + delta_cost_ct;
+                        let dur_s = (at_ms.saturating_sub(session_start_ms)) as f64 / 1000.0;
+                        let net = if settings_snap.sys_addon {
+                            (sampler.last_sys_view.down, sampler.last_sys_view.up)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let strip_sig = compute_strip_sig(
+                            &preview,
+                            &sampler.last_sys_view,
+                            &settings_snap,
+                            est_cost_ct,
+                            dur_s,
+                            unseen_spikes,
+                        );
+                        let sys_snapshot = sampler.last_sys_view.clone();
+
+                        let (should_repaint, do_ws_trim) = {
+                            let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.seq = guard.seq.wrapping_add(1);
+                            let seq = guard.seq;
+                            if guard.pending.len() >= MAX_PENDING_SAMPLES {
+                                guard.pending.pop_front();
+                            }
+                            guard.pending.push_back(BufferedSample {
+                                seq,
+                                at_ms,
+                                dt_s,
+                                raw,
+                                net,
+                                monitor_factor,
+                            });
+                            guard.pending_cost_ct += delta_cost_ct;
+                            guard.sys = sys_snapshot;
+                            guard.active_monitors = active_monitors;
+
+                            let display_on =
+                                endsession::display_power_state() != endsession::DISPLAY_OFF;
+                            let repaint = if !display_on {
+                                false
+                            } else if guard.expanded {
+                                true
+                            } else if guard.last_strip_sig != Some(strip_sig) {
+                                guard.last_strip_sig = Some(strip_sig);
                                 true
                             } else {
                                 false
-                            }
-                        } else {
-                            false
+                            };
+
+                            let trim = if let Some(deadline) = guard.ws_trim_at {
+                                if now_inst >= deadline {
+                                    guard.ws_trim_at = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            (repaint, trim)
                         };
-                        (repaint, trim)
-                    };
 
-                    if do_ws_trim {
-                        trim_working_set();
-                    }
-                    if should_repaint {
-                        ctx_bg.request_repaint();
-                    }
+                        if do_ws_trim {
+                            trim_working_set();
+                        }
+                        if should_repaint {
+                            ctx_bg.request_repaint();
+                        }
 
-                    let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    if !std::mem::take(&mut guard.wake_now) && !guard.scan_web_requested {
-                        let _ = wake_bg.wait_timeout(guard, Duration::from_millis(1800));
+                        let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if !std::mem::take(&mut guard.wake_now) && !guard.scan_web_requested {
+                            let _ = wake_bg.wait_timeout(guard, Duration::from_millis(1800));
+                        }
                     }
-                }
-            });
+                });
+        }
 
         let init_z_bits = (if settings.pinned { 1 } else { 0 })
             | (if settings.placement == "taskbar" { 2 } else { 0 })
@@ -582,7 +609,9 @@ impl StromWidgetApp {
                 0
             });
         let z_state = Arc::new(AtomicU8::new(init_z_bits));
-        spawn_taskbar_zorder_guardian(WINDOW_TITLE, Arc::clone(&z_state));
+        if !in_self_test {
+            spawn_taskbar_zorder_guardian(WINDOW_TITLE, Arc::clone(&z_state));
+        }
 
         let price_input_buf = format_de_price(settings.price_ct);
         let budget_buf = if settings.monthly_budget > 0.0 {
@@ -617,8 +646,8 @@ impl StromWidgetApp {
             settings,
             session_mgr,
             reading,
-            has_real_reading: false,
-            sys_view: SysMonView::default(),
+            has_real_reading,
+            sys_view,
             detected_monitors,
             sensor_shared: shared,
             sensor_wake,
@@ -671,11 +700,12 @@ impl StromWidgetApp {
             z_state,
             sessions_cache,
             self_test_dir,
+            self_test_isolated_appdata,
             self_test_step: 0,
             self_test_timer: Instant::now(),
             self_test_waiting: false,
             self_test_scroll: None,
-            demo_data: false,
+            demo_data,
         }
     }
 
@@ -886,6 +916,9 @@ impl StromWidgetApp {
     }
 
     fn poll_sensors(&mut self) {
+        if self.demo_data {
+            return;
+        }
         let (drained, new_seq) = {
             let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.seq == self.last_sensor_seq && guard.pending.is_empty() {
@@ -1093,6 +1126,8 @@ impl eframe::App for StromWidgetApp {
         if self.self_test_dir.is_none() {
             self.flush_settings_if_dirty(true);
             self.session_mgr.end_on_quit();
+        } else {
+            selftest::cleanup_isolated_appdata(&self.self_test_isolated_appdata);
         }
     }
 
@@ -1193,13 +1228,30 @@ fn main() -> eframe::Result<()> {
             zoom = args[i + 1].parse::<f32>().ok().map(|z| z.clamp(1.0, 4.0));
         }
     }
-    // The screenshot self-test may run beside the real widget (it uses its own APPDATA).
+    // Auto-isolate %APPDATA% before loading settings or spawning any threads so
+    // `--self-test-screenshots` NEVER reads or modifies the user's real %APPDATA%\Strom-Widget.
+    let isolated_appdata = if self_test_dir.is_some() {
+        let dir = selftest::create_isolated_appdata_dir();
+        std::env::set_var("APPDATA", &dir);
+        selftest::spawn_watchdog(Some(dir.clone()));
+        Some(dir)
+    } else {
+        None
+    };
+
+    // The screenshot self-test may run beside the real widget (it uses its own isolated APPDATA).
     if self_test_dir.is_none() && !claim_single_instance() {
         return Ok(());
     }
 
-    let mut settings = Settings::load();
-    settings.autostart = autostart::is_enabled();
+    let mut settings = if self_test_dir.is_some() && demo_data {
+        selftest::demo_settings()
+    } else {
+        Settings::load()
+    };
+    if self_test_dir.is_none() {
+        settings.autostart = autostart::is_enabled();
+    }
     i18n::set_en(settings.lang == "en");
     i18n::set_usd(settings.currency == "USD");
     let (cw, ch) = if settings.placement == "taskbar" {
@@ -1249,11 +1301,13 @@ fn main() -> eframe::Result<()> {
             if let Some(z) = zoom {
                 cc.egui_ctx.set_zoom_factor(z);
             }
-            let mut app = StromWidgetApp::new(cc, settings, self_test_dir);
-            app.demo_data = demo_data;
-            if demo_data && app.self_test_dir.is_some() {
-                selftest::seed_demo_session(&mut app.session_mgr, app.settings.price_ct);
-            }
+            let app = StromWidgetApp::new(
+                cc,
+                settings,
+                self_test_dir,
+                isolated_appdata,
+                demo_data,
+            );
             Ok(Box::new(app))
         }),
     )
@@ -1349,5 +1403,37 @@ mod tests {
         assert!(active);
         step_high_watt_alert(400.0, 0.0, &mut streak, &mut active);
         assert!(!active);
+    }
+
+    #[test]
+    fn high_watt_alert_boundary_streak_reset_and_nan_safety() {
+        let mut streak = 0u8;
+        let mut active = false;
+        // Exact threshold equality is NOT strictly above -> streak stays 0
+        step_high_watt_alert(300.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 0);
+        assert!(!active);
+
+        // 2 high samples followed by a dip resets streak so 3rd sample alone won't trip
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 2);
+        step_high_watt_alert(250.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 0);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 1);
+
+        // Trip alert, then verify exact 95% boundary (285.0 W) keeps alert active (clears only < 95%)
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        step_high_watt_alert(285.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+
+        // NaN clears safely
+        step_high_watt_alert(f64::NAN, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 0);
     }
 }

@@ -995,4 +995,170 @@ mod tests {
         let raw_one = RawSensorSample { active_monitor_count: Some(1), ..Default::default() };
         assert!((compute_with_monitor_factor(&raw_one, &s, 1.0).parts.mon.w - 40.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn psu_efficiency_all_7_curves_across_load_points_and_monotonic_tiers() {
+        let expected: [(&str, [f64; 5]); 7] = [
+            ("standard", [0.62, 0.75, 0.80, 0.82, 0.80]),
+            ("bronze", [0.66, 0.79, 0.85, 0.88, 0.85]),
+            ("silver", [0.68, 0.82, 0.87, 0.90, 0.87]),
+            ("gold", [0.70, 0.85, 0.89, 0.91, 0.88]),
+            ("platinum", [0.74, 0.88, 0.92, 0.94, 0.90]),
+            ("titanium", [0.78, 0.90, 0.94, 0.96, 0.92]),
+            ("adapter", [0.78, 0.86, 0.89, 0.90, 0.88]),
+        ];
+        let loads = [20.0, 100.0, 200.0, 500.0, 1000.0];
+        for (rating, anchors) in expected {
+            for (load, want) in loads.iter().zip(anchors.iter()) {
+                let got = psu_efficiency_for(*load, 1000.0, rating);
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "rating={rating} load={load}: got {got}, want {want}"
+                );
+            }
+        }
+        // ATX 80 PLUS tiers are strictly ordered at every load fraction.
+        let tiers = ["standard", "bronze", "silver", "gold", "platinum", "titanium"];
+        for load in [10.0, 50.0, 150.0, 350.0, 750.0, 1100.0] {
+            for pair in tiers.windows(2) {
+                let lo = psu_efficiency_for(load, 1000.0, pair[0]);
+                let hi = psu_efficiency_for(load, 1000.0, pair[1]);
+                assert!(
+                    hi > lo,
+                    "expected {} ({hi}) > {} ({lo}) at load {load}",
+                    pair[1],
+                    pair[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_source_paths_nvml_pdh_estimated_and_idle_only() {
+        let s = Settings {
+            mode: "measured".to_string(),
+            gpu_idle_w: 25.0,
+            gpu_max_w: 225.0,
+            monitors: Vec::new(),
+            ..Default::default()
+        };
+
+        // 1. NVML measured GPU board power
+        let nvml_raw = RawSensorSample {
+            cpu_w: Some(45.0),
+            rapl_available: true,
+            cpu_source: CpuSource::RaplPackage,
+            gpu_w: Some(140.0),
+            gpu_util: Some(62.0),
+            gpu_temp: Some(66.0),
+            nv_available: true,
+            gpu_source: GpuSource::Nvml,
+            ..Default::default()
+        };
+        let r_nvml = compute(&nvml_raw, &s, false);
+        assert_eq!(r_nvml.gpu_source, GpuSource::Nvml);
+        assert!(r_nvml.nv);
+        assert_eq!(r_nvml.parts.gpu.src, "gem.");
+        assert!((r_nvml.parts.gpu.w - 140.0).abs() < 1e-6);
+
+        // 2. Non-NVIDIA PDH GPU Engine utilization estimate (60% -> 25 + 0.6 * 200 = 145 W)
+        let pdh_raw = RawSensorSample {
+            cpu_w: Some(45.0),
+            rapl_available: true,
+            cpu_source: CpuSource::RaplPackage,
+            gpu_w: None,
+            gpu_util: Some(60.0),
+            nv_available: false,
+            gpu_source: GpuSource::PdhEstimated,
+            ..Default::default()
+        };
+        let r_pdh = compute(&pdh_raw, &s, false);
+        assert_eq!(r_pdh.gpu_source, GpuSource::PdhEstimated);
+        assert!(!r_pdh.nv);
+        assert_eq!(r_pdh.parts.gpu.src, "gesch.");
+        assert!((r_pdh.parts.gpu.w - 145.0).abs() < 1e-6);
+
+        // 3. No NVML and no PDH GPU Engine -> IdleOnly at gpu_idle_w (25 W)
+        let idle_raw = RawSensorSample {
+            cpu_w: Some(45.0),
+            rapl_available: true,
+            cpu_source: CpuSource::RaplPackage,
+            gpu_w: None,
+            gpu_util: None,
+            nv_available: false,
+            gpu_source: GpuSource::IdleOnly,
+            ..Default::default()
+        };
+        let r_idle = compute(&idle_raw, &s, false);
+        assert_eq!(r_idle.gpu_source, GpuSource::IdleOnly);
+        assert!(!r_idle.nv);
+        assert!((r_idle.parts.gpu.w - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_price_and_energy_class_boundaries() {
+        assert_eq!(parse_price("35"), Some(35.0));
+        assert_eq!(parse_price("0,35"), Some(35.0));
+        assert_eq!(parse_price("35 ct"), Some(35.0));
+        assert_eq!(parse_price("0.35 \u{20ac}"), Some(35.0));
+        assert_eq!(parse_price("$0.17"), Some(17.0));
+        assert_eq!(parse_price("17\u{00a2}"), Some(17.0));
+        assert_eq!(parse_price("0"), None);
+        assert_eq!(parse_price("301"), None);
+        assert_eq!(parse_price("abc"), None);
+
+        assert_eq!(class_of(0.0), "A");
+        assert_eq!(class_of(149.9), "A");
+        assert_eq!(class_of(150.0), "B");
+        assert_eq!(class_of(249.9), "B");
+        assert_eq!(class_of(250.0), "C");
+        assert_eq!(class_of(350.0), "D");
+        assert_eq!(class_of(450.0), "E");
+        assert_eq!(class_of(550.0), "F");
+        assert_eq!(class_of(650.0), "G");
+        assert_eq!(class_of(1200.0), "G");
+    }
+
+    #[test]
+    fn settings_direct_serde_deserialization_of_v22_23_key_payload() {
+        // Exact 23 original v2.2.0 keys with zero v2.3 keys present.
+        let v22_json = r#"{
+            "priceCt": 35.0,
+            "mode": "measured",
+            "restW": 35.0,
+            "psuW": 750.0,
+            "monitors": [{"name": "Display 1", "w": 38.0}],
+            "monitorsOffAfterIdle": true,
+            "cpuIdleW": 30.0,
+            "cpuMaxW": 120.0,
+            "gpuIdleW": 30.0,
+            "gpuMaxW": 250.0,
+            "pinned": true,
+            "placement": "taskbar",
+            "autostart": false,
+            "opacity": 100,
+            "theme": "brand",
+            "sysAddon": true,
+            "stripSys": true,
+            "monthlyBudget": 50.0,
+            "size": "xs",
+            "lang": "en",
+            "currency": "EUR",
+            "taskbarOffsetX": -30,
+            "taskbarDisplay": "secondary"
+        }"#;
+        let parsed: Settings = serde_json::from_str(v22_json).expect("v2.2.0 serde compat");
+        assert_eq!(parsed.price_ct, 35.0);
+        assert_eq!(parsed.monitors.len(), 1);
+        assert_eq!(parsed.taskbar_offset_x, -30);
+        assert_eq!(parsed.taskbar_display, "secondary");
+        // Every new v2.3 field MUST default cleanly via #[serde(default = ...)].
+        assert_eq!(parsed.psu_rating, "gold");
+        assert_eq!(parsed.high_watt_alert_w, 0.0);
+        assert!(!parsed.auto_probe_web_uis);
+        assert_eq!(parsed.design_v, 0);
+        assert!(parsed.bounds.is_none());
+        assert!(parsed.display_id.is_none());
+        assert!(parsed.pending_summary_id.is_none());
+    }
 }
