@@ -1,10 +1,26 @@
-//! Settings page.
+//! Settings page: placement & appearance (`brand` + `brand_light`), tariff & budget,
+//! PSU 80 PLUS profile, high-wattage alert, active monitor auto-detection (`QueryDisplayConfig`),
+//! and OAuth-safe Web-UI probing toggle.
 
-use crate::{autostart, i18n, theme, StromWidgetApp};
+use crate::format::fmt_dec;
 use crate::i18n::t;
-use crate::power::parse_price;
-use crate::theme::{card, ThemePalette, THEMES};
-use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Rounding, Stroke, Vec2};
+use crate::power::{parse_budget, parse_price, MonitorConfig, PSU_RATINGS};
+use crate::theme::{card, section_title, ThemePalette, THEMES, TYPE_MD, TYPE_SM, TYPE_XS};
+use crate::ui::live::psu_rating_label;
+use crate::{autostart, i18n, theme, StromWidgetApp};
+use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Stroke, Vec2};
+
+/// Styled pill toggle button consistent across all Settings groups.
+fn toggle_btn(lbl: &str, on: bool, pal: &ThemePalette) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(lbl.to_string())
+            .font(FontId::proportional(TYPE_SM))
+            .color(if on { pal.action_ink } else { pal.ink }),
+    )
+    .fill(if on { pal.action } else { pal.input_ground })
+    .stroke(Stroke::new(1.0_f32, if on { pal.action } else { pal.rule }))
+    .rounding(Rounding::same(5.0))
+}
 
 impl StromWidgetApp {
     // =========================================================================
@@ -16,12 +32,15 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+        // ---------------------------------------------------------------------
+        // SECTION 1: PLACEMENT & APPEARANCE
+        // ---------------------------------------------------------------------
+        section_title(ui, pal, t("Position & Darstellung", "Placement & appearance"), "");
+        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Position", "Placement"))
-                        .font(FontId::proportional(12.0))
-                        .strong()
+                        .font(FontId::proportional(TYPE_MD))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -29,20 +48,16 @@ impl StromWidgetApp {
                         ("br", t("Unten re.", "Bottom right")),
                         ("tc", t("Oben Mitte", "Top center")),
                         ("tr", t("Oben re.", "Top right")),
-                        ("taskbar", t("Taskleiste (Dock)", "Taskbar (dock)")),
+                        ("taskbar", t("Taskleiste", "Taskbar")),
                     ] {
                         let on = self.settings.placement == code;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .font(FontId::proportional(11.0))
-                                .color(if on { pal.action_ink } else { pal.ink }),
-                        )
-                        .fill(if on { pal.action } else { pal.input_ground })
-                        .stroke(Stroke::new(1.0_f32, if on { pal.action } else { pal.rule }))
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(btn).clicked() {
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.settings.placement = code.to_string();
-                            self.settings.save();
+                            self.save_settings_now();
                             self.sync_window_geometry(ctx, true);
                         }
                     }
@@ -54,7 +69,7 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Taskleiste auf", "Taskbar on"))
-                            .font(FontId::proportional(11.5))
+                            .font(FontId::proportional(TYPE_SM))
                             .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -63,48 +78,63 @@ impl StromWidgetApp {
                             ("primary", t("Hauptbildschirm", "Main screen")),
                         ] {
                             let on = self.settings.taskbar_display == code;
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .font(FontId::proportional(11.0))
-                                    .color(if on { pal.action_ink } else { pal.ink }),
-                            )
-                            .fill(if on { pal.action } else { pal.input_ground })
-                            .stroke(Stroke::new(1.0_f32, if on { pal.action } else { pal.rule }))
-                            .rounding(Rounding::same(5.0));
-                            if ui.add(btn).clicked() {
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 self.settings.taskbar_display = code.to_string();
-                                self.settings.save();
+                                self.save_settings_now();
                                 self.sync_window_geometry(ctx, true);
                             }
                         }
                     });
                 });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("Versatz (oder Streifen ziehen)", "Offset (or drag the strip)"))
-                            .font(FontId::proportional(11.5))
+                        RichText::new(t("Versatz (oder Streifen ziehen)", "Offset (or drag strip)"))
+                            .font(FontId::proportional(TYPE_SM))
                             .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let ofs = self.settings.taskbar_offset_x;
                         let small = |s: &str| {
-                            egui::Button::new(RichText::new(s).font(FontId::proportional(11.0)).color(pal.ink))
-                                .fill(pal.input_ground)
-                                .stroke(Stroke::new(1.0_f32, pal.rule))
-                                .rounding(Rounding::same(5.0))
+                            egui::Button::new(
+                                RichText::new(s)
+                                    .font(FontId::proportional(TYPE_SM))
+                                    .color(pal.ink),
+                            )
+                            .fill(pal.input_ground)
+                            .stroke(Stroke::new(1.0_f32, pal.rule))
+                            .rounding(Rounding::same(5.0))
                         };
-                        if ui.add(small(t("Zur\u{00fc}cksetzen", "Reset"))).clicked() {
+                        if ui
+                            .add(small(t("Zur\u{00fc}cksetzen", "Reset")))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.nudge_taskbar_offset(ctx, 0);
                         }
-                        if ui.add(small("10 \u{25b6}")).on_hover_text(t("10 px nach rechts", "10 px to the right")).clicked() {
+                        if ui
+                            .add(small("10 \u{25b6}"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t("10 px nach rechts", "10 px to the right"))
+                            .clicked()
+                        {
                             self.nudge_taskbar_offset(ctx, ofs + 10);
                         }
                         ui.label(
                             RichText::new(format!("{} px", ofs))
-                                .font(FontId::monospace(11.0))
+                                .font(FontId::monospace(TYPE_SM))
                                 .color(pal.ink),
                         );
-                        if ui.add(small("\u{25c0} 10")).on_hover_text(t("10 px nach links", "10 px to the left")).clicked() {
+                        if ui
+                            .add(small("\u{25c0} 10"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t("10 px nach links", "10 px to the left"))
+                            .clicked()
+                        {
                             self.nudge_taskbar_offset(ctx, ofs - 10);
                         }
                     });
@@ -112,35 +142,191 @@ impl StromWidgetApp {
             }
 
             ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 2. Strompreis
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr!("Strompreis ({}/kWh)", "Electricity price ({}/kWh)", i18n::cent_unit()))
-                        .font(FontId::proportional(12.0))
+                    RichText::new(t("Gr\u{00f6}\u{00df}e zugeklappt", "Collapsed size"))
+                        .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("= {:.1}", self.settings.price_ct).replace('.', crate::i18n::dec()) + &format!(" {}/kWh", i18n::cent_unit()))
-                            .font(FontId::proportional(11.0))
-                            .color(if self.price_input_valid {
-                                pal.action
-                            } else {
-                                Color32::from_rgb(0xFF, 0x4D, 0x4D)
-                            }),
+                    for (code, lbl) in [
+                        ("m", t("M (Breiter)", "M (wider)")),
+                        ("xs", t("XS (Kompakt)", "XS (compact)")),
+                    ] {
+                        let on = self.settings.size == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.size = code.to_string();
+                            self.save_settings_now();
+                            self.sync_window_geometry(ctx, true);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Design / Farbschema", "Design / color scheme"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let current_name = theme::theme_label(&self.settings.theme);
+                    egui::ComboBox::from_id_salt("theme_combo")
+                        .selected_text(current_name)
+                        .show_ui(ui, |ui| {
+                            for &id in THEMES {
+                                let name = theme::theme_label(id);
+                                if ui
+                                    .selectable_label(self.settings.theme == id, name)
+                                    .clicked()
+                                {
+                                    self.settings.theme = id.to_string();
+                                    self.save_settings_now();
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Sprache", "Language"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (code, lbl) in [("en", "English"), ("de", "Deutsch")] {
+                        let on = self.settings.lang == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.lang = code.to_string();
+                            i18n::set_en(code == "en");
+                            self.save_settings_now();
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("W\u{00e4}hrung", "Currency"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (code, lbl) in [("USD", "$ Dollar"), ("EUR", "\u{20ac} Euro")] {
+                        let on = self.settings.currency == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.currency = code.to_string();
+                            i18n::set_usd(code == "USD");
+                            self.save_settings_now();
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Deckkraft zugeklappt", "Collapsed opacity"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut op = self.settings.opacity as u32;
+                    ui.scope(|ui| {
+                        let v = ui.visuals_mut();
+                        v.slider_trailing_fill = true;
+                        v.widgets.inactive.bg_fill = if pal.is_light {
+                            pal.hover
+                        } else {
+                            egui::Color32::from_rgb(0x28, 0x2B, 0x32)
+                        };
+                        v.selection.bg_fill = pal
+                            .action
+                            .gamma_multiply(if pal.is_light { 0.40 } else { 0.60 });
+                        if ui
+                            .add(egui::Slider::new(&mut op, 35..=100).suffix(" %"))
+                            .changed()
+                        {
+                            self.settings.opacity = op as u8;
+                            self.mark_settings_dirty();
+                        }
+                    });
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // ---------------------------------------------------------------------
+        // SECTION 2: TARIFF, ALERTS & HARDWARE MODEL
+        // ---------------------------------------------------------------------
+        section_title(
+            ui,
+            pal,
+            t("Stromtarif, Limits & Hardware", "Tariff, alerts & hardware"),
+            "",
+        );
+        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+            // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
+            let note_w = 88.0;
+            let input_w = 72.0;
+
+            // Electricity price
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr!(
+                        "Strompreis ({}/kWh)",
+                        "Electricity price ({}/kWh)",
+                        i18n::cent_unit()
+                    ))
+                    .font(FontId::proportional(TYPE_SM))
+                    .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "= {} {}/kWh",
+                                    fmt_dec(self.settings.price_ct, 1),
+                                    i18n::cent_unit()
+                                ))
+                                .font(FontId::monospace(TYPE_XS))
+                                .color(if self.price_input_valid {
+                                    pal.action
+                                } else {
+                                    pal.danger
+                                }),
+                            );
+                        },
                     );
                     let resp = ui.add_sized(
-                        [85.0, 22.0],
+                        [input_w, 22.0],
                         egui::TextEdit::singleline(&mut self.price_input_buf),
                     );
                     if resp.changed() {
                         if let Some(p) = parse_price(&self.price_input_buf) {
                             self.price_input_valid = true;
                             self.settings.price_ct = (p * 100.0).round() / 100.0;
-                            self.settings.save();
+                            self.mark_settings_dirty();
                         } else {
                             self.price_input_valid = false;
                         }
@@ -148,67 +334,291 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(5.0);
 
-            // 2b. Monthly budget (0 or empty = off)
+            // Monthly budget
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr!("Monatsbudget ({})", "Monthly budget ({})", if i18n::is_usd() { "$" } else { "\u{20ac}" }))
-                        .font(FontId::proportional(12.0))
-                        .color(pal.ink),
+                    RichText::new(tr!(
+                        "Monatsbudget ({})",
+                        "Monthly budget ({})",
+                        if i18n::is_usd() { "$" } else { "\u{20ac}" }
+                    ))
+                    .font(FontId::proportional(TYPE_SM))
+                    .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.settings.monthly_budget > 0.0 { t("im Verlauf", "in History") } else { t("aus", "off") })
-                            .font(FontId::proportional(11.0))
-                            .color(pal.ink_muted),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(if self.settings.monthly_budget > 0.0 {
+                                    t("im Verlauf", "in History")
+                                } else {
+                                    t("aus", "off")
+                                })
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                            );
+                        },
                     );
                     let resp = ui.add_sized(
-                        [85.0, 22.0],
+                        [input_w, 22.0],
                         egui::TextEdit::singleline(&mut self.budget_buf).hint_text("0"),
                     );
                     if resp.changed() {
-                        let v = parse_price(&self.budget_buf).unwrap_or(0.0).max(0.0);
-                        self.settings.monthly_budget = (v * 100.0).round() / 100.0;
-                        self.settings.save();
+                        if let Some(v) = parse_budget(&self.budget_buf) {
+                            self.settings.monthly_budget = (v * 100.0).round() / 100.0;
+                            self.mark_settings_dirty();
+                        }
                     }
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(5.0);
 
-            // 3. Messmodus
+            // High-wattage alert threshold (W, 0 = off)
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Messung", "Measurement"))
-                        .font(FontId::proportional(12.0))
+                    RichText::new(t("Leistungswarnung (W)", "High-watt alert (W)"))
+                        .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (code, lbl) in [
-                        ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
-                        ("measured", t("Gemessen (RAPL+NVML)", "Measured (RAPL+NVML)")),
-                    ] {
-                        let on = self.settings.mode == code;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .font(FontId::proportional(11.0))
-                                .color(if on { pal.action_ink } else { pal.ink }),
-                        )
-                        .fill(if on { pal.action } else { pal.input_ground })
-                        .stroke(Stroke::new(1.0_f32, if on { pal.action } else { pal.rule }))
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(btn).clicked() {
-                            self.settings.mode = code.to_string();
-                            self.settings.save();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(if self.settings.high_watt_alert_w > 0.0 {
+                                    t("ab 3 Samples", "3 samples")
+                                } else {
+                                    t("0 = aus", "0 = off")
+                                })
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                            );
+                        },
+                    );
+                    let resp = ui.add_sized(
+                        [input_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.high_watt_alert_buf).hint_text("0"),
+                    );
+                    if resp.changed() {
+                        let trimmed = self.high_watt_alert_buf.trim();
+                        if trimmed.is_empty() {
+                            self.settings.high_watt_alert_w = 0.0;
+                            self.mark_settings_dirty();
+                        } else if let Ok(v) = trimmed.replace(',', ".").parse::<f64>() {
+                            if v.is_finite() && v >= 0.0 {
+                                self.settings.high_watt_alert_w = v.clamp(0.0, 5000.0);
+                                self.mark_settings_dirty();
+                            }
                         }
                     }
                 });
             });
 
             ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
 
-            // 4. Monitors
+            // Measurement mode
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Messmodus", "Measurement mode"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (code, lbl) in [
+                        ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
+                        ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
+                    ] {
+                        let on = self.settings.mode == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.mode = code.to_string();
+                            self.save_settings_now();
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+
+            // PSU 80 PLUS Rating Dropdown
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Netzteil-Effizienz", "PSU efficiency tier"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cur_lbl = psu_rating_label(&self.settings.psu_rating);
+                    egui::ComboBox::from_id_salt("psu_rating_combo")
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for &rating in PSU_RATINGS {
+                                let lbl = psu_rating_label(rating);
+                                if ui
+                                    .selectable_label(
+                                        self.settings.psu_rating.eq_ignore_ascii_case(rating),
+                                        lbl,
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.psu_rating = rating.to_string();
+                                    self.save_settings_now();
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // PSU rated wattage
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Netzteil-Nennleistung", "PSU rated wattage"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("W")
+                                    .font(FontId::monospace(TYPE_XS))
+                                    .color(pal.ink_muted),
+                            );
+                        },
+                    );
+                    if ui
+                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
+                        .changed()
+                    {
+                        if let Ok(v) = self.psu_w_buf.trim().replace(',', ".").parse::<f64>() {
+                            if v.is_finite() {
+                                self.settings.psu_w = v.clamp(50.0, 3000.0);
+                                self.mark_settings_dirty();
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // Rest of system wattage
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(
+                        "Rest-System (Mainboard, RAM, NVMe)",
+                        "Rest of system (board, RAM, NVMe)",
+                    ))
+                    .font(FontId::proportional(TYPE_SM))
+                    .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("W")
+                                    .font(FontId::monospace(TYPE_XS))
+                                    .color(pal.ink_muted),
+                            );
+                        },
+                    );
+                    if ui
+                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
+                        .changed()
+                    {
+                        if let Ok(v) = self.rest_w_buf.trim().replace(',', ".").parse::<f64>() {
+                            if v.is_finite() {
+                                self.settings.rest_w = v.clamp(0.0, 500.0);
+                                self.mark_settings_dirty();
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Active connected monitors detected via QueryDisplayConfig
+            let detected_count = self.detected_monitors.len();
+            if detected_count > 0 {
+                let names_joined = self.detected_monitors.join(", ");
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr!(
+                            "Erkannte Monitore ({} aktiv)",
+                            "Detected displays ({} active)",
+                            detected_count
+                        ))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let sync_btn = egui::Button::new(
+                            RichText::new(t("\u{00dc}bernehmen", "Use detected"))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.action),
+                        )
+                        .fill(pal.input_ground)
+                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+                        .rounding(Rounding::same(5.0));
+                        if ui
+                            .add(sync_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            let old = self.settings.monitors.clone();
+                            let next: Vec<MonitorConfig> = self
+                                .detected_monitors
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, name)| {
+                                    let prev_w = old
+                                        .iter()
+                                        .find(|m| m.name == *name)
+                                        .or_else(|| old.get(idx))
+                                        .map(|m| m.w)
+                                        .unwrap_or(30.0);
+                                    MonitorConfig {
+                                        name: name.clone(),
+                                        w: prev_w,
+                                    }
+                                })
+                                .collect();
+                            self.monitor_w_bufs =
+                                next.iter().map(|m| format!("{:.0}", m.w)).collect();
+                            self.settings.monitors = next;
+                            self.save_settings_now();
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(names_joined)
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pal.ink_faint),
+                );
+                ui.add_space(4.0);
+            }
+
+            // Configured monitor watt inputs
             for i in 0..self.settings.monitors.len() {
                 if self.monitor_w_bufs.len() <= i {
                     self.monitor_w_bufs
@@ -218,247 +628,136 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr!("Monitor: {}", "Monitor: {}", m_name))
-                            .font(FontId::proportional(11.5))
+                            .font(FontId::proportional(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("W").color(pal.ink_muted));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(note_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("W")
+                                        .font(FontId::monospace(TYPE_XS))
+                                        .color(pal.ink_muted),
+                                );
+                            },
+                        );
                         if ui
                             .add_sized(
-                                [60.0, 20.0],
+                                [input_w, 22.0],
                                 egui::TextEdit::singleline(&mut self.monitor_w_bufs[i]),
                             )
                             .changed()
                         {
-                            if let Ok(v) = self.monitor_w_bufs[i].parse::<f64>() {
-                                self.settings.monitors[i].w = v.clamp(0.0, 400.0);
-                                self.settings.save();
+                            if let Ok(v) =
+                                self.monitor_w_bufs[i].trim().replace(',', ".").parse::<f64>()
+                            {
+                                if v.is_finite() {
+                                    self.settings.monitors[i].w = v.clamp(0.0, 400.0);
+                                    self.mark_settings_dirty();
+                                }
                             }
                         }
                     });
                 });
             }
+        });
 
-            ui.add_space(4.0);
+        ui.add_space(12.0);
 
-            // 5. Restsystem & Netzteil
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Rest-System (Mainboard, RAM, NVMe)", "Rest of system (mainboard, RAM, NVMe)"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("W").color(pal.ink_muted));
-                    if ui
-                        .add_sized([60.0, 20.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
-                        .changed()
-                    {
-                        if let Ok(v) = self.rest_w_buf.parse::<f64>() {
-                            self.settings.rest_w = v.clamp(0.0, 300.0);
-                            self.settings.save();
-                        }
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Netzteil-Nennleistung (80+ Gold)", "PSU rating (80+ Gold)"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("W").color(pal.ink_muted));
-                    if ui
-                        .add_sized([60.0, 20.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
-                        .changed()
-                    {
-                        if let Ok(v) = self.psu_w_buf.parse::<f64>() {
-                            self.settings.psu_w = v.clamp(200.0, 2000.0);
-                            self.settings.save();
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 6. Collapsed size and theme
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Gr\u{00f6}\u{00df}e zugeklappt", "Collapsed size"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (code, lbl) in [("m", t("M (Breiter)", "M (wider)")), ("xs", t("XS (Kompakt)", "XS (compact)"))] {
-                        let on = self.settings.size == code;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .font(FontId::proportional(11.0))
-                                .color(if on { pal.action_ink } else { pal.ink }),
-                        )
-                        .fill(if on { pal.action } else { pal.input_ground })
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(btn).clicked() {
-                            self.settings.size = code.to_string();
-                            self.settings.save();
-                            self.sync_window_geometry(ctx, true);
-                        }
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Sprache", "Language"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (code, lbl) in [("en", "English"), ("de", "Deutsch")] {
-                        let on = self.settings.lang == code;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .font(FontId::proportional(11.0))
-                                .color(if on { pal.action_ink } else { pal.ink }),
-                        )
-                        .fill(if on { pal.action } else { pal.input_ground })
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(btn).clicked() {
-                            self.settings.lang = code.to_string();
-                            i18n::set_en(code == "en");
-                            self.settings.save();
-                        }
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("W\u{00e4}hrung", "Currency"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (code, lbl) in [("USD", "$ Dollar"), ("EUR", "\u{20ac} Euro")] {
-                        let on = self.settings.currency == code;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .font(FontId::proportional(11.0))
-                                .color(if on { pal.action_ink } else { pal.ink }),
-                        )
-                        .fill(if on { pal.action } else { pal.input_ground })
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(btn).clicked() {
-                            self.settings.currency = code.to_string();
-                            i18n::set_usd(code == "USD");
-                            self.settings.save();
-                        }
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Design / Farbschema", "Design / color scheme"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let current_name = THEMES
-                        .iter()
-                        .find(|&&(id, _)| id == self.settings.theme)
-                        .map(|&(id, _)| theme::theme_label(id))
-                        .unwrap_or("Energielabel");
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(current_name)
-                        .show_ui(ui, |ui| {
-                            for &(id, _) in THEMES {
-                                let name = theme::theme_label(id);
-                                if ui
-                                    .selectable_label(self.settings.theme == id, name)
-                                    .clicked()
-                                {
-                                    self.settings.theme = id.to_string();
-                                    self.settings.save();
-                                }
-                            }
-                        });
-                });
-            });
-
-            ui.add_space(4.0);
-
-            // 7. Checkboxes & Opacity
+        // ---------------------------------------------------------------------
+        // SECTION 3: SYSTEM ADD-ON & BEHAVIOR
+        // ---------------------------------------------------------------------
+        section_title(ui, pal, t("System & Verhalten", "System & behavior"), "");
+        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
             if ui
                 .checkbox(
                     &mut self.settings.monitors_off_after_idle,
-                    t("Monitore bei Leerlauf (>10 min) herausrechnen", "Exclude monitors when idle (>10 min)"),
+                    t(
+                        "Monitore bei Standby / Leerlauf herausrechnen (DPMS)",
+                        "Exclude monitors when display is off / dimmed (DPMS)",
+                    ),
                 )
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
             }
             if ui
                 .checkbox(
                     &mut self.settings.sys_addon,
-                    t("System-Addon (CPU, RAM, Netzwerk, Ports & Web-UIs)", "System add-on (CPU, RAM, network, ports & web UIs)"),
+                    t(
+                        "System-Addon (CPU, RAM, Netzwerk, Ports & Web-UIs)",
+                        "System add-on (CPU, RAM, network, ports & web UIs)",
+                    ),
                 )
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
+                self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);
             }
             if self.settings.sys_addon
                 && ui
                     .checkbox(
                         &mut self.settings.strip_sys,
-                        t("CPU, RAM und Netz auch in der Leiste zeigen", "Also show CPU, RAM and network in the strip"),
+                        t(
+                            "CPU, RAM und Netz auch in der Leiste zeigen",
+                            "Also show CPU, RAM and network in the strip",
+                        ),
                     )
                     .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_window_geometry(ctx, true);
             }
+            if self.settings.sys_addon {
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_probe_web_uis,
+                        t(
+                            "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
+                            "Auto-scan local web interfaces (System tab only)",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.save_settings_now();
+                    self.sync_sensor_flags(false);
+                }
+                ui.label(
+                    RichText::new(t(
+                        "Aus (Standard) sch\u{00fc}tzt lokale OAuth-Logins (rclone, gh, gcloud usw.) vor ungewollten Port-Anfragen.",
+                        "OFF (default) protects local OAuth logins (rclone, gh, gcloud, etc.) from unsolicited local port probes.",
+                    ))
+                    .font(FontId::proportional(TYPE_XS))
+                    .color(pal.ink_faint),
+                );
+                ui.add_space(4.0);
+            }
             if ui
-                .checkbox(&mut self.settings.pinned, t("Immer im Vordergrund halten", "Keep always on top"))
+                .checkbox(
+                    &mut self.settings.pinned,
+                    t("Immer im Vordergrund halten", "Keep always on top"),
+                )
                 .changed()
             {
-                self.settings.save();
+                self.save_settings_now();
                 self.sync_window_geometry(ctx, true);
             }
             if ui
-                .checkbox(&mut self.settings.autostart, t("Mit Windows starten", "Start with Windows"))
+                .checkbox(
+                    &mut self.settings.autostart,
+                    t("Mit Windows starten", "Start with Windows"),
+                )
                 .changed()
             {
                 let want = self.settings.autostart;
                 if !autostart::set(want) {
                     self.settings.autostart = autostart::is_enabled();
                 }
-                self.settings.save();
+                self.save_settings_now();
             }
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Deckkraft zugeklappt", "Collapsed opacity"))
-                        .font(FontId::proportional(11.5))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut op = self.settings.opacity as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut op, 35..=100).suffix(" %"))
-                        .changed()
-                    {
-                        self.settings.opacity = op as u8;
-                        self.settings.save();
-                    }
-                });
-            });
         });
     }
 }

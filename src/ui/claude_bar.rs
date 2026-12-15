@@ -1,27 +1,32 @@
 //! Asking Claude from the panel: the question with its measurement context, the answer
 //! box, the quick questions and the input line.
 
-use crate::StromWidgetApp;
 use crate::claude::{ask_async, ClaudeStatus};
 use crate::i18n::t;
 use crate::session::{compact_minute, CompactMinute, Spike};
-use crate::theme::{card, draw_close_icon, draw_send_icon, ThemePalette};
+use crate::theme::{card, draw_close_icon, draw_send_icon, ThemePalette, TYPE_MD, TYPE_SM};
+use crate::StromWidgetApp;
 use eframe::egui::{
-    self, Align, Color32, FontId, Key, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, CursorIcon, FontId, Key, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 impl StromWidgetApp {
     // =========================================================================
     // CLAUDE ANSWER DRAWER & PROMPT BAR
     // =========================================================================
-    pub(crate) fn render_claude_answer_box(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        // A poisoned lock (a panic in the asking thread) counts as "nothing to show", never as a crash.
+    pub(crate) fn render_claude_answer_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
         let st_snapshot = self
             .claude_status
             .lock()
-            .map(|s| s.clone())
-            .unwrap_or(ClaudeStatus::Idle);
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if matches!(st_snapshot, ClaudeStatus::Idle) {
             return;
         }
@@ -29,56 +34,66 @@ impl StromWidgetApp {
         card(ui, pal, 8.0, Vec2::new(10.0, 7.0), |ui| {
             ui.horizontal(|ui| {
                 let lbl = match &st_snapshot {
-                    ClaudeStatus::Asking { label, .. } => tr!("Claude \u{00b7} {}", "Claude \u{00b7} {}", label),
-                    ClaudeStatus::Done { label, .. } => tr!("Claude \u{00b7} {}", "Claude \u{00b7} {}", label),
-                    ClaudeStatus::Error { label, .. } => tr!("Claude \u{00b7} {}", "Claude \u{00b7} {}", label),
+                    ClaudeStatus::Asking { label, .. }
+                    | ClaudeStatus::Done { label, .. }
+                    | ClaudeStatus::Error { label, .. } => format!("Claude \u{00b7} {}", label),
                     ClaudeStatus::Idle => String::new(),
                 };
                 ui.label(
                     RichText::new(lbl)
-                        .font(FontId::proportional(11.0))
+                        .font(FontId::proportional(TYPE_SM))
                         .strong()
                         .color(pal.action),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (x_rect, x_resp) =
-                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-                    draw_close_icon(ui.painter(), x_rect.center(), 7.0, pal.ink_muted);
-                    if x_resp.clicked() {
-                        if let Ok(mut st) = self.claude_status.lock() {
-                            *st = ClaudeStatus::Idle;
-                        }
+                        ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+                    let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    draw_close_icon(
+                        ui.painter(),
+                        x_rect.center(),
+                        8.0,
+                        if x_resp.hovered() {
+                            pal.ink
+                        } else {
+                            pal.ink_muted
+                        },
+                    );
+                    if x_resp.on_hover_text(t("Schlie\u{00df}en", "Close")).clicked() {
+                        crate::claude::cancel_active();
+                        let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+                        *st = ClaudeStatus::Idle;
                     }
                 });
             });
 
             match st_snapshot {
                 ClaudeStatus::Asking { started_at, .. } => {
+                    ctx.request_repaint_after(Duration::from_millis(500));
                     ui.label(
                         RichText::new(tr!(
-                            "Claude liest die Messdaten \u{00b7} {} s ...", "Claude is reading the measurements \u{00b7} {} s ...",
+                            "Claude liest die Messdaten \u{00b7} {} s ...",
+                            "Claude is reading the measurements \u{00b7} {} s ...",
                             started_at.elapsed().as_secs()
                         ))
-                        .font(FontId::proportional(11.5))
+                        .font(FontId::proportional(TYPE_MD))
                         .color(pal.ink_muted),
                     );
                 }
                 ClaudeStatus::Done { answer, .. } => {
-                    egui::ScrollArea::vertical()
-                        .max_height(55.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(answer)
-                                    .font(FontId::proportional(11.5))
-                                    .color(pal.ink),
-                            );
-                        });
+                    egui::ScrollArea::vertical().max_height(55.0).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(answer)
+                                .font(FontId::proportional(TYPE_MD))
+                                .color(pal.ink),
+                        );
+                    });
                 }
                 ClaudeStatus::Error { error, .. } => {
                     ui.label(
                         RichText::new(tr!("Keine Antwort: {}", "No answer: {}", error))
-                            .font(FontId::proportional(11.0))
-                            .color(Color32::from_rgb(0xFF, 0x8A, 0x4A)),
+                            .font(FontId::proportional(TYPE_SM))
+                            .color(pal.danger),
                     );
                 }
                 ClaudeStatus::Idle => {}
@@ -107,13 +122,17 @@ impl StromWidgetApp {
             for (lbl, q) in chips {
                 let chip = egui::Button::new(
                     RichText::new(lbl)
-                        .font(FontId::proportional(10.5))
+                        .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink_muted),
                 )
                 .fill(pal.card)
                 .stroke(Stroke::new(1.0_f32, pal.rule))
                 .rounding(Rounding::same(10.0));
-                if ui.add(chip).clicked() {
+                if ui
+                    .add(chip)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.ask_claude(q, None, lbl);
                 }
             }
@@ -129,24 +148,32 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     let edit = egui::TextEdit::singleline(&mut self.claude_input)
                         .frame(false)
-                        .hint_text(t("Claude zu dieser Session fragen ...", "Ask Claude about this session ..."))
-                        .desired_width(ui.available_width() - 32.0);
+                        .hint_text(t(
+                            "Claude zu dieser Session fragen ...",
+                            "Ask Claude about this session ...",
+                        ))
+                        .desired_width(ui.available_width() - 34.0);
                     let resp = ui.add(edit);
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-                    // Custom Vector Send Button aligned inside the input pill
                     let (send_rect, send_resp) =
-                        ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+                    let send_resp = send_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let draw_send = if send_resp.is_pointer_button_down_on() {
+                        send_rect.shrink(0.7)
+                    } else {
+                        send_rect
+                    };
                     ui.painter().rect_filled(
-                        send_rect,
+                        draw_send,
                         Rounding::same(5.0),
                         if send_resp.hovered() {
-                            Color32::from_rgb(0x16, 0xD0, 0x6A)
+                            pal.action.gamma_multiply(0.86)
                         } else {
                             pal.action
                         },
                     );
-                    draw_send_icon(ui.painter(), send_rect.center(), pal.action_ink);
+                    draw_send_icon(ui.painter(), draw_send.center(), pal.action_ink);
 
                     if (send_resp.on_hover_text(t("Fragen", "Ask")).clicked() || enter)
                         && !self.claude_input.trim().is_empty()
@@ -160,48 +187,54 @@ impl StromWidgetApp {
     }
 
     pub(crate) fn ask_claude(&mut self, question: &str, spike_idx: Option<usize>, label: &str) {
-        let cur_sum = self.session_mgr.current_summary();
-        let mins: Vec<CompactMinute> = self
-            .session_mgr
-            .s
-            .minutes
-            .iter()
-            .rev()
-            .take(180)
-            .rev()
-            .map(compact_minute)
-            .collect();
-        let spikes: Vec<&Spike> = self.session_mgr.s.spikes.iter().rev().take(25).collect();
-        let asked_spike = spike_idx.and_then(|i| self.session_mgr.s.spikes.get(i));
+        let (cur_sum, mins, spikes, asked_spike) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_sum = mgr.current_summary();
+            let mins: Vec<CompactMinute> = mgr
+                .s
+                .minutes
+                .iter()
+                .rev()
+                .take(180)
+                .rev()
+                .map(compact_minute)
+                .collect();
+            let spikes: Vec<Spike> = mgr.s.spikes.iter().rev().take(25).cloned().collect();
+            let asked_spike = spike_idx.and_then(|i| mgr.s.spikes.get(i).cloned());
+            (cur_sum, mins, spikes, asked_spike)
+        };
 
         let ctx_val = serde_json::json!({
-            "jetzt": {
-                "wattGesamt": self.reading.watts.round(),
-                "wattGemessen": self.reading.measured_w.round(),
-                "wattGeschaetzt": self.reading.estimated_w.round(),
+            "now": {
+                "totalWatts": self.reading.watts.round(),
+                "measuredWatts": self.reading.measured_w.round(),
+                "estimatedWatts": self.reading.estimated_w.round(),
                 "cpuW": self.reading.parts.cpu.w.round(),
                 "gpuW": self.reading.parts.gpu.w.round(),
-                "cpuAuslastung": self.reading.util,
-                "gpuAuslastung": self.reading.gpu_util,
-                "gpuTemp": self.reading.gpu_temp,
-                "vordergrund": self.reading.fg,
-                "topProzesse": self.reading.top,
+                "cpuUtilPct": self.reading.util,
+                "gpuUtilPct": self.reading.gpu_util,
+                "gpuTempC": self.reading.gpu_temp,
+                "cpuSource": self.reading.cpu_source,
+                "gpuSource": self.reading.gpu_source,
+                "battery": self.reading.battery,
+                "foreground": self.reading.fg,
+                "topProcesses": self.reading.top,
             },
-            "preisCtProKWh": self.settings.price_ct,
-            "waehrung": self.settings.currency,
-            "modus": self.settings.mode,
+            "priceCtPerKwh": self.settings.price_ct,
+            "currency": self.settings.currency,
+            "mode": self.settings.mode,
+            "psuRating": self.settings.psu_rating,
             "session": cur_sum,
-            "minuten": mins,
+            "minutes": mins,
             "spikes": spikes,
-            "frageZuSpike": asked_spike,
+            "askedSpike": asked_spike,
             "system": if self.settings.sys_addon { Some(&self.sys_view) } else { None },
         });
 
-        let hist = self
-            .claude_history
-            .lock()
-            .map(|h| h.iter().rev().take(3).rev().cloned().collect())
-            .unwrap_or_default();
+        let hist = {
+            let h = self.claude_history.lock().unwrap_or_else(|e| e.into_inner());
+            h.iter().rev().take(3).rev().cloned().collect()
+        };
 
         ask_async(
             question.to_string(),

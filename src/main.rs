@@ -1,5 +1,4 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(deprecated, dead_code)]
 
 #[macro_use]
 mod i18n;
@@ -7,38 +6,46 @@ mod autostart;
 mod claude;
 mod daybook;
 mod endsession;
-mod procs;
 mod format;
 mod power;
+mod procs;
 mod selftest;
 mod sensors;
 mod session;
+mod storage;
 mod taskbar;
 mod theme;
 mod ui;
 
 use claude::{ClaudeStatus, ConvoTurn};
+use eframe::egui::{
+    self, FontData, FontDefinitions, FontFamily, Key, Margin, Pos2, Rounding, Stroke, Vec2,
+    ViewportCommand,
+};
 use format::format_de_price;
 use i18n::t;
-use power::{compute, ComputedReading, RawSensorSample, Settings};
+use power::{compute_with_monitor_factor, ComputedReading, Settings};
 use selftest::apply_demo_system_data;
-use sensors::{HardwareSampler, SysMonView};
+use sensors::{HardwareSampler, PortScanOpts, SysMonView};
 use session::{SessionManager, SessionSummary, Spike};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use taskbar::{
     compute_window_rect, enforce_taskbar_overlay_style, spawn_taskbar_zorder_guardian,
     system_idle_seconds,
 };
 use theme::ThemePalette;
-use eframe::egui::{
-    self, FontData, FontDefinitions, FontFamily, Key, Margin, Pos2, Rounding, Stroke, Vec2,
-    ViewportCommand,
-};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 const WINDOW_TITLE: &str = "Strom-Widget";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(350);
+const EXPANDED_SAMPLE_INTERVAL: Duration = Duration::from_millis(1800);
+const COLLAPSED_SAMPLE_INTERVAL: Duration = Duration::from_millis(4500);
+const DPMS_OFF_SAMPLE_INTERVAL: Duration = Duration::from_millis(5000);
+const COLLAPSED_CALM_REPAINT_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -53,35 +60,246 @@ enum ActiveTab {
 
 /// Period shown in the History tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistPeriod {
+pub(crate) enum HistPeriod {
     Day,
     Week,
     Month,
     Year,
 }
 
+/// Sort mode for the process list in the System tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcSort {
+    Ram,
+    Cpu,
+    Name,
+}
+
+/// Single sample point used by `chart.rs` (both live and archived sessions).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChartPoint {
+    pub t: u64,
+    pub w: f64,
+    pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
+}
+
+/// Updates the debounced high-wattage alert state machine:
+/// - Trips after 3 consecutive samples strictly above `threshold_w` (when `> 0.0`).
+/// - Clears with 5% hysteresis once power drops below `0.95 * threshold_w` (or threshold disabled).
+pub(crate) fn step_high_watt_alert(
+    watts: f64,
+    threshold_w: f64,
+    streak: &mut u8,
+    active: &mut bool,
+) {
+    if !threshold_w.is_finite() || threshold_w <= 0.0 || !watts.is_finite() {
+        *streak = 0;
+        *active = false;
+        return;
+    }
+    if watts > threshold_w {
+        *streak = streak.saturating_add(1);
+        if *streak >= 3 {
+            *active = true;
+        }
+    } else {
+        *streak = 0;
+        if *active && watts < threshold_w * 0.95 {
+            *active = false;
+        }
+    }
+}
+
+/// Lightweight visual signature for the collapsed strip repaint gate.
+/// Repaints are skipped while collapsed whenever this signature is unchanged or the display is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StripRepaintSig {
+    pub watts_round: i64,
+    pub cost_cents: i64,
+    pub dur_min: u64,
+    pub sys_sig: (u8, u8, u32, u32),
+    pub alert_bits: u8,
+    pub battery_pct: u8,
+}
+
+fn rate_display_bucket(bytes_per_s: f64) -> u32 {
+    if !bytes_per_s.is_finite() || bytes_per_s < 0.0 {
+        return 0;
+    }
+    if bytes_per_s >= 1_048_576.0 {
+        1_000_000u32.saturating_add(((bytes_per_s / 1_048_576.0) * 10.0).round() as u32)
+    } else {
+        (bytes_per_s / 1024.0).round().clamp(0.0, 999_999.0) as u32
+    }
+}
+
+pub(crate) fn compute_strip_sig(
+    reading: &ComputedReading,
+    sys: &SysMonView,
+    settings: &Settings,
+    session_cost_ct: f64,
+    dur_s: f64,
+    unseen_spikes: usize,
+    high_watt_alert_active: bool,
+) -> StripRepaintSig {
+    let watts_round = if reading.watts.is_finite() {
+        reading.watts.round() as i64
+    } else {
+        0
+    };
+    let cost_cents = if session_cost_ct.is_finite() {
+        session_cost_ct.round() as i64
+    } else {
+        0
+    };
+    let dur_min = if dur_s.is_finite() && dur_s > 0.0 {
+        (dur_s / 60.0).floor() as u64
+    } else {
+        0
+    };
+    let sys_sig = if settings.strip_shows_sys() {
+        (
+            sys.cpu.round().clamp(0.0, 100.0) as u8,
+            sys.ram.round().clamp(0.0, 100.0) as u8,
+            rate_display_bucket(sys.down),
+            rate_display_bucket(sys.up),
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    let mut alert_bits = 0u8;
+    if high_watt_alert_active && settings.high_watt_alert_w > 0.0 {
+        alert_bits |= 1;
+    }
+    if reading.battery.on_battery {
+        alert_bits |= 2;
+        if reading.battery.percent.is_some_and(|p| p <= 20) {
+            alert_bits |= 8;
+        }
+    }
+    if unseen_spikes > 0 {
+        alert_bits |= 4;
+    }
+    let battery_pct = if reading.battery.on_battery {
+        reading.battery.percent.unwrap_or(255)
+    } else {
+        255
+    };
+    StripRepaintSig {
+        watts_round,
+        cost_cents,
+        dur_min,
+        sys_sig,
+        alert_bits,
+        battery_pct,
+    }
+}
+
+/// Decides whether the collapsed strip should wake OpenGL (`request_repaint()`) now:
+/// - Always repaints immediately on first frame, alert/battery/spike change, cost or minute
+///   increment, >= 30 W load step, >= 25% CPU step, or >= 1 MB/s network jump.
+/// - On calm desktop noise (small watt/CPU/network flutter), batches repaints to
+///   `COLLAPSED_CALM_REPAINT_INTERVAL` (or skips completely if within noise), keeping OpenGL
+///   and NVIDIA driver wakeups minimal while session/daybook persistence stays continuous.
+pub(crate) fn should_repaint_collapsed(
+    last: Option<(StripRepaintSig, Instant)>,
+    cur: StripRepaintSig,
+    now: Instant,
+) -> bool {
+    let Some((prev, last_at)) = last else {
+        return true;
+    };
+    if cur == prev {
+        return false;
+    }
+    if cur.alert_bits != prev.alert_bits
+        || cur.battery_pct != prev.battery_pct
+        || cur.cost_cents != prev.cost_cents
+        || cur.dur_min != prev.dur_min
+    {
+        return true;
+    }
+    let w_diff = (cur.watts_round - prev.watts_round).abs();
+    let cpu_diff = cur.sys_sig.0.abs_diff(prev.sys_sig.0);
+    let ram_diff = cur.sys_sig.1.abs_diff(prev.sys_sig.1);
+    let down_diff = cur.sys_sig.2.abs_diff(prev.sys_sig.2);
+    let up_diff = cur.sys_sig.3.abs_diff(prev.sys_sig.3);
+
+    if w_diff >= 30 || cpu_diff >= 25 || down_diff >= 1024 || up_diff >= 1024 {
+        return true;
+    }
+    let elapsed = now.saturating_duration_since(last_at);
+    elapsed >= COLLAPSED_CALM_REPAINT_INTERVAL
+        && (w_diff >= 4 || cpu_diff >= 5 || ram_diff >= 2 || down_diff >= 32 || up_diff >= 32)
+}
+
 struct SharedSensorData {
-    raw: Option<RawSensorSample>,
+    /// Monotonic sample generation counter.
+    seq: u64,
+    /// Bumped whenever background sleep-split archives a session so UI refreshes `sessions_cache`.
+    sessions_gen: u64,
+    reading: ComputedReading,
+    has_real_reading: bool,
+    high_watt_alert_active: bool,
     sys: SysMonView,
-    sys_addon_enabled: bool,
-    /// The System tab is visible: scan ports often (otherwise about once a minute).
+    settings_snap: Settings,
+    expanded: bool,
+    /// True ONLY when expanded AND on the System tab (never while collapsed).
     ports_wanted: bool,
+    /// Opt-in automatic safe HTTP probing while System tab is open (default false).
+    auto_probe_web_uis: bool,
+    /// One-shot manual trigger from the System tab "Scan Web UIs" button.
+    scan_web_requested: bool,
+    /// Lossless Condvar wakeup flag so expanding or switching tabs refreshes with 0 ms wait.
+    wake_now: bool,
+    /// Detected active physical monitor names (`QueryDisplayConfig` on expand; fast count while collapsed).
+    active_monitors: Vec<String>,
+    /// Last painted collapsed strip signature & timestamp for calm repaint gating.
+    last_strip_sig: Option<(StripRepaintSig, Instant)>,
+    /// Scheduled one-shot working-set trim deadline (5 s after launch, 10 s after collapse).
+    ws_trim_at: Option<Instant>,
 }
 
 struct FrozenChart {
-    points: Vec<(u64, f64)>,
+    points: Vec<ChartPoint>,
     from: u64,
     to: u64,
     spikes: Vec<Spike>,
     label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistCacheKey {
+    period: HistPeriod,
+    daybook_gen: u64,
+    lang: String,
+    currency: String,
+    price_ct_x100: i64,
+    theme: String,
+    today: chrono::NaiveDate,
+    hour: u32,
+}
+
 struct StromWidgetApp {
     settings: Settings,
-    session_mgr: SessionManager,
+    session_mgr: Arc<Mutex<SessionManager>>,
     reading: ComputedReading,
+    has_real_reading: bool,
     sys_view: SysMonView,
+    detected_monitors: Vec<String>,
     sensor_shared: Arc<Mutex<SharedSensorData>>,
+    sensor_wake: Arc<Condvar>,
+    probing_allowed: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    last_sensor_seq: u64,
+    last_sessions_gen: u64,
+
+    // Debounced high-wattage alert state mirrored from sampler thread
+    high_watt_alert_active: bool,
+
+    // Theme visuals synchronization tracker
+    applied_theme_id: String,
 
     // UI state
     expanded: bool,
@@ -91,29 +309,43 @@ struct StromWidgetApp {
     open_spike_idx: Option<usize>,
     show_all_ports: bool,
 
-    // History & network tabs
+    // System tab filter, sort, scan feedback, and clipboard copy feedback
+    sys_filter: String,
+    proc_sort: ProcSort,
+    web_scan_started_at: Option<Instant>,
+    copy_feedback: Option<(String, Instant)>,
+
+    // History & network tabs + cached views (zero per-frame recomputation)
     hist_period: HistPeriod,
+    hist_cache_key: Option<HistCacheKey>,
+    hist_period_cache: Option<ui::history::PeriodView>,
+    heatmap_cache_key: Option<(u64, chrono::NaiveDate)>,
+    heatmap_cache: Option<[[f64; 24]; 7]>,
     sessions_shown: usize,
     /// Network tab: true = month view of the daily volume, false = last 7 days.
     net_month: bool,
-    /// Result of the last CSV export (path or error) for the note under the list.
-    export_note: Option<String>,
+    /// Result of the last CSV/JSON export `(message, is_error)` for the note under the list.
+    export_note: Option<(String, bool)>,
+    last_export_dir: Option<PathBuf>,
 
     // Summary state
     active_summary: Option<SessionSummary>,
     summary_title: String,
     summary_fresh: bool,
+    summary_return_tab: ActiveTab,
     frozen_chart: Option<FrozenChart>,
     shutdown_armed_until: Option<Instant>,
     shutdown_scheduled: bool,
 
-    // Settings inputs
+    // Settings inputs + debounced disk persistence
     price_input_buf: String,
     price_input_valid: bool,
     budget_buf: String,
+    high_watt_alert_buf: String,
     rest_w_buf: String,
     psu_w_buf: String,
     monitor_w_bufs: Vec<String>,
+    settings_dirty_since: Option<Instant>,
 
     // Claude state
     claude_bar_open: bool,
@@ -122,85 +354,393 @@ struct StromWidgetApp {
     claude_history: Arc<Mutex<Vec<ConvoTurn>>>,
 
     // Window positioning & timing
-    last_sensor_tick: Instant,
-    last_rect_sync: Instant,
+    last_rect_sync: Option<Instant>,
+    initial_style_applied: bool,
     // Strip drag inside the taskbar: (cursor x at start in physical px, offset at start)
     strip_drag: Option<(i32, i32)>,
-    last_applied_rect: (i32, i32, i32, i32),
+    last_applied_rect: (i32, i32, i32, i32, i32),
     z_state: Arc<AtomicU8>,
     sessions_cache: Vec<SessionSummary>,
 
     // Optional automated visual verification mode (--self-test-screenshots <dir>)
     self_test_dir: Option<String>,
+    self_test_isolated_appdata: Option<PathBuf>,
     self_test_step: u32,
     self_test_timer: Instant,
     self_test_waiting: bool,
     self_test_scroll: Option<f32>,
-    // --demo-data: example ports/web UIs/processes instead of this machine's (for public screenshots)
+    // --demo-data: frozen example readings/ports/history instead of this machine's
     demo_data: bool,
 }
 
-impl StromWidgetApp {
-    fn new(cc: &eframe::CreationContext<'_>, self_test_dir: Option<String>) -> Self {
-        Self::configure_fonts(&cc.egui_ctx);
+/// Applies or clears Windows EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) on the current process.
+fn set_eco_qos(enable: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enable {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
 
-        let mut settings = Settings::load();
-        settings.autostart = autostart::is_enabled();
-        i18n::set_usd(settings.currency == "USD");
+/// Asks Windows to trim idle pages from the process working set (`usize::MAX, usize::MAX`).
+fn trim_working_set() {
+    use windows::Win32::System::Memory::{
+        SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+impl StromWidgetApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        self_test_dir: Option<String>,
+        self_test_isolated_appdata: Option<PathBuf>,
+        demo_data: bool,
+    ) -> Self {
+        Self::configure_fonts(&cc.egui_ctx);
+        let init_pal = ThemePalette::for_id(&settings.theme);
+        theme::set_brand(theme::is_brand_theme(&settings.theme));
+        theme::apply_egui_visuals(&cc.egui_ctx, &init_pal);
+        let applied_theme_id = settings.theme.clone();
+
+        let in_self_test = self_test_dir.is_some();
+        if !in_self_test {
+            // Start collapsed in EcoQoS mode to keep idle CPU & power minimal.
+            set_eco_qos(true);
+        }
+
         let app_dir = Settings::app_data_dir();
         let mut session_mgr = SessionManager::new(app_dir);
-        endsession::spawn_watcher(session_mgr.end_marker_path());
+        if !in_self_test {
+            endsession::spawn_watcher(session_mgr.end_marker_path());
+        }
 
-        let init_raw = RawSensorSample {
-            cpu_w: Some(38.0),
-            util: 8.0,
-            gpu_w: Some(32.0),
-            gpu_util: Some(2.0),
-            gpu_temp: Some(42.0),
-            rapl_available: true,
-            nv_available: true,
-            top: Vec::new(),
-            fg: None,
+        let (detected_monitors, reading, has_real_reading, sys_view) = if demo_data {
+            selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+            selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+            let mut sv = SysMonView::default();
+            apply_demo_system_data(&mut sv);
+            (
+                vec!["Main Display".to_string(), "Side Display".to_string()],
+                selftest::demo_reading(),
+                true,
+                sv,
+            )
+        } else {
+            (
+                Vec::new(),
+                ComputedReading::placeholder(&settings),
+                false,
+                SysMonView::default(),
+            )
         };
-        let reading = compute(&init_raw, &settings, true);
-        session_mgr.add(&reading, settings.price_ct, (0.0, 0.0));
+
+        let sessions_cache = session_mgr.list_sessions(20);
+        let mut active_summary = None;
+        let mut summary_title = String::new();
+        if let Some(rec) = session_mgr.recovered.clone() {
+            active_summary = Some(rec);
+            summary_title =
+                t("Letzte Session (wiederhergestellt)", "Last session (restored)").to_string();
+        }
+        let session_mgr = Arc::new(Mutex::new(session_mgr));
 
         let shared = Arc::new(Mutex::new(SharedSensorData {
-            raw: Some(init_raw),
-            sys: SysMonView::default(),
-            sys_addon_enabled: settings.sys_addon,
+            seq: 0,
+            sessions_gen: 0,
+            reading: reading.clone(),
+            has_real_reading,
+            high_watt_alert_active: false,
+            sys: sys_view.clone(),
+            settings_snap: settings.clone(),
+            expanded: false,
             ports_wanted: false,
+            auto_probe_web_uis: settings.auto_probe_web_uis,
+            scan_web_requested: false,
+            wake_now: false,
+            active_monitors: detected_monitors.clone(),
+            last_strip_sig: None,
+            // Trim working set once 5 s after launch.
+            ws_trim_at: (!in_self_test).then(|| Instant::now() + Duration::from_secs(5)),
         }));
+        let sensor_wake = Arc::new(Condvar::new());
+        let probing_allowed = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
-        let shared_bg = Arc::clone(&shared);
-        let ctx_bg = cc.egui_ctx.clone();
-        let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
-            let mut sampler = HardwareSampler::new();
-            loop {
-                let (sys_on, ports_wanted) = shared_bg
-                    .lock()
-                    .map(|s| (s.sys_addon_enabled, s.ports_wanted))
-                    .unwrap_or((true, false));
-                let raw = sampler.sample(sys_on, ports_wanted);
-                let sys_snapshot = sampler.last_sys_view.clone();
-                if let Ok(mut guard) = shared_bg.lock() {
-                    guard.raw = Some(raw);
-                    guard.sys = sys_snapshot;
-                }
-                ctx_bg.request_repaint();
-                std::thread::sleep(Duration::from_millis(1800));
-            }
-        });
+        // Freeze hardware sampling completely in `--demo-data` mode so live sensors never leak.
+        if !demo_data {
+            let shared_bg = Arc::clone(&shared);
+            let wake_bg = Arc::clone(&sensor_wake);
+            let session_bg = Arc::clone(&session_mgr);
+            let probing_bg = Arc::clone(&probing_allowed);
+            let shutdown_bg = Arc::clone(&shutting_down);
+            let ctx_bg = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("sampler".into())
+                .spawn(move || {
+                    let shared_for_probe = Arc::clone(&shared_bg);
+                    let wake_for_probe = Arc::clone(&wake_bg);
+                    let probe_wake_cb = Arc::new(move || {
+                        {
+                            let mut g = shared_for_probe
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            g.wake_now = true;
+                        }
+                        wake_for_probe.notify_one();
+                    });
+                    let mut sampler =
+                        HardwareSampler::new(Some(probe_wake_cb), Arc::clone(&probing_bg));
+                    let mut last_sample_inst: Option<Instant> = None;
+                    let mut monitor_refresh_ticks: u64 = 0;
+                    let mut was_expanded = false;
+                    let mut bg_has_real_reading = false;
+                    let mut bg_high_watt_streak: u8 = 0;
+                    let mut bg_high_watt_alert_active = false;
+                    let mut cached_monitor_count: usize =
+                        taskbar::detect_active_monitor_count_fast();
+
+                    loop {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let (settings_snap, port_opts, mut active_monitors) = {
+                            let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
+                            let expanded = guard.expanded;
+                            let ports_wanted = guard.ports_wanted && expanded;
+                            (
+                                guard.settings_snap.clone(),
+                                PortScanOpts {
+                                    ports_wanted,
+                                    auto_probe_web_uis: guard.auto_probe_web_uis,
+                                    scan_web_requested,
+                                    expanded,
+                                    strip_shows_sys: guard.settings_snap.strip_shows_sys(),
+                                    mode_estimated: guard.settings_snap.mode == "estimated",
+                                },
+                                guard.active_monitors.clone(),
+                            )
+                        };
+
+                        // Only query full CCD display friendly names (`QueryDisplayConfig`) on expand
+                        // edge or ~180 s while expanded; while collapsed use zero-RPC `EnumDisplayMonitors`
+                        // count every ~60 s so no Windows RPC/CCD threadpool threads are spawned.
+                        let expand_edge = port_opts.expanded && !was_expanded;
+                        was_expanded = port_opts.expanded;
+                        if expand_edge
+                            || (port_opts.expanded
+                                && monitor_refresh_ticks > 0
+                                && monitor_refresh_ticks.is_multiple_of(100))
+                        {
+                            active_monitors = taskbar::detect_active_monitors();
+                            if !active_monitors.is_empty() {
+                                cached_monitor_count = active_monitors.len();
+                            }
+                        } else if !port_opts.expanded
+                            && monitor_refresh_ticks > 0
+                            && monitor_refresh_ticks.is_multiple_of(20)
+                        {
+                            cached_monitor_count = taskbar::detect_active_monitor_count_fast();
+                        }
+                        monitor_refresh_ticks += 1;
+
+                        let mut raw = sampler.sample(settings_snap.sys_addon, port_opts);
+                        if !active_monitors.is_empty() {
+                            raw.active_monitor_count = Some(active_monitors.len());
+                        } else if cached_monitor_count > 0 {
+                            raw.active_monitor_count = Some(cached_monitor_count);
+                        }
+
+                        let idle_secs = if settings_snap.monitors_off_after_idle
+                            && !endsession::dpms_active()
+                        {
+                            system_idle_seconds()
+                        } else {
+                            0
+                        };
+                        let monitor_factor = endsession::monitor_power_factor(
+                            settings_snap.monitors_off_after_idle,
+                            idle_secs,
+                        );
+
+                        let now_inst = Instant::now();
+                        let dt_s = last_sample_inst
+                            .map(|t| now_inst.duration_since(t).as_secs_f64())
+                            .unwrap_or(2.0);
+                        last_sample_inst = Some(now_inst);
+                        let at_ms = session::now_ms();
+
+                        let reading =
+                            compute_with_monitor_factor(&raw, &settings_snap, monitor_factor);
+                        step_high_watt_alert(
+                            reading.watts,
+                            settings_snap.high_watt_alert_w,
+                            &mut bg_high_watt_streak,
+                            &mut bg_high_watt_alert_active,
+                        );
+
+                        let net = if settings_snap.sys_addon {
+                            (sampler.last_sys_view.down, sampler.last_sys_view.up)
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                        // Integrate and checkpoint directly on the sampler thread so `current.json`
+                        // (~30 s) and `days.json` (~60 s) stay durable even while DPMS is Off or
+                        // collapsed repaints are skipped for hours.
+                        let (session_cost_ct, dur_s, unseen_spikes, split_happened) =
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            } else {
+                                let mut mgr =
+                                    session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut split = false;
+                                if bg_has_real_reading
+                                    && endsession::woke_from_sleep(mgr.last_sample(), at_ms)
+                                {
+                                    mgr.split_after_sleep();
+                                    split = true;
+                                }
+                                bg_has_real_reading = true;
+                                mgr.add_with_timing(
+                                    &reading,
+                                    settings_snap.price_ct,
+                                    net,
+                                    at_ms,
+                                    dt_s,
+                                );
+                                (mgr.s.cost, mgr.dur_s(), mgr.unseen(), split)
+                            };
+
+                        let strip_sig = compute_strip_sig(
+                            &reading,
+                            &sampler.last_sys_view,
+                            &settings_snap,
+                            session_cost_ct,
+                            dur_s,
+                            unseen_spikes,
+                            bg_high_watt_alert_active,
+                        );
+                        let sys_snapshot = sampler.last_sys_view.clone();
+
+                        let display_on =
+                            endsession::display_power_state() != endsession::DISPLAY_OFF;
+                        let (should_repaint, do_ws_trim, sleep_dur) = {
+                            let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.seq = guard.seq.wrapping_add(1);
+                            if split_happened {
+                                guard.sessions_gen = guard.sessions_gen.wrapping_add(1);
+                            }
+                            guard.reading = reading;
+                            guard.has_real_reading = true;
+                            guard.high_watt_alert_active = bg_high_watt_alert_active;
+                            guard.sys = sys_snapshot;
+                            guard.active_monitors = active_monitors;
+
+                            let repaint = if !display_on {
+                                false
+                            } else if guard.expanded {
+                                true
+                            } else if should_repaint_collapsed(
+                                guard.last_strip_sig,
+                                strip_sig,
+                                now_inst,
+                            ) {
+                                guard.last_strip_sig = Some((strip_sig, now_inst));
+                                true
+                            } else {
+                                false
+                            };
+
+                            let trim = if let Some(deadline) = guard.ws_trim_at {
+                                if now_inst >= deadline {
+                                    guard.ws_trim_at = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+
+                            let interval = if !display_on {
+                                DPMS_OFF_SAMPLE_INTERVAL
+                            } else if guard.expanded {
+                                EXPANDED_SAMPLE_INTERVAL
+                            } else {
+                                COLLAPSED_SAMPLE_INTERVAL
+                            };
+                            (repaint, trim, interval)
+                        };
+
+                        if do_ws_trim {
+                            trim_working_set();
+                        }
+                        if should_repaint {
+                            ctx_bg.request_repaint();
+                        }
+
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if !std::mem::take(&mut guard.wake_now)
+                            && !guard.scan_web_requested
+                            && !shutdown_bg.load(Ordering::Acquire)
+                        {
+                            let _ = wake_bg.wait_timeout(guard, sleep_dur);
+                        }
+                    }
+                });
+        }
 
         let init_z_bits = (if settings.pinned { 1 } else { 0 })
             | (if settings.placement == "taskbar" { 2 } else { 0 })
-            | (if settings.taskbar_display == "secondary" { 4 } else { 0 });
+            | (if settings.taskbar_display == "secondary" {
+                4
+            } else {
+                0
+            });
         let z_state = Arc::new(AtomicU8::new(init_z_bits));
-        spawn_taskbar_zorder_guardian(WINDOW_TITLE, Arc::clone(&z_state));
+        if !in_self_test {
+            spawn_taskbar_zorder_guardian(WINDOW_TITLE, Arc::clone(&z_state));
+        }
 
         let price_input_buf = format_de_price(settings.price_ct);
         let budget_buf = if settings.monthly_budget > 0.0 {
             format_de_price(settings.monthly_budget)
+        } else {
+            String::new()
+        };
+        let high_watt_alert_buf = if settings.high_watt_alert_w > 0.0 {
+            format!("{:.0}", settings.high_watt_alert_w)
         } else {
             String::new()
         };
@@ -212,95 +752,204 @@ impl StromWidgetApp {
             .map(|m| format!("{:.0}", m.w))
             .collect();
 
-        let sessions_cache = session_mgr.list_sessions(20);
-
-        let mut active_summary = None;
-        let mut summary_title = String::new();
-        if let Some(rec) = session_mgr.recovered.clone() {
-            active_summary = Some(rec);
-            summary_title = t("Letzte Session (wiederhergestellt)", "Last session (restored)").to_string();
-        }
-
         Self {
             settings,
             session_mgr,
             reading,
-            sys_view: SysMonView::default(),
+            has_real_reading,
+            sys_view,
+            detected_monitors,
             sensor_shared: shared,
+            sensor_wake,
+            probing_allowed,
+            shutting_down,
+            last_sensor_seq: 0,
+            last_sessions_gen: 0,
+            high_watt_alert_active: false,
+            applied_theme_id,
             expanded: false,
             grows_up: true,
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
             open_spike_idx: None,
             show_all_ports: true,
+            sys_filter: String::new(),
+            proc_sort: ProcSort::Ram,
+            web_scan_started_at: None,
+            copy_feedback: None,
             hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
             sessions_shown: 20,
             net_month: true,
             export_note: None,
+            last_export_dir: None,
             active_summary,
             summary_title,
             summary_fresh: false,
+            summary_return_tab: ActiveTab::Live,
             frozen_chart: None,
             shutdown_armed_until: None,
             shutdown_scheduled: false,
             price_input_buf,
             price_input_valid: true,
             budget_buf,
+            high_watt_alert_buf,
             rest_w_buf,
             psu_w_buf,
             monitor_w_bufs,
+            settings_dirty_since: None,
             claude_bar_open: false,
             claude_input: String::new(),
             claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
             claude_history: Arc::new(Mutex::new(Vec::new())),
-            last_sensor_tick: Instant::now() - Duration::from_secs(5),
-            last_rect_sync: Instant::now() - Duration::from_secs(5),
+            last_rect_sync: None,
+            initial_style_applied: false,
             strip_drag: None,
-            last_applied_rect: (0, 0, 0, 0),
+            last_applied_rect: (0, 0, 0, 0, 0),
             z_state,
             sessions_cache,
             self_test_dir,
+            self_test_isolated_appdata,
             self_test_step: 0,
             self_test_timer: Instant::now(),
             self_test_waiting: false,
             self_test_scroll: None,
-            demo_data: false,
+            demo_data,
         }
     }
 
     fn configure_fonts(ctx: &egui::Context) {
-        let mut fonts = FontDefinitions::default();
+        let mut fonts = FontDefinitions::empty();
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+        let fonts_dir = PathBuf::from(windir).join("Fonts");
 
-        let font_candidates = [
-            (
-                "segoe_var",
-                r"C:\Windows\Fonts\SegoeUIVar.ttf",
-                FontFamily::Proportional,
-            ),
-            (
-                "segoe_semi",
-                r"C:\Windows\Fonts\seguisb.ttf",
-                FontFamily::Proportional,
-            ),
-            (
-                "consolas",
-                r"C:\Windows\Fonts\consola.ttf",
-                FontFamily::Monospace,
-            ),
-        ];
-
-        for (name, path, family) in font_candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert(name.to_string(), FontData::from_owned(bytes));
-                if let Some(fam) = fonts.families.get_mut(&family) {
-                    fam.insert(0, name.to_string());
+        let mut load_first = |slot: &str, files: &[&str]| -> bool {
+            for file in files {
+                if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+                    fonts
+                        .font_data
+                        .insert(slot.to_string(), FontData::from_owned(bytes));
+                    return true;
                 }
             }
+            false
+        };
+
+        let has_prop = load_first(
+            "ui_prop",
+            &["SegUIVar.ttf", "segoeui.ttf", "seguisb.ttf", "arial.ttf"],
+        );
+        let has_mono = load_first(
+            "ui_mono",
+            &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"],
+        );
+        let has_sym = load_first("ui_sym", &["seguisym.ttf", "segmdl2.ttf"]);
+
+        let prop = fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default();
+        if has_prop {
+            prop.push("ui_prop".to_string());
+        } else if has_mono {
+            prop.push("ui_mono".to_string());
+        }
+        if has_sym {
+            prop.push("ui_sym".to_string());
+        }
+
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        if has_mono {
+            mono.push("ui_mono".to_string());
+        } else if has_prop {
+            mono.push("ui_prop".to_string());
+        }
+        if has_prop && has_mono {
+            mono.push("ui_prop".to_string());
+        }
+        if has_sym {
+            mono.push("ui_sym".to_string());
         }
 
         ctx.set_fonts(fonts);
+    }
+
+    /// Marks settings dirty for debounced disk persistence (350 ms) and immediately mirrors
+    /// the updated settings snapshot to the background sampler thread.
+    pub(crate) fn mark_settings_dirty(&mut self) {
+        self.settings_dirty_since = Some(Instant::now());
+        self.mirror_settings_to_sampler();
+    }
+
+    /// Immediately persists settings to disk (for discrete toggles/buttons) and syncs sampler snapshot.
+    pub(crate) fn save_settings_now(&mut self) {
+        self.settings_dirty_since = None;
+        self.settings.save();
+        self.mirror_settings_to_sampler();
+    }
+
+    /// Flushes any pending debounced settings save if `force` or the debounce window elapsed.
+    pub(crate) fn flush_settings_if_dirty(&mut self, force: bool) {
+        if let Some(since) = self.settings_dirty_since {
+            if force || since.elapsed() >= SETTINGS_DEBOUNCE {
+                self.settings.save();
+                self.settings_dirty_since = None;
+            }
+        }
+    }
+
+    fn mirror_settings_to_sampler(&self) {
+        let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.settings_snap = self.settings.clone();
+        guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+        // Invalidate cached strip signature so the next tick reflects changed price/PSU/monitors.
+        guard.last_strip_sig = None;
+    }
+
+    pub(crate) fn sync_sensor_flags(&mut self, request_web_scan: bool) {
+        let want_ports = self.expanded && self.active_tab == ActiveTab::System;
+        // Immediately gate ProbePool workers before even waking the sampler thread so collapsing
+        // or leaving the System tab aborts all queued probes with zero packets sent.
+        self.probing_allowed
+            .store(want_ports || (self.expanded && request_web_scan), Ordering::Release);
+        let wake_needed = {
+            let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+            let opened_panel = self.expanded && !guard.expanded;
+            let opened_sys = want_ports && !guard.ports_wanted;
+            guard.expanded = self.expanded;
+            guard.settings_snap = self.settings.clone();
+            guard.ports_wanted = want_ports;
+            guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+            if request_web_scan {
+                guard.scan_web_requested = true;
+            }
+            let wake = opened_panel || opened_sys || request_web_scan;
+            if wake {
+                guard.wake_now = true;
+                guard.last_strip_sig = None;
+            }
+            wake
+        };
+        if wake_needed {
+            self.sensor_wake.notify_one();
+        }
+    }
+
+    /// Cleanly stops background sampling, cancels any running Claude CLI subprocess, flushes
+    /// settings, and archives the session on quit.
+    pub(crate) fn shutdown_cleanly(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.probing_allowed.store(false, Ordering::Release);
+        self.sensor_wake.notify_one();
+        claude::cancel_active();
+        if self.self_test_dir.is_none() {
+            self.flush_settings_if_dirty(true);
+            let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.end_on_quit();
+        }
     }
 
     /// Changes the taskbar offset from the settings page (buttons), clamped to the taskbar.
@@ -313,7 +962,7 @@ impl StromWidgetApp {
             scale,
             self.settings.taskbar_display == "secondary",
         );
-        self.settings.save();
+        self.save_settings_now();
         self.sync_window_geometry(ctx, true);
     }
 
@@ -336,10 +985,19 @@ impl StromWidgetApp {
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, force: bool) {
-        if !force && self.last_rect_sync.elapsed() < Duration::from_millis(450) {
+        let throttle = if self.expanded {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_secs(5)
+        };
+        if !force
+            && self
+                .last_rect_sync
+                .is_some_and(|t| t.elapsed() < throttle)
+        {
             return;
         }
-        self.last_rect_sync = Instant::now();
+        self.last_rect_sync = Some(Instant::now());
 
         let scale = ctx.pixels_per_point().max(1.0);
         let (cw, ch) = self.compact_dimensions();
@@ -370,6 +1028,7 @@ impl StromWidgetApp {
             (y * 10.0) as i32,
             (w * 10.0) as i32,
             (h * 10.0) as i32,
+            (scale * 100.0) as i32,
         );
         if force || target_i != self.last_applied_rect {
             self.last_applied_rect = target_i;
@@ -377,79 +1036,185 @@ impl StromWidgetApp {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
         }
 
-        enforce_taskbar_overlay_style(WINDOW_TITLE, self.settings.pinned, in_taskbar, on_secondary);
+        // Apply Win32 overlay styles / FindWindowW ONLY once at launch (until HWND exists)
+        // and on explicit geometry transitions (`force == true`), never on periodic polling.
+        if force || !self.initial_style_applied {
+            if enforce_taskbar_overlay_style(
+                WINDOW_TITLE,
+                self.settings.pinned,
+                in_taskbar,
+                on_secondary,
+            ) {
+                self.initial_style_applied = true;
+            }
+            taskbar::notify_zguard_dirty();
+        }
     }
 
     fn poll_sensors(&mut self) {
-        if self.last_sensor_tick.elapsed() < Duration::from_millis(1750) {
+        if self.demo_data {
             return;
         }
-        self.last_sensor_tick = Instant::now();
-
-        let maybe_raw = {
-            if let Ok(mut guard) = self.sensor_shared.lock() {
-                guard.sys_addon_enabled = self.settings.sys_addon;
-                guard.ports_wanted = self.expanded && self.active_tab == ActiveTab::System;
-                self.sys_view = guard.sys.clone();
-                if self.demo_data {
-                    apply_demo_system_data(&mut self.sys_view);
-                }
-                guard.raw.clone()
+        let refresh_sessions = {
+            let guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.seq == self.last_sensor_seq && guard.sessions_gen == self.last_sessions_gen {
+                return;
+            }
+            self.last_sensor_seq = guard.seq;
+            self.reading = guard.reading.clone();
+            self.has_real_reading = guard.has_real_reading;
+            self.high_watt_alert_active = guard.high_watt_alert_active;
+            self.sys_view = guard.sys.clone();
+            if self.detected_monitors != guard.active_monitors {
+                self.detected_monitors = guard.active_monitors.clone();
+            }
+            if guard.sessions_gen != self.last_sessions_gen {
+                self.last_sessions_gen = guard.sessions_gen;
+                true
             } else {
-                None
+                false
             }
         };
 
-        if let Some(raw) = maybe_raw {
-            let monitors_on = if self.settings.monitors_off_after_idle {
-                system_idle_seconds() < 600
-            } else {
-                true
-            };
-            self.reading = compute(&raw, &self.settings, monitors_on);
-            if self.demo_data {
-                self.reading.fg = Some("VS Code".to_string());
-            }
-            // Network is only sampled with the system add-on; otherwise count nothing.
-            let net = if self.settings.sys_addon {
-                (self.sys_view.down, self.sys_view.up)
-            } else {
-                (0.0, 0.0)
-            };
-            // Woken from sleep: the session before it ends at its last sample.
-            if endsession::woke_from_sleep(self.session_mgr.last_sample(), session::now_ms()) {
-                self.session_mgr.split_after_sleep();
-                self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
-            }
-            self.session_mgr.add(&self.reading, self.settings.price_ct, net);
+        if refresh_sessions {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            self.sessions_cache = mgr.list_sessions(self.sessions_shown);
         }
     }
 
     fn toggle_expand(&mut self, ctx: &egui::Context, want: Option<bool>) {
+        let was_expanded = self.expanded;
         let next = want.unwrap_or(!self.expanded);
         if !next {
-            self.session_mgr.mark_seen();
+            {
+                let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.mark_seen();
+            }
+            self.flush_settings_if_dirty(true);
         }
         self.expanded = next;
-        if self.expanded {
-            self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
+
+        // EcoQoS ON when collapsed, OFF when expanded for responsive UI interaction.
+        set_eco_qos(!self.expanded);
+
+        // Schedule a one-shot working-set trim 10 s after collapsing from expanded mode.
+        {
+            let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+            if was_expanded && !self.expanded {
+                guard.ws_trim_at = Some(Instant::now() + Duration::from_secs(10));
+            } else if self.expanded {
+                guard.ws_trim_at = None;
+            }
         }
+
+        if self.expanded {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            self.sessions_cache = mgr.list_sessions(self.sessions_shown);
+        }
+        self.sync_sensor_flags(false);
         self.sync_window_geometry(ctx, true);
     }
 
+    /// Switches active tab cleanly, flushing settings and clearing transient summary state.
+    pub(crate) fn switch_tab(&mut self, tab_id: ActiveTab) {
+        if self.active_tab == ActiveTab::Settings && tab_id != ActiveTab::Settings {
+            self.flush_settings_if_dirty(true);
+        }
+        if self.active_tab == ActiveTab::Summary && tab_id != ActiveTab::Summary {
+            self.frozen_chart = None;
+            self.summary_fresh = false;
+        }
+        self.active_tab = tab_id;
+        if tab_id == ActiveTab::Sessions {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            self.sessions_cache = mgr.list_sessions(self.sessions_shown);
+        }
+        if tab_id == ActiveTab::Spikes {
+            let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.mark_seen();
+        }
+        self.sync_sensor_flags(false);
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        let text_focused = ctx.wants_keyboard_input();
+
+        if self.expanded
+            && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::K))
+        {
+            self.claude_bar_open = !self.claude_bar_open;
+            return;
+        }
+
+        if !text_focused && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            let mut closed_claude = false;
+            {
+                let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(*st, ClaudeStatus::Idle) {
+                    claude::cancel_active();
+                    *st = ClaudeStatus::Idle;
+                    closed_claude = true;
+                }
+            }
+            if !closed_claude && self.claude_bar_open {
+                self.claude_bar_open = false;
+                closed_claude = true;
+            }
+            if !closed_claude && self.expanded {
+                self.toggle_expand(ctx, Some(false));
+            }
+            return;
+        }
+
+        if self.expanded && !text_focused {
+            let no_mods = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
+            if no_mods {
+                let target = ctx.input(|i| {
+                    if i.key_pressed(Key::Num1) {
+                        Some(ActiveTab::Live)
+                    } else if i.key_pressed(Key::Num2) {
+                        Some(ActiveTab::Sessions)
+                    } else if i.key_pressed(Key::Num3) {
+                        Some(if self.settings.sys_addon {
+                            ActiveTab::Net
+                        } else {
+                            ActiveTab::Settings
+                        })
+                    } else if i.key_pressed(Key::Num4) {
+                        if self.settings.sys_addon {
+                            Some(ActiveTab::System)
+                        } else {
+                            Some(ActiveTab::Spikes)
+                        }
+                    } else if i.key_pressed(Key::Num5) {
+                        Some(ActiveTab::Settings)
+                    } else if i.key_pressed(Key::Num6) {
+                        Some(ActiveTab::Spikes)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(tab) = target {
+                    self.switch_tab(tab);
+                }
+            }
+        }
+    }
+
     fn trigger_goodnight(&mut self, ctx: &egui::Context) {
-        let dur_s =
-            (self.session_mgr.s.last.saturating_sub(self.session_mgr.s.start)) as f64 / 1000.0;
-        let summary = if dur_s >= 5.0 && self.session_mgr.s.wh > 0.0001 {
-            let sum = self.session_mgr.finalize(t("Gute Nacht", "Good night"));
-            self.settings.pending_summary_id = Some(sum.id.clone());
-            self.settings.save();
-            Some(sum)
-        } else {
-            None
+        let (summary, sessions_cache) = {
+            let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let dur_s = (mgr.s.last.saturating_sub(mgr.s.start)) as f64 / 1000.0;
+            let summary = if dur_s >= 5.0 && mgr.s.wh > 0.0001 {
+                Some(mgr.finalize(t("Gute Nacht", "Good night")))
+            } else {
+                None
+            };
+            mgr.reset();
+            let cache = mgr.list_sessions(self.sessions_shown);
+            (summary, cache)
         };
-        self.session_mgr.reset();
-        self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
+        self.sessions_cache = sessions_cache;
         self.open_summary_view(summary, t("Session beendet", "Session ended"), true);
         if !self.expanded {
             self.toggle_expand(ctx, Some(true));
@@ -462,30 +1227,39 @@ impl eframe::App for StromWidgetApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_cleanly();
+        if self.self_test_dir.is_some() {
+            selftest::cleanup_isolated_appdata(&self.self_test_isolated_appdata);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_sensors();
+        self.flush_settings_if_dirty(false);
+        if self.settings_dirty_since.is_some() {
+            ctx.request_repaint_after(SETTINGS_DEBOUNCE);
+        }
         self.sync_window_geometry(ctx, false);
 
-        // Alt+F4 or a close from outside: end the session like "Quit" does.
-        if ctx.input(|i| i.viewport().close_requested()) && self.self_test_dir.is_none() {
-            self.session_mgr.end_on_quit();
+        // Alt+F4 or a close from outside: stop sampler, cancel Claude, flush settings & archive.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.shutdown_cleanly();
         }
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            let mut closed_claude = false;
-            if let Ok(mut st) = self.claude_status.lock() {
-                if !matches!(*st, ClaudeStatus::Idle) {
-                    *st = ClaudeStatus::Idle;
-                    closed_claude = true;
-                }
-            }
-            if !closed_claude && self.expanded {
-                self.toggle_expand(ctx, Some(false));
-            }
+        self.handle_keyboard_shortcuts(ctx);
+
+        // Keep high-wattage alert synchronized immediately if user clears the threshold.
+        if self.settings.high_watt_alert_w <= 0.0 {
+            self.high_watt_alert_active = false;
         }
 
         let pal = ThemePalette::for_id(&self.settings.theme);
-        crate::theme::set_brand(self.settings.theme == "brand");
+        theme::set_brand(theme::is_brand_theme(&self.settings.theme));
+        if self.applied_theme_id != self.settings.theme {
+            theme::apply_egui_visuals(ctx, &pal);
+            self.applied_theme_id = self.settings.theme.clone();
+        }
         let alpha = if self.expanded {
             1.0
         } else {
@@ -520,11 +1294,20 @@ impl eframe::App for StromWidgetApp {
 /// each other's windows. Returns false if another instance already runs.
 fn claim_single_instance() -> bool {
     use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     match unsafe { CreateMutexW(None, true, w!(r"Local\StromWidgetSingleInstance")) } {
-        // The handle is intentionally kept open until the process exits.
-        Ok(_handle) => (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS,
+        Ok(handle) => {
+            if (unsafe { GetLastError() }) == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                false
+            } else {
+                // Intentionally kept open until process exit so the named mutex remains held.
+                true
+            }
+        }
         Err(_) => true,
     }
 }
@@ -543,16 +1326,37 @@ fn main() -> eframe::Result<()> {
             demo_data = true;
         }
         if args[i] == "--zoom" && i + 1 < args.len() {
-            zoom = args[i + 1].parse::<f32>().ok().map(|z| z.clamp(1.0, 4.0));
+            zoom = args[i + 1]
+                .parse::<f32>()
+                .ok()
+                .filter(|z| z.is_finite())
+                .map(|z| z.clamp(1.0, 4.0));
         }
     }
-    // The screenshot self-test may run beside the real widget (it uses its own APPDATA).
+    // Auto-isolate %APPDATA% before loading settings or spawning any threads so
+    // `--self-test-screenshots` NEVER reads or modifies the user's real %APPDATA%\Strom-Widget.
+    let isolated_appdata = if self_test_dir.is_some() {
+        let dir = selftest::create_isolated_appdata_dir();
+        std::env::set_var("APPDATA", &dir);
+        selftest::spawn_watchdog(Some(dir.clone()));
+        Some(dir)
+    } else {
+        None
+    };
+
+    // The screenshot self-test may run beside the real widget (it uses its own isolated APPDATA).
     if self_test_dir.is_none() && !claim_single_instance() {
         return Ok(());
     }
 
-    let mut settings = Settings::load();
-    settings.autostart = autostart::is_enabled();
+    let mut settings = if self_test_dir.is_some() && demo_data {
+        selftest::demo_settings()
+    } else {
+        Settings::load()
+    };
+    if self_test_dir.is_none() {
+        settings.autostart = autostart::is_enabled();
+    }
     i18n::set_en(settings.lang == "en");
     i18n::set_usd(settings.currency == "USD");
     let (cw, ch) = if settings.placement == "taskbar" {
@@ -592,6 +1396,10 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        // DWM already composites Windows desktop windows on VSync; disabling OpenGL SwapInterval
+        // avoids unnecessary NVIDIA OpenGL VSync/driver wakeups on infrequent strip redraws.
+        vsync: false,
+        persist_window: false,
         ..Default::default()
     };
 
@@ -602,12 +1410,176 @@ fn main() -> eframe::Result<()> {
             if let Some(z) = zoom {
                 cc.egui_ctx.set_zoom_factor(z);
             }
-            let mut app = StromWidgetApp::new(cc, self_test_dir);
-            app.demo_data = demo_data;
-            if demo_data && app.self_test_dir.is_some() {
-                selftest::seed_demo_session(&mut app.session_mgr, app.settings.price_ct);
-            }
+            let app = StromWidgetApp::new(
+                cc,
+                settings,
+                self_test_dir,
+                isolated_appdata,
+                demo_data,
+            );
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_repaint_signature_skips_sub_unit_jitter_and_catches_visible_changes() {
+        let mut settings = Settings {
+            strip_sys: false,
+            sys_addon: true,
+            high_watt_alert_w: 300.0,
+            ..Default::default()
+        };
+        let sys_idle = SysMonView {
+            cpu: 12.1,
+            ram: 44.2,
+            down: 120.0, // rounds to 0 KB/s
+            up: 80.0,
+            ..Default::default()
+        };
+        let mut r1 = ComputedReading::placeholder(&settings);
+        r1.watts = 142.2;
+        let mut r2 = r1.clone();
+        r2.watts = 142.4;
+
+        // Identical rounded watts, cents, minute -> equal signature (skip repaint!)
+        let s1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        let s2 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        assert_eq!(s1, s2);
+
+        // Changing watts by >= 1 W updates signature
+        r2.watts = 143.1;
+        let s3 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        assert_ne!(s1, s3);
+
+        // High-watt alert bit mirrors debounced `high_watt_alert_active` (NOT raw instantaneous watts!)
+        r2.watts = 305.0;
+        let s_not_yet = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        assert_eq!(s_not_yet.alert_bits & 1, 0);
+        let s_alert = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, true);
+        assert_eq!(s_alert.alert_bits & 1, 1);
+
+        // Battery low-charge transition updates both battery_pct and low-battery bit (8)
+        let mut r_bat = r1.clone();
+        r_bat.battery.on_battery = true;
+        r_bat.battery.percent = Some(45);
+        let s_bat_ok = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        assert_eq!(s_bat_ok.battery_pct, 45);
+        assert_eq!(s_bat_ok.alert_bits & 8, 0);
+        r_bat.battery.percent = Some(18);
+        let s_bat_low = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        assert_eq!(s_bat_low.battery_pct, 18);
+        assert_eq!(s_bat_low.alert_bits & 8, 8);
+        assert_ne!(s_bat_ok, s_bat_low);
+
+        // Calm collapsed pacing skips 1 W / small noise within 9 s, but fires immediately on alert or >= 8 W jump
+        let t0 = Instant::now();
+        assert!(!should_repaint_collapsed(Some((s1, t0)), s3, t0 + Duration::from_secs(3)));
+        assert!(should_repaint_collapsed(Some((s_not_yet, t0)), s_alert, t0 + Duration::from_secs(3)));
+        assert!(should_repaint_collapsed(Some((s1, t0)), s_bat_low, t0 + Duration::from_secs(1)));
+
+        // With strip_sys enabled, tiny <512 B/s noise stays 0 KB/s, while KB/s change updates signature
+        settings.strip_sys = true;
+        let sys_noise = SysMonView {
+            cpu: 12.4,
+            ram: 44.1,
+            down: 300.0, // still rounds to 0 KB/s
+            up: 200.0,
+            ..Default::default()
+        };
+        let a = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        let b = compute_strip_sig(&r1, &sys_noise, &settings, 15.2, 125.0, 0, false);
+        assert_eq!(a, b);
+
+        let sys_active = SysMonView {
+            cpu: 12.4,
+            ram: 44.1,
+            down: 16_384.0, // 16 KB/s
+            up: 200.0,
+            ..Default::default()
+        };
+        let c = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false);
+        assert_ne!(a, c);
+
+        let t0 = Instant::now();
+        assert!(should_repaint_collapsed(None, a, t0));
+        assert!(!should_repaint_collapsed(Some((a, t0)), a, t0 + Duration::from_secs(30)));
+        // Small jitter skips before cooldown, updates after cooldown
+        let mut minor = a;
+        minor.watts_round += 5;
+        assert!(!should_repaint_collapsed(Some((a, t0)), minor, t0 + Duration::from_secs(4)));
+        assert!(should_repaint_collapsed(Some((a, t0)), minor, t0 + Duration::from_secs(21)));
+        // Alert transition or >= 30 W step repaints immediately
+        let mut alert = a;
+        alert.alert_bits |= 1;
+        assert!(should_repaint_collapsed(Some((a, t0)), alert, t0 + Duration::from_secs(1)));
+        let mut spike = a;
+        spike.watts_round += 35;
+        assert!(should_repaint_collapsed(Some((a, t0)), spike, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn high_watt_alert_debounces_three_samples_and_uses_hysteresis() {
+        let mut streak = 0u8;
+        let mut active = false;
+        // 1st and 2nd sample above 300 W do not trip yet
+        step_high_watt_alert(320.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 1);
+        step_high_watt_alert(310.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 2);
+        // 3rd consecutive sample trips alert
+        step_high_watt_alert(305.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        // Dropping to 290 W (still >= 95% = 285 W) keeps alert active (hysteresis)
+        step_high_watt_alert(290.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        // Dropping below 285 W clears alert
+        step_high_watt_alert(280.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        // Threshold 0 disables alert immediately
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        step_high_watt_alert(400.0, 0.0, &mut streak, &mut active);
+        assert!(!active);
+    }
+
+    #[test]
+    fn high_watt_alert_boundary_streak_reset_and_nan_safety() {
+        let mut streak = 0u8;
+        let mut active = false;
+        // Exact threshold equality is NOT strictly above -> streak stays 0
+        step_high_watt_alert(300.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 0);
+        assert!(!active);
+
+        // 2 high samples followed by a dip resets streak so 3rd sample alone won't trip
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 2);
+        step_high_watt_alert(250.0, 300.0, &mut streak, &mut active);
+        assert_eq!(streak, 0);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 1);
+
+        // Trip alert, then verify exact 95% boundary (285.0 W) keeps alert active (clears only < 95%)
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(350.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        step_high_watt_alert(285.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+
+        // NaN clears safely
+        step_high_watt_alert(f64::NAN, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 0);
+    }
 }

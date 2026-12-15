@@ -4,6 +4,7 @@
 //! rebuilt once from the session archives (energy only; network was not recorded before).
 
 use crate::session::SessionFileArchive;
+use crate::storage;
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,6 +51,11 @@ pub struct DayBook {
     days: BTreeMap<NaiveDate, DayStats>,
     last_save: u64,
     dirty: bool,
+    /// True when an existing `days.json` failed to load (and had no usable `.bak`):
+    /// never overwrite the file on disk so user network history is never silently wiped.
+    load_failed: bool,
+    /// Monotonic counter incremented whenever day statistics change (for UI view caching).
+    generation: u64,
 }
 
 /// Local date and hour of a timestamp in ms.
@@ -61,26 +67,55 @@ fn local_day_hour(ms: u64) -> Option<(NaiveDate, usize)> {
 impl DayBook {
     /// A book with no days that is never saved over an existing file before `load` replaced it.
     pub fn empty(dir: &Path) -> Self {
-        Self { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false }
+        Self {
+            path: dir.join("days.json"),
+            days: BTreeMap::new(),
+            last_save: u64::MAX,
+            dirty: false,
+            load_failed: false,
+            generation: 0,
+        }
     }
 
-    /// Loads `days.json` from `dir`; if it is missing, rebuilds it from the session archives.
+    /// Loads `days.json` from `dir`; if it is genuinely missing, rebuilds it once from the
+    /// session archives. Never wipes `days.json` on transient I/O or JSON corruption errors.
     pub fn load(dir: &Path, sessions_dir: &Path) -> Self {
         let path = dir.join("days.json");
-        let stored: Option<BTreeMap<NaiveDate, DayStats>> = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
-        let mut book = Self {
-            path,
-            days: stored.clone().unwrap_or_default(),
-            last_save: 0,
-            dirty: false,
-        };
-        if stored.is_none() {
-            book.backfill(sessions_dir);
-            book.flush();
+        match storage::read_json_with_fallback::<BTreeMap<NaiveDate, DayStats>>(&path) {
+            Ok(Some(days)) => Self {
+                path,
+                days,
+                last_save: 0,
+                dirty: false,
+                load_failed: false,
+                generation: 1,
+            },
+            Ok(None) => {
+                let mut book = Self {
+                    path,
+                    days: BTreeMap::new(),
+                    last_save: 0,
+                    dirty: false,
+                    load_failed: false,
+                    generation: 1,
+                };
+                book.backfill(sessions_dir);
+                book.flush();
+                book
+            }
+            Err(_) => {
+                let mut book = Self {
+                    path,
+                    days: BTreeMap::new(),
+                    last_save: 0,
+                    dirty: false,
+                    load_failed: true,
+                    generation: 1,
+                };
+                book.backfill(sessions_dir);
+                book
+            }
         }
-        book
     }
 
     /// One-time rebuild from the per-minute averages in the session archives.
@@ -129,24 +164,30 @@ impl DayBook {
             d.peak_rx_t = now_ms;
         }
         self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
         if now_ms.saturating_sub(self.last_save) > SAVE_EVERY_MS {
             self.last_save = now_ms;
             self.flush();
         }
     }
 
-    /// Writes the file if anything changed (atomic: temp file, then rename).
+    /// Writes the file atomically and durably if anything changed.
     pub fn flush(&mut self) {
-        let tmp = self.path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string(&self.days) {
-            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &self.path).is_ok() {
-                self.dirty = false;
-            }
+        if self.load_failed {
+            return;
+        }
+        if storage::atomic_write_json(&self.path, &self.days).is_ok() {
+            self.dirty = false;
         }
     }
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Monotonic generation counter for UI caching of PeriodView and heatmap cells.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn day(&self, d: NaiveDate) -> Option<&DayStats> {
@@ -301,7 +342,7 @@ mod tests {
     }
 
     fn book_with(days: &[(NaiveDate, f64, [f64; 24])]) -> DayBook {
-        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, dirty: false };
+        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
         for (d, cost, hours) in days {
             b.days.insert(*d, DayStats { cost: *cost, on_s: 3600.0, wh: hours.iter().sum(), hours: *hours, ..Default::default() });
         }
@@ -346,7 +387,7 @@ mod tests {
     fn add_splits_into_days_and_hours() {
         let dir = std::env::temp_dir().join(format!("sw-daybook-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false };
+        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
         let t = Local.with_ymd_and_hms(2026, 11, 24, 21, 30, 0).single().unwrap().timestamp_millis() as u64;
         b.add(t, 3600.0, 200.0, 35.0, 1000.0, 10.0);
         let d = b.day(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()).unwrap();
@@ -355,6 +396,139 @@ mod tests {
         assert!((d.hours[21] - 200.0).abs() < 1e-9);
         assert!((d.rx - 3_600_000.0).abs() < 1e-6);
         assert!((d.avg_w() - 200.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_days_json_without_bak_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sw-daybook-corrupt-{}", std::process::id()));
+        let sessions = dir.join("sessions");
+        let _ = fs::create_dir_all(&sessions);
+        let path = dir.join("days.json");
+        fs::write(&path, b"{broken-json").unwrap();
+
+        let mut book = DayBook::load(&dir, &sessions);
+        assert!(book.load_failed);
+        let t = Local.with_ymd_and_hms(2026, 11, 24, 21, 30, 0).single().unwrap().timestamp_millis() as u64;
+        book.add(t, 60.0, 150.0, 35.0, 500.0, 100.0);
+        book.flush();
+
+        // Corrupt primary must remain untouched rather than being wiped by a backfill/flush.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken-json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_days_json_recovers_network_history_from_bak() {
+        let dir = std::env::temp_dir().join(format!("sw-daybook-bak-{}", std::process::id()));
+        let sessions = dir.join("sessions");
+        let _ = fs::create_dir_all(&sessions);
+        let path = dir.join("days.json");
+        let day = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert(day, DayStats { wh: 100.0, cost: 3.5, on_s: 3600.0, rx: 123_456.0, tx: 65_432.0, ..Default::default() });
+        storage::atomic_write_json(&path, &map).unwrap();
+        storage::atomic_write_json(&path, &map).unwrap(); // populates days.json.bak
+        fs::write(&path, b"{corrupt").unwrap();
+
+        let book = DayBook::load(&dir, &sessions);
+        assert!(!book.load_failed);
+        let d = book.day(day).expect("recovered from .bak");
+        assert!((d.rx - 123_456.0).abs() < 1e-6);
+        assert!((d.tx - 65_432.0).abs() < 1e-6);
+        assert!(storage::corrupt_path(&path).exists());
+        assert!(path.exists(), "days.json must be restored after .bak recovery");
+
+        // Second launch without flushing in between must still preserve full network history.
+        let book2 = DayBook::load(&dir, &sessions);
+        assert!(!book2.load_failed);
+        let d2 = book2.day(day).expect("second launch still recovers days.json");
+        assert!((d2.rx - 123_456.0).abs() < 1e-6);
+        assert!((d2.tx - 65_432.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_first_net_day_and_busiest_net_day_aggregate_correctly() {
+        let mut b = DayBook {
+            path: PathBuf::new(),
+            days: BTreeMap::new(),
+            last_save: u64::MAX,
+            dirty: false,
+            load_failed: false,
+            generation: 0,
+        };
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        // Day 1 has energy only (no network)
+        b.days.insert(d1, DayStats { wh: 100.0, cost: 3.5, on_s: 3600.0, peak_w: 180.0, ..Default::default() });
+        // Day 2 has 500 MB total
+        b.days.insert(d2, DayStats { wh: 200.0, cost: 7.0, on_s: 3600.0, rx: 400.0, tx: 100.0, peak_w: 250.0, peak_rx: 50.0, peak_rx_t: 1000, ..Default::default() });
+        // Day 3 has 900 MB total
+        b.days.insert(d3, DayStats { wh: 150.0, cost: 5.25, on_s: 1800.0, rx: 700.0, tx: 200.0, peak_w: 210.0, peak_rx: 90.0, peak_rx_t: 2000, ..Default::default() });
+
+        assert_eq!(b.first_day(d1, d3), Some(d1));
+        assert_eq!(b.first_net_day(d1, d3), Some(d2));
+        assert_eq!(b.busiest_net_day(d1, d3), Some((d3, 900.0)));
+
+        let tot = b.total(d1, d3);
+        assert!((tot.wh - 450.0).abs() < 1e-6);
+        assert!((tot.cost - 15.75).abs() < 1e-6);
+        assert!((tot.rx - 1100.0).abs() < 1e-6);
+        assert!((tot.tx - 300.0).abs() < 1e-6);
+        assert_eq!(tot.peak_w, 250.0);
+        assert_eq!(tot.peak_rx, 90.0);
+        assert_eq!(tot.peak_rx_t, 2000);
+    }
+
+    #[test]
+    fn backfill_reconstructs_energy_and_cost_from_archived_sessions() {
+        use crate::session::{CompactMinute, PeakRecord, SessionSummary};
+
+        let dir = std::env::temp_dir().join(format!("sw-daybook-backfill-{}", std::process::id()));
+        let sessions = dir.join("sessions");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&sessions);
+
+        let ts = Local
+            .with_ymd_and_hms(2026, 12, 10, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let arch = SessionFileArchive {
+            summary: SessionSummary {
+                id: "2026-12-10T14-00-00-000Z".to_string(),
+                start: ts,
+                end: ts + 120_000,
+                reason: "Good night".to_string(),
+                dur_s: 120.0,
+                wh: 6.0,
+                cost: 0.24, // 0.04 ct/Wh
+                avg_w: 180.0,
+                wh_measured: 6.0,
+                wh_estimated: 6.0,
+                peak: PeakRecord { w: 240.0, t: ts + 60_000 },
+                spikes: 0,
+                top: Vec::new(),
+            },
+            minutes: vec![
+                CompactMinute { t: ts, avg: 180.0, max: 200.0, cpu: 40.0, gpu: 30.0 },
+                CompactMinute { t: ts + 60_000, avg: 180.0, max: 240.0, cpu: 45.0, gpu: 35.0 },
+            ],
+            spikes: Vec::new(),
+        };
+        storage::atomic_write_json(&sessions.join("2026-12-10T14-00-00-000Z.json"), &arch).unwrap();
+
+        let book = DayBook::load(&dir, &sessions);
+        let d = book
+            .day(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap())
+            .expect("backfilled day exists");
+        assert!((d.wh - 6.0).abs() < 1e-6);
+        assert!((d.cost - 0.24).abs() < 1e-6);
+        assert!((d.hours[14] - 6.0).abs() < 1e-6);
+        assert_eq!(d.peak_w, 240.0);
+        assert!(dir.join("days.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

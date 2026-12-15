@@ -1,9 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <!-- Small cut of icon.svg for 32 px and below: two arcs and a thicker ring. -->
-  <circle cx="128" cy="128" r="122" fill="#0B0B0C"/>
-  <circle cx="128" cy="128" r="110" fill="none" stroke="#10936B" stroke-width="24"/>
-  <g fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round">
-    <circle cx="128" cy="128" r="36" stroke-dasharray="151 75"/>
-    <circle cx="128" cy="128" r="76" stroke-dasharray="318 160" transform="rotate(180 128 128)"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="t">
+  <title id="t">Strom-Widget icon (small): sculptural lightning monolith with emerald core</title>
+  <!-- NansiFinds brand (Kanzler style): ink #0B0B0C, sculptural white + charcoal facets, emerald #10936B core, no outer ring. -->
+  <rect width="512" height="512" rx="96" fill="#0B0B0C"/>
+  <path fill="#24262A" fill-rule="evenodd" d="M213.1 308.8L236.6 326.8L248.5 320.5L261.5 303.6L238.6 317.4L231.7 301.9ZM127.3 284.2L168.8 304.1L210.9 291.1L169.1 270.9ZM199.6 244.1L215.6 288.9L225.0 286.2L209.0 243.3ZM211.7 231.7L188.8 233.9L198.5 241.3L207.0 239.7L206.5 235.8ZM385.2 219.2L344.3 238.8L174.7 466.0L219.5 442.5ZM210.1 175.8L187.4 230.5L217.8 226.4L209.2 224.2ZM297.2 193.7L269.6 175.5L215.3 222.0L223.4 222.5L269.6 186.6L279.2 200.7ZM357.0 48.2L310.8 75.1L272.0 173.0L299.7 191.5Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="miter" d="M210.9 311.6L173.3 461.3L193.7 433.9L233.6 329.6ZM185.2 235.2L171.3 267.9L210.9 287.0L194.9 244.4ZM340.7 237.2L277.9 219.2L294.5 267.1L251.6 322.1L236.6 331.3L201.8 423.7ZM280.9 215.9L344.3 234.1L385.5 215.3L328.8 199.0ZM211.7 83.4L126.5 280.6L168.3 265.7L210.1 166.9ZM306.9 74.8L215.9 75.3L213.1 218.9L268.7 171.3ZM220.3 70.9L310.0 71.2L353.7 46.3L264.0 46.0Z"/>
+  <path fill="#10936B" fill-rule="evenodd" stroke="#10936B" stroke-width="5" stroke-linejoin="miter" d="M287.0 256.8L262.1 266.0L243.8 310.2L272.3 290.0L290.3 266.2ZM211.5 238.6L238.8 310.2L259.0 263.7L247.1 244.4ZM265.7 194.6L212.8 235.0L246.9 240.8ZM270.4 193.2L250.2 242.4L261.8 261.5L285.9 253.2L272.9 216.2L281.7 211.2Z"/>
 </svg>

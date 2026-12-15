@@ -6,11 +6,13 @@ use crate::daybook::DayBook;
 use crate::endsession::{self, EndKind, EndMarker};
 use crate::i18n::t;
 use crate::power::{ComputedReading, TopProcSample};
+use crate::storage;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DT: f64 = 10.0; // s; larger gaps are sleep or a stall, not energy
 const LIVE_KEEP: usize = 1800; // samples (~1 h at 2 s)
@@ -142,9 +144,8 @@ impl Spike {
         }
         let mut who: Vec<String> = self.procs.iter().take(2).map(|p| p.n.clone()).collect();
         if let Some(ref fg) = self.fg {
-            if !who.contains(fg) {
-                who.insert(0, fg.clone());
-            }
+            who.retain(|w| !w.eq_ignore_ascii_case(fg));
+            who.insert(0, fg.clone());
         }
         if !who.is_empty() {
             parts.push(who.into_iter().take(2).collect::<Vec<_>>().join(", "));
@@ -153,6 +154,36 @@ impl Spike {
             t("Ursache unklar", "Cause unclear").to_string()
         } else {
             parts.join(" \u{00b7} ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetricStats {
+    pub min: Option<f64>,
+    pub max: f64,
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl MetricStats {
+    pub fn record(&mut self, v: f64) {
+        if !v.is_finite() || v < 0.0 {
+            return;
+        }
+        self.min = Some(self.min.map_or(v, |m| m.min(v)));
+        if self.count == 0 || v > self.max {
+            self.max = v;
+        }
+        self.sum += v;
+        self.count += 1;
+    }
+
+    pub fn avg(&self) -> f64 {
+        if self.count > 0 {
+            self.sum / (self.count as f64)
+        } else {
+            0.0
         }
     }
 }
@@ -168,6 +199,8 @@ pub struct SessionState {
     pub wh_measured: f64,
     pub wh_estimated: f64,
     pub peak: PeakRecord,
+    #[serde(default)]
+    pub min_w: Option<f64>,
     pub minutes: Vec<MinuteBucket>,
     pub spikes: Vec<Spike>,
     pub top_procs: HashMap<String, f64>,
@@ -208,9 +241,30 @@ pub struct SessionSummary {
     pub peak: PeakRecord,
     pub spikes: usize,
     #[serde(default)]
-    pub big_spikes: Vec<Spike>,
-    #[serde(default)]
     pub top: Vec<TopProcShare>,
+}
+
+/// Normalizes and localizes historical `SessionSummary.reason` values (which may have been
+/// persisted in either German or English in older session files) to the active UI language.
+pub fn localize_reason(reason: &str) -> Cow<'_, str> {
+    match reason.trim() {
+        "Gute Nacht" | "Good night" => Cow::Borrowed(t("Gute Nacht", "Good night")),
+        "Widget beendet" | "widget closed" => Cow::Borrowed(t("Widget beendet", "Widget closed")),
+        "Energiesparmodus" | "sleep" | "Sleep" => Cow::Borrowed(t("Energiesparmodus", "Sleep")),
+        "PC heruntergefahren oder neu gestartet" | "PC shut down or restarted" => Cow::Borrowed(t(
+            "PC heruntergefahren oder neu gestartet",
+            "PC shut down or restarted",
+        )),
+        "abgemeldet" | "signed out" | "Signed out" => Cow::Borrowed(t("Abgemeldet", "Signed out")),
+        "unerwartet beendet (Strom weg oder Absturz)" | "ended unexpectedly (power loss or crash)" => {
+            Cow::Borrowed(t(
+                "Unerwartet beendet (Strom weg oder Absturz)",
+                "Ended unexpectedly (power loss or crash)",
+            ))
+        }
+        "l\u{00e4}uft" | "running" | "Running" => Cow::Borrowed(t("L\u{00e4}uft", "Running")),
+        other => Cow::Borrowed(other),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,11 +289,14 @@ pub struct SessionManager {
     pub s: SessionState,
     /// Last ~hour of samples; a ring buffer, old samples drop off the front.
     pub live: VecDeque<LiveSample>,
-    last_t: Option<u64>,
+    /// In-memory session min/avg/max telemetry for total, CPU, and GPU power.
+    pub total_stats: MetricStats,
+    pub cpu_stats: MetricStats,
+    pub gpu_stats: MetricStats,
     active_spike: Option<usize>,
     calm: u32,
     above: u32,
-    last_save: u64,
+    last_save_at: Option<Instant>,
 }
 
 impl SessionManager {
@@ -256,11 +313,13 @@ impl SessionManager {
             recovered: None,
             s: Self::fresh_state(),
             live: VecDeque::with_capacity(LIVE_KEEP + 1),
-            last_t: None,
+            total_stats: MetricStats::default(),
+            cpu_stats: MetricStats::default(),
+            gpu_stats: MetricStats::default(),
             active_spike: None,
             calm: 0,
             above: 0,
-            last_save: 0,
+            last_save_at: None,
         };
         // Recover first: it writes the interrupted session's archive, which the index and the
         // one-time day book rebuild then include.
@@ -284,9 +343,10 @@ impl SessionManager {
     /// Loads the session index; rebuilds it from the archives when it is missing or does not
     /// match the number of archive files (an archive was added or deleted outside).
     fn load_index(&mut self) {
-        let stored: Option<Vec<SessionSummary>> = fs::read_to_string(&self.index_file)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let stored: Option<Vec<SessionSummary>> =
+            storage::read_json_with_fallback(&self.index_file)
+                .ok()
+                .flatten();
         match stored {
             Some(idx) if idx.len() == self.archive_count() => self.index = idx,
             _ => {
@@ -307,12 +367,7 @@ impl SessionManager {
     }
 
     fn save_index(&self) {
-        let tmp = self.index_file.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string(&self.index) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.index_file);
-            }
-        }
+        let _ = storage::atomic_write_json(&self.index_file, &self.index);
     }
 
     /// Number of completed sessions.
@@ -334,6 +389,7 @@ impl SessionManager {
             wh_measured: 0.0,
             wh_estimated: 0.0,
             peak: PeakRecord { w: 0.0, t: now },
+            min_w: None,
             minutes: Vec::new(),
             spikes: Vec::new(),
             top_procs: HashMap::new(),
@@ -343,11 +399,13 @@ impl SessionManager {
     pub fn reset(&mut self) {
         self.s = Self::fresh_state();
         self.live.clear();
-        self.last_t = None;
+        self.total_stats = MetricStats::default();
+        self.cpu_stats = MetricStats::default();
+        self.gpu_stats = MetricStats::default();
         self.active_spike = None;
         self.calm = 0;
         self.above = 0;
-        self.last_save = 0;
+        self.last_save_at = None;
     }
 
     /// Where the end-of-session watcher leaves its marker (see endsession.rs).
@@ -355,17 +413,21 @@ impl SessionManager {
         self.current_file.with_file_name(endsession::MARKER_FILE)
     }
 
+    fn remove_current_files(&self) {
+        let _ = fs::remove_file(&self.current_file);
+        let _ = fs::remove_file(storage::backup_path(&self.current_file));
+    }
+
     /// Archives the session the previous run left in `current.json`. Its reason comes from the
     /// marker Windows' shutdown or sign-out left; without one the run really ended unexpectedly.
     fn recover_previous(&self) -> Option<SessionSummary> {
         let marker = endsession::take_marker(&self.end_marker_path());
-        if !self.current_file.exists() {
-            return None;
-        }
-        let raw = fs::read_to_string(&self.current_file).ok()?;
-        let _ = fs::remove_file(&self.current_file);
-        let s: SessionState = serde_json::from_str(&raw).ok()?;
+        let s: SessionState = match storage::read_json_with_fallback(&self.current_file) {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => return None,
+        };
         if s.wh <= 0.01 || s.last.saturating_sub(s.start) < 60_000 {
+            self.remove_current_files();
             return None;
         }
         let reason = match marker.filter(|m| endsession::marker_matches(m, s.start, s.last)) {
@@ -374,20 +436,28 @@ impl SessionManager {
             Some(EndMarker { kind: EndKind::Sleep, .. }) => t("Energiesparmodus", "sleep"),
             None => t("unerwartet beendet (Strom weg oder Absturz)", "ended unexpectedly (power loss or crash)"),
         };
-        Some(self.write_final(&s, reason))
+        let (summary, wrote) = self.write_final_checked(&s, reason);
+        if wrote {
+            self.remove_current_files();
+        }
+        Some(summary)
     }
 
-    /// Adds one reading. `net` is (download, upload) in bytes/s.
-    pub fn add(&mut self, r: &ComputedReading, price_ct: f64, net: (f64, f64)) -> Option<Spike> {
-        let now = now_ms();
-        let dt = self
-            .last_t
-            .map(|lt| (now.saturating_sub(lt) as f64) / 1000.0)
-            .unwrap_or(2.0);
-        self.last_t = Some(now);
-        self.s.last = now;
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
+    /// Used when draining buffered samples captured while collapsed repaints were skipped.
+    pub fn add_with_timing(
+        &mut self,
+        r: &ComputedReading,
+        price_ct: f64,
+        net: (f64, f64),
+        now: u64,
+        dt: f64,
+    ) -> Option<Spike> {
+        if now >= self.s.last {
+            self.s.last = now;
+        }
 
-        if dt > 0.0 && dt <= MAX_DT {
+        if dt.is_finite() && dt > 0.0 && dt <= MAX_DT {
             let h = dt / 3600.0;
             self.s.wh += r.watts * h;
             self.s.wh_measured += r.measured_w * h;
@@ -398,9 +468,15 @@ impl SessionManager {
             }
             self.days.add(now, dt, r.watts, price_ct, net.0, net.1);
         }
-        if r.watts > self.s.peak.w {
-            self.s.peak = PeakRecord { w: r.watts, t: now };
+        if r.watts.is_finite() && r.watts > 0.0 {
+            self.s.min_w = Some(self.s.min_w.map_or(r.watts, |m| m.min(r.watts)));
+            if r.watts > self.s.peak.w {
+                self.s.peak = PeakRecord { w: r.watts, t: now };
+            }
         }
+        self.total_stats.record(r.watts);
+        self.cpu_stats.record(r.parts.cpu.w);
+        self.gpu_stats.record(r.parts.gpu.w);
 
         self.live.push_back(LiveSample {
             t: now,
@@ -436,7 +512,10 @@ impl SessionManager {
         }
 
         let evt = self.detect_spike(r, now, dt, price_ct);
-        if now.saturating_sub(self.last_save) > 30_000 {
+        if self
+            .last_save_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
             self.save();
         }
         evt
@@ -524,7 +603,7 @@ impl SessionManager {
             return None;
         }
 
-        let idx = self.active_spike.unwrap();
+        let idx = self.active_spike?;
         self.accumulate(idx, r, now, dt, price_ct);
         if r.watts < base + (thr - base) / 2.0 {
             self.calm += 1;
@@ -583,16 +662,11 @@ impl SessionManager {
     }
 
     pub fn save(&mut self) {
-        self.last_save = now_ms();
+        self.last_save_at = Some(Instant::now());
         if self.days.is_dirty() {
             self.days.flush();
         }
-        let tmp = self.current_file.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string(&self.s) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.current_file);
-            }
-        }
+        let _ = storage::atomic_write_json(&self.current_file, &self.s);
     }
 
     pub fn summary_of(&self, s: &SessionState, reason: &str) -> SessionSummary {
@@ -608,14 +682,6 @@ impl SessionManager {
             })
             .collect();
 
-        let mut big_spikes = s.spikes.clone();
-        big_spikes.sort_by(|a, b| {
-            b.extra_ct
-                .partial_cmp(&a.extra_ct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        big_spikes.truncate(5);
-
         SessionSummary {
             id: s.id.clone(),
             start: s.start,
@@ -629,30 +695,32 @@ impl SessionManager {
             wh_estimated: s.wh_estimated,
             peak: s.peak.clone(),
             spikes: s.spikes.len(),
-            big_spikes,
             top,
         }
     }
 
-    pub fn write_final(&self, s: &SessionState, reason: &str) -> SessionSummary {
+    fn write_final_checked(&self, s: &SessionState, reason: &str) -> (SessionSummary, bool) {
         let summary = self.summary_of(s, reason);
+        if !storage::is_valid_session_id(&s.id) {
+            return (summary, false);
+        }
         let file = self.sessions_dir.join(format!("{}.json", s.id));
         let archive = SessionFileArchive {
             summary: summary.clone(),
             minutes: s.minutes.iter().map(compact_minute).collect(),
             spikes: s.spikes.clone(),
         };
-        if let Ok(json) = serde_json::to_string(&archive) {
-            let _ = fs::write(file, json);
-        }
-        summary
+        let wrote = storage::atomic_write_json(&file, &archive).is_ok();
+        (summary, wrote)
     }
 
     pub fn finalize(&mut self, reason: &str) -> SessionSummary {
-        let summary = self.write_final(&self.s, reason);
-        let _ = fs::remove_file(&self.current_file);
-        self.index.insert(0, summary.clone());
-        self.save_index();
+        let (summary, wrote) = self.write_final_checked(&self.s, reason);
+        if wrote {
+            self.remove_current_files();
+            self.index.insert(0, summary.clone());
+            self.save_index();
+        }
         self.days.flush();
         summary
     }
@@ -675,7 +743,7 @@ impl SessionManager {
         if self.s.wh > 0.01 && self.dur_s() >= 60.0 {
             self.finalize(t("Energiesparmodus", "sleep"));
         } else {
-            let _ = fs::remove_file(&self.current_file);
+            self.remove_current_files();
         }
         self.reset();
     }
@@ -691,7 +759,7 @@ impl SessionManager {
     }
 
     pub fn current_summary(&self) -> SessionSummary {
-        self.summary_of(&self.s, "l\u{00e4}uft")
+        self.summary_of(&self.s, t("l\u{00e4}uft", "running"))
     }
 
     /// The newest `limit` completed sessions, from the index (no file reads).
@@ -700,8 +768,328 @@ impl SessionManager {
     }
 
     pub fn load_session_detail(&self, id: &str) -> Option<SessionFileArchive> {
+        if !storage::is_valid_session_id(id) {
+            return None;
+        }
         let file = self.sessions_dir.join(format!("{}.json", id));
-        let raw = fs::read_to_string(file).ok()?;
-        serde_json::from_str(&raw).ok()
+        storage::read_json_with_fallback(&file).ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::power::{compute, RawSensorSample, Settings};
+
+    #[test]
+    fn tracks_session_min_avg_max_and_deserializes_legacy_state() {
+        let dir = std::env::temp_dir().join(format!("sw-session-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let s = Settings {
+            mode: "measured".to_string(),
+            rest_w: 30.0,
+            monitors: Vec::new(),
+            ..Default::default()
+        };
+
+        let samples = [
+            (30.0, 20.0), // low
+            (95.0, 180.0), // peak
+            (55.0, 60.0), // mid
+        ];
+        let base_t = now_ms();
+        for (idx, (cpu, gpu)) in samples.iter().enumerate() {
+            let raw = RawSensorSample {
+                cpu_w: Some(*cpu),
+                gpu_w: Some(*gpu),
+                util: 25.0,
+                rapl_available: true,
+                nv_available: true,
+                ..Default::default()
+            };
+            let r = compute(&raw, &s, false);
+            mgr.add_with_timing(&r, 35.0, (0.0, 0.0), base_t + (idx as u64) * 2000, 2.0);
+        }
+
+        assert!(mgr.s.min_w.is_some());
+        let min_w = mgr.s.min_w.unwrap();
+        assert!(min_w < mgr.s.peak.w);
+        assert_eq!(mgr.total_stats.count, 3);
+        assert_eq!(mgr.total_stats.min, Some(min_w));
+        assert_eq!(mgr.total_stats.max, mgr.s.peak.w);
+        assert!(mgr.total_stats.avg() > min_w && mgr.total_stats.avg() < mgr.s.peak.w);
+        assert_eq!(mgr.cpu_stats.min, Some(30.0));
+        assert_eq!(mgr.cpu_stats.max, 95.0);
+        assert!((mgr.cpu_stats.avg() - 60.0).abs() < 1e-6);
+        assert_eq!(mgr.gpu_stats.min, Some(20.0));
+        assert_eq!(mgr.gpu_stats.max, 180.0);
+
+        // Legacy current.json without "minW" deserializes cleanly with min_w = None
+        let legacy_json = r#"{
+            "id": "2026-01-01T00-00-00-000Z",
+            "start": 1000,
+            "last": 5000,
+            "wh": 1.2,
+            "cost": 0.04,
+            "whMeasured": 1.2,
+            "whEstimated": 1.1,
+            "peak": {"w": 150.0, "t": 3000},
+            "minutes": [],
+            "spikes": [],
+            "topProcs": {}
+        }"#;
+        let legacy: SessionState = serde_json::from_str(legacy_json).expect("legacy SessionState");
+        assert_eq!(legacy.min_w, None);
+        assert_eq!(legacy.peak.w, 150.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_summary_ignores_legacy_big_spikes_and_localizes_reasons() {
+        let legacy_summary_json = r#"{
+            "id": "2026-11-18T13-09-04-425Z",
+            "start": 1000,
+            "end": 61000,
+            "reason": "Gute Nacht",
+            "durS": 60.0,
+            "wh": 3.5,
+            "cost": 0.12,
+            "avgW": 210.0,
+            "whMeasured": 2.4,
+            "whEstimated": 1.1,
+            "peak": {"w": 280.0, "t": 30000},
+            "spikes": 1,
+            "bigSpikes": [{"start": 20000, "end": 40000, "base": 150.0, "peak": 280.0, "peakT": 30000, "extraWh": 0.5, "extraCt": 0.02, "cpuRise": 50.0, "gpuRise": 80.0}],
+            "top": []
+        }"#;
+        let parsed: SessionSummary =
+            serde_json::from_str(legacy_summary_json).expect("ignores legacy bigSpikes");
+        assert_eq!(parsed.id, "2026-11-18T13-09-04-425Z");
+        assert_eq!(parsed.spikes, 1);
+
+        // Re-serializing no longer bloats sessions-index.json with bigSpikes.
+        let out = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!out.contains("bigSpikes"));
+
+        // Localizes both DE and EN stored reason strings cleanly.
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+        crate::i18n::set_en(true);
+        assert_eq!(localize_reason("Gute Nacht"), "Good night");
+        assert_eq!(localize_reason("Energiesparmodus"), "Sleep");
+        crate::i18n::set_en(false);
+        assert_eq!(localize_reason("Good night"), "Gute Nacht");
+        assert_eq!(localize_reason("widget closed"), "Widget beendet");
+        crate::i18n::set_en(prev_en);
+    }
+
+    fn make_reading(watts: f64, cpu_w: f64, gpu_w: f64, fg: Option<&str>) -> ComputedReading {
+        let mut r = ComputedReading::placeholder(&Settings::default());
+        r.watts = watts;
+        r.measured_w = watts;
+        r.estimated_w = watts * 0.95;
+        r.parts.cpu.w = cpu_w;
+        r.parts.gpu.w = gpu_w;
+        r.fg = fg.map(str::to_string);
+        r.top = vec![TopProcSample {
+            n: "blender".to_string(),
+            c: 75.0,
+        }];
+        r
+    }
+
+    #[test]
+    fn spike_detection_triggers_accumulates_and_closes_after_calm() {
+        let dir = std::env::temp_dir().join(format!("sw-session-spike-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+
+        // 20 calm baseline samples at 150 W (threshold = 150 + max(52.5, 60) = 210 W).
+        for i in 0..20u64 {
+            let r = make_reading(150.0, 30.0, 20.0, Some("Code"));
+            assert!(mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + i * 2000, 2.0).is_none());
+        }
+        assert_eq!(mgr.s.spikes.len(), 0);
+
+        // 1st high sample does NOT trigger yet (requires above >= 2).
+        let hi1 = make_reading(260.0, 110.0, 50.0, Some("Blender"));
+        assert!(mgr.add_with_timing(&hi1, 35.0, (0.0, 0.0), t0 + 40_000, 2.0).is_none());
+        assert_eq!(mgr.s.spikes.len(), 0);
+
+        // 2nd consecutive high sample triggers the spike!
+        let hi2 = make_reading(290.0, 130.0, 60.0, Some("Blender"));
+        let started = mgr.add_with_timing(&hi2, 35.0, (0.0, 0.0), t0 + 42_000, 2.0);
+        assert!(started.is_some());
+        assert_eq!(mgr.s.spikes.len(), 1);
+        assert_eq!(mgr.unseen(), 1);
+
+        // 3rd high sample raises peak and accumulates extra Wh/ct.
+        let hi3 = make_reading(320.0, 150.0, 70.0, Some("Blender"));
+        assert!(mgr.add_with_timing(&hi3, 35.0, (0.0, 0.0), t0 + 44_000, 2.0).is_none());
+
+        // 3 calm samples close the active spike cleanly.
+        let calm = make_reading(150.0, 30.0, 20.0, Some("Code"));
+        assert!(mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 46_000, 2.0).is_none());
+        assert!(mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 48_000, 2.0).is_none());
+        let closed = mgr.add_with_timing(&calm, 35.0, (0.0, 0.0), t0 + 50_000, 2.0);
+        let sp = closed.expect("spike closes on 3rd calm sample");
+        assert!((sp.peak - 320.0).abs() < 1e-6);
+        assert!(sp.extra_wh > 0.1);
+        assert!(sp.extra_ct > 0.0);
+        assert!((sp.cpu_rise - 120.0).abs() < 1e-6);
+        let cause = sp.cause_line();
+        assert!(cause.contains("Blender"), "cause={cause}");
+        assert!(!cause.contains("blender"), "duplicate lowercase entry in cause={cause}");
+
+        mgr.mark_seen();
+        assert_eq!(mgr.unseen(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_accumulation_ignores_gaps_over_max_dt_and_compacts_minutes() {
+        let dir = std::env::temp_dir().join(format!("sw-session-accum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+
+        let r = make_reading(180.0, 40.0, 30.0, None);
+        // Normal 2 s sample adds 180 * (2/3600) = 0.1 Wh, cost = 0.0001 * 40 = 0.004 ct.
+        mgr.add_with_timing(&r, 40.0, (0.0, 0.0), t0 + 2_000, 2.0);
+        let wh_after_one = mgr.s.wh;
+        assert!((wh_after_one - 0.1).abs() < 1e-6);
+        assert!((mgr.s.cost - 0.004).abs() < 1e-9);
+
+        // Gap of 25 s (> MAX_DT = 10 s) must NOT integrate bogus energy.
+        mgr.add_with_timing(&r, 40.0, (0.0, 0.0), t0 + 27_000, 25.0);
+        assert!((mgr.s.wh - wh_after_one).abs() < 1e-9);
+
+        // compact_minute averages raw sum/n buckets and preserves pre-averaged buckets.
+        let raw_bucket = MinuteBucket {
+            t: t0,
+            sum: 400.0,
+            avg: None,
+            max: 120.0,
+            cpu: 100.0,
+            gpu: 80.0,
+            n: 4,
+        };
+        let cm = compact_minute(&raw_bucket);
+        assert_eq!(cm.avg, 100.0);
+        assert_eq!(cm.cpu, 25.0);
+        assert_eq!(cm.gpu, 20.0);
+
+        let pre_avg = MinuteBucket {
+            t: t0,
+            sum: 0.0,
+            avg: Some(152.4),
+            max: 160.2,
+            cpu: 28.0,
+            gpu: 12.0,
+            n: 1,
+        };
+        let cm2 = compact_minute(&pre_avg);
+        assert_eq!(cm2.avg, 152.0);
+        assert_eq!(cm2.max, 160.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_archive_roundtrip_and_path_traversal_rejection() {
+        let dir = std::env::temp_dir().join(format!("sw-session-fin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+
+        let r = make_reading(200.0, 50.0, 60.0, Some("Game"));
+        for i in 1..=35u64 {
+            mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + i * 2000, 2.0);
+        }
+        let summary = mgr.finalize("Good night");
+        assert_eq!(mgr.session_count(), 1);
+        assert!(!mgr.current_file.exists());
+
+        let loaded = mgr
+            .load_session_detail(&summary.id)
+            .expect("archived session detail loads cleanly");
+        assert_eq!(loaded.summary.id, summary.id);
+        assert!((loaded.summary.avg_w - 200.0).abs() < 2.0);
+
+        // Path traversal IDs must always be rejected.
+        assert!(mgr.load_session_detail("../settings").is_none());
+        assert!(mgr.load_session_detail(r"..\settings").is_none());
+        assert!(mgr.load_session_detail("").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_previous_uses_shutdown_marker_and_archives_session() {
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+        crate::i18n::set_en(true);
+
+        let dir = std::env::temp_dir().join(format!("sw-session-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let state = SessionState {
+            id: "2026-12-15T10-00-00-000Z".to_string(),
+            start: 1_000_000,
+            last: 1_120_000, // 120 s >= 60 s minimum
+            wh: 6.0,
+            cost: 0.21,
+            wh_measured: 4.0,
+            wh_estimated: 2.0,
+            peak: PeakRecord { w: 220.0, t: 1_060_000 },
+            min_w: Some(150.0),
+            minutes: Vec::new(),
+            spikes: Vec::new(),
+            top_procs: HashMap::new(),
+        };
+        storage::atomic_write_json(&dir.join("current.json"), &state).unwrap();
+        let marker = EndMarker {
+            kind: EndKind::Shutdown,
+            t: 1_130_000,
+        };
+        storage::atomic_write_json(&dir.join(endsession::MARKER_FILE), &marker).unwrap();
+
+        let mgr = SessionManager::new(dir.clone());
+        let rec = mgr.recovered.as_ref().expect("previous session recovered");
+        assert_eq!(rec.id, "2026-12-15T10-00-00-000Z");
+        assert_eq!(rec.reason, "PC shut down or restarted");
+        assert_eq!(mgr.session_count(), 1);
+        assert!(!dir.join("current.json").exists());
+        assert!(!dir.join(endsession::MARKER_FILE).exists());
+
+        crate::i18n::set_en(prev_en);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_does_not_insert_ghost_index_entry_on_archive_write_failure() {
+        let dir = std::env::temp_dir().join(format!("sw-session-ghost-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let r = make_reading(180.0, 40.0, 40.0, None);
+        let t0 = 2_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+        mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + 2000, 2.0);
+        mgr.save();
+        assert!(mgr.current_file.exists());
+
+        // Force `write_final_checked` to fail via an invalid session ID.
+        mgr.s.id = "../bad-id".to_string();
+        let _ = mgr.finalize("Good night");
+        assert_eq!(mgr.session_count(), 0, "ghost entry must not be added to index");
+        assert!(mgr.current_file.exists(), "current.json must remain on write failure");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
