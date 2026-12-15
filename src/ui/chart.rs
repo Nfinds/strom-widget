@@ -167,7 +167,13 @@ impl StromWidgetApp {
                 let Some(w_val) = *val else { continue };
                 let p = Pos2::new(plot_rect.left() + (i as f32 + 0.5) * COL_W, y_of(w_val));
                 match last_i {
-                    Some(li) if i - li <= 3 => runs.last_mut().expect("a run exists").push(p),
+                    Some(li) if i - li <= 3 => {
+                        if let Some(run) = runs.last_mut() {
+                            run.push(p);
+                        } else {
+                            runs.push(vec![p]);
+                        }
+                    }
                     _ => runs.push(vec![p]),
                 }
                 last_i = Some(i);

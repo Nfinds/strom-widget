@@ -16,12 +16,11 @@ impl StromWidgetApp {
     // CLAUDE ANSWER DRAWER & PROMPT BAR
     // =========================================================================
     pub(crate) fn render_claude_answer_box(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        // A poisoned lock (a panic in the asking thread) counts as "nothing to show", never as a crash.
         let st_snapshot = self
             .claude_status
             .lock()
-            .map(|s| s.clone())
-            .unwrap_or(ClaudeStatus::Idle);
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if matches!(st_snapshot, ClaudeStatus::Idle) {
             return;
         }
@@ -45,9 +44,9 @@ impl StromWidgetApp {
                         ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
                     draw_close_icon(ui.painter(), x_rect.center(), 7.0, pal.ink_muted);
                     if x_resp.clicked() {
-                        if let Ok(mut st) = self.claude_status.lock() {
-                            *st = ClaudeStatus::Idle;
-                        }
+                        crate::claude::cancel_active();
+                        let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+                        *st = ClaudeStatus::Idle;
                     }
                 });
             });
@@ -197,11 +196,10 @@ impl StromWidgetApp {
             "system": if self.settings.sys_addon { Some(&self.sys_view) } else { None },
         });
 
-        let hist = self
-            .claude_history
-            .lock()
-            .map(|h| h.iter().rev().take(3).rev().cloned().collect())
-            .unwrap_or_default();
+        let hist = {
+            let h = self.claude_history.lock().unwrap_or_else(|e| e.into_inner());
+            h.iter().rev().take(3).rev().cloned().collect()
+        };
 
         ask_async(
             question.to_string(),

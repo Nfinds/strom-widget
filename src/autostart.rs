@@ -56,6 +56,14 @@ pub fn is_enabled_named(name: &str) -> bool {
     rc == ERROR_SUCCESS
 }
 
+fn format_run_command(exe: &str) -> String {
+    format!("\"{}\"", exe)
+}
+
+fn encode_reg_sz_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Writes (enable) or removes (disable) the Run value pointing at `exe`.
 pub fn set_named(name: &str, enable: bool, exe: &str) -> bool {
     let Some(key) = open_for_write() else {
@@ -64,8 +72,8 @@ pub fn set_named(name: &str, enable: bool, exe: &str) -> bool {
     let n = HSTRING::from(name);
     let ok = unsafe {
         if enable {
-            let cmd = format!("\"{}\"", exe);
-            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let cmd = format_run_command(exe);
+            let wide = encode_reg_sz_wide(&cmd);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(key, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(bytes)) == ERROR_SUCCESS
         } else {
@@ -99,6 +107,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quotes_and_encodes_reg_sz_nul_terminated() {
+        let cmd = format_run_command(r"C:\Program Files\Strom-Widget\Strom-Widget.exe");
+        assert_eq!(cmd, r#""C:\Program Files\Strom-Widget\Strom-Widget.exe""#);
+        let wide = encode_reg_sz_wide(&cmd);
+        assert_eq!(wide.last(), Some(&0));
+        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(decoded, cmd);
+    }
+
+    #[test]
+    #[ignore = "mutates live HKCU Windows Registry; run explicitly with -- --ignored"]
     fn roundtrip_test_value() {
         let name = "Strom-Widget-SelfTest";
         assert!(set_named(name, true, r"C:\nowhere\test.exe"));

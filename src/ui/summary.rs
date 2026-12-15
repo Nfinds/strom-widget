@@ -9,9 +9,21 @@ use crate::session::SessionSummary;
 use crate::theme::{card, class_number_color, ThemePalette};
 use crate::ui::draw_meter_bar;
 use eframe::egui::{self, FontId, RichText, Rounding, Sense, Stroke, Vec2};
+use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Resolves `%SystemRoot%\System32\shutdown.exe` explicitly so a stray `shutdown.exe` in a
+/// portable download directory can never be executed via Windows' default search order.
+fn system_shutdown_exe() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let path = PathBuf::from(root).join("System32").join("shutdown.exe");
+    path.is_file().then_some(path)
+}
 
 impl StromWidgetApp {
     // =========================================================================
@@ -179,17 +191,19 @@ impl StromWidgetApp {
                         if ui.add(sh_btn).clicked() {
                             if is_armed {
                                 self.shutdown_armed_until = None;
-                                self.shutdown_scheduled = true;
-                                let _ = Command::new("shutdown")
-                                    .creation_flags(CREATE_NO_WINDOW)
-                                    .args([
-                                        "/s",
-                                        "/t",
-                                        "10",
-                                        "/c",
-                                        t("Gute Nacht. Strom-Widget f\u{00e4}hrt den PC herunter.", "Good night. Strom-Widget is shutting the PC down."),
-                                    ])
-                                    .spawn();
+                                if let Some(exe) = system_shutdown_exe() {
+                                    self.shutdown_scheduled = true;
+                                    let _ = Command::new(exe)
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .args([
+                                            "/s",
+                                            "/t",
+                                            "10",
+                                            "/c",
+                                            t("Gute Nacht. Strom-Widget f\u{00e4}hrt den PC herunter.", "Good night. Strom-Widget is shutting the PC down."),
+                                        ])
+                                        .spawn();
+                                }
                             } else {
                                 self.shutdown_armed_until =
                                     Some(Instant::now() + Duration::from_secs(4));
@@ -206,10 +220,12 @@ impl StromWidgetApp {
                         .rounding(Rounding::same(6.0));
                         if ui.add(abort_btn).clicked() {
                             self.shutdown_scheduled = false;
-                            let _ = Command::new("shutdown")
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .arg("/a")
-                                .spawn();
+                            if let Some(exe) = system_shutdown_exe() {
+                                let _ = Command::new(exe)
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .arg("/a")
+                                    .spawn();
+                            }
                         }
                     }
                 }
@@ -278,5 +294,18 @@ impl StromWidgetApp {
         }
         self.active_summary = sum;
         self.active_tab = ActiveTab::Summary;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_system32_shutdown_exe() {
+        let exe = system_shutdown_exe().expect("System32\\shutdown.exe exists on Windows");
+        let s = exe.to_string_lossy().to_ascii_lowercase();
+        assert!(s.ends_with(r"\system32\shutdown.exe"), "unexpected path: {s}");
+        assert!(exe.is_absolute());
     }
 }

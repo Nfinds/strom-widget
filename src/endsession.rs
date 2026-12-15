@@ -67,8 +67,9 @@ unsafe fn run() {
         return;
     }
     // Blocks until a message arrives: no wakeups while nothing happens.
+    // GetMessageW returns > 0 on a message, 0 on WM_QUIT, and -1 on error.
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+    while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
         DispatchMessageW(&msg);
     }
 }
@@ -106,10 +107,14 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn write_marker(kind: EndKind) {
+    use std::io::Write;
     let Some(path) = MARKER_PATH.get() else { return };
     let marker = EndMarker { kind, t: crate::session::now_ms() };
-    if let Ok(json) = serde_json::to_string(&marker) {
-        let _ = std::fs::write(path, json);
+    if let Ok(json) = serde_json::to_vec(&marker) {
+        if let Ok(mut f) = std::fs::File::create(path) {
+            let _ = f.write_all(&json);
+            let _ = f.sync_data();
+        }
     }
 }
 
@@ -162,10 +167,16 @@ pub fn woke_from_sleep(last: u64, now: u64) -> bool {
         AfterSuspend::Pending => false,
         AfterSuspend::Slept => {
             SUSPENDED_AT.store(0, Ordering::Relaxed);
+            if let Some(p) = MARKER_PATH.get() {
+                let _ = std::fs::remove_file(p);
+            }
             true
         }
         AfterSuspend::DidNotSleep => {
             SUSPENDED_AT.store(0, Ordering::Relaxed);
+            if let Some(p) = MARKER_PATH.get() {
+                let _ = std::fs::remove_file(p);
+            }
             false
         }
     }

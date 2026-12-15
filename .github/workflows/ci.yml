@@ -18,3 +18,7 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Check third-party licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses

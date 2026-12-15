@@ -6,6 +6,7 @@ use crate::daybook::DayBook;
 use crate::endsession::{self, EndKind, EndMarker};
 use crate::i18n::t;
 use crate::power::{ComputedReading, TopProcSample};
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -284,9 +285,10 @@ impl SessionManager {
     /// Loads the session index; rebuilds it from the archives when it is missing or does not
     /// match the number of archive files (an archive was added or deleted outside).
     fn load_index(&mut self) {
-        let stored: Option<Vec<SessionSummary>> = fs::read_to_string(&self.index_file)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let stored: Option<Vec<SessionSummary>> =
+            storage::read_json_with_fallback(&self.index_file)
+                .ok()
+                .flatten();
         match stored {
             Some(idx) if idx.len() == self.archive_count() => self.index = idx,
             _ => {
@@ -307,12 +309,7 @@ impl SessionManager {
     }
 
     fn save_index(&self) {
-        let tmp = self.index_file.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string(&self.index) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.index_file);
-            }
-        }
+        let _ = storage::atomic_write_json(&self.index_file, &self.index);
     }
 
     /// Number of completed sessions.
@@ -355,17 +352,21 @@ impl SessionManager {
         self.current_file.with_file_name(endsession::MARKER_FILE)
     }
 
+    fn remove_current_files(&self) {
+        let _ = fs::remove_file(&self.current_file);
+        let _ = fs::remove_file(storage::backup_path(&self.current_file));
+    }
+
     /// Archives the session the previous run left in `current.json`. Its reason comes from the
     /// marker Windows' shutdown or sign-out left; without one the run really ended unexpectedly.
     fn recover_previous(&self) -> Option<SessionSummary> {
         let marker = endsession::take_marker(&self.end_marker_path());
-        if !self.current_file.exists() {
-            return None;
-        }
-        let raw = fs::read_to_string(&self.current_file).ok()?;
-        let _ = fs::remove_file(&self.current_file);
-        let s: SessionState = serde_json::from_str(&raw).ok()?;
+        let s: SessionState = match storage::read_json_with_fallback(&self.current_file) {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => return None,
+        };
         if s.wh <= 0.01 || s.last.saturating_sub(s.start) < 60_000 {
+            self.remove_current_files();
             return None;
         }
         let reason = match marker.filter(|m| endsession::marker_matches(m, s.start, s.last)) {
@@ -374,7 +375,11 @@ impl SessionManager {
             Some(EndMarker { kind: EndKind::Sleep, .. }) => t("Energiesparmodus", "sleep"),
             None => t("unerwartet beendet (Strom weg oder Absturz)", "ended unexpectedly (power loss or crash)"),
         };
-        Some(self.write_final(&s, reason))
+        let (summary, wrote) = self.write_final_checked(&s, reason);
+        if wrote {
+            self.remove_current_files();
+        }
+        Some(summary)
     }
 
     /// Adds one reading. `net` is (download, upload) in bytes/s.
@@ -524,7 +529,7 @@ impl SessionManager {
             return None;
         }
 
-        let idx = self.active_spike.unwrap();
+        let idx = self.active_spike?;
         self.accumulate(idx, r, now, dt, price_ct);
         if r.watts < base + (thr - base) / 2.0 {
             self.calm += 1;
@@ -587,12 +592,7 @@ impl SessionManager {
         if self.days.is_dirty() {
             self.days.flush();
         }
-        let tmp = self.current_file.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string(&self.s) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.current_file);
-            }
-        }
+        let _ = storage::atomic_write_json(&self.current_file, &self.s);
     }
 
     pub fn summary_of(&self, s: &SessionState, reason: &str) -> SessionSummary {
@@ -634,23 +634,30 @@ impl SessionManager {
         }
     }
 
-    pub fn write_final(&self, s: &SessionState, reason: &str) -> SessionSummary {
+    fn write_final_checked(&self, s: &SessionState, reason: &str) -> (SessionSummary, bool) {
         let summary = self.summary_of(s, reason);
+        if !storage::is_valid_session_id(&s.id) {
+            return (summary, false);
+        }
         let file = self.sessions_dir.join(format!("{}.json", s.id));
         let archive = SessionFileArchive {
             summary: summary.clone(),
             minutes: s.minutes.iter().map(compact_minute).collect(),
             spikes: s.spikes.clone(),
         };
-        if let Ok(json) = serde_json::to_string(&archive) {
-            let _ = fs::write(file, json);
-        }
-        summary
+        let wrote = storage::atomic_write_json(&file, &archive).is_ok();
+        (summary, wrote)
+    }
+
+    pub fn write_final(&self, s: &SessionState, reason: &str) -> SessionSummary {
+        self.write_final_checked(s, reason).0
     }
 
     pub fn finalize(&mut self, reason: &str) -> SessionSummary {
-        let summary = self.write_final(&self.s, reason);
-        let _ = fs::remove_file(&self.current_file);
+        let (summary, wrote) = self.write_final_checked(&self.s, reason);
+        if wrote {
+            self.remove_current_files();
+        }
         self.index.insert(0, summary.clone());
         self.save_index();
         self.days.flush();
@@ -675,7 +682,7 @@ impl SessionManager {
         if self.s.wh > 0.01 && self.dur_s() >= 60.0 {
             self.finalize(t("Energiesparmodus", "sleep"));
         } else {
-            let _ = fs::remove_file(&self.current_file);
+            self.remove_current_files();
         }
         self.reset();
     }
@@ -700,8 +707,10 @@ impl SessionManager {
     }
 
     pub fn load_session_detail(&self, id: &str) -> Option<SessionFileArchive> {
+        if !storage::is_valid_session_id(id) {
+            return None;
+        }
         let file = self.sessions_dir.join(format!("{}.json", id));
-        let raw = fs::read_to_string(file).ok()?;
-        serde_json::from_str(&raw).ok()
+        storage::read_json_with_fallback(&file).ok().flatten()
     }
 }

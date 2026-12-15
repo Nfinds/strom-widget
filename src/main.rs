@@ -13,6 +13,7 @@ mod power;
 mod selftest;
 mod sensors;
 mod session;
+mod storage;
 mod taskbar;
 mod theme;
 mod ui;
@@ -22,7 +23,7 @@ use format::format_de_price;
 use i18n::t;
 use power::{compute, ComputedReading, RawSensorSample, Settings};
 use selftest::apply_demo_system_data;
-use sensors::{HardwareSampler, SysMonView};
+use sensors::{HardwareSampler, PortScanOpts, SysMonView};
 use session::{SessionManager, SessionSummary, Spike};
 use taskbar::{
     compute_window_rect, enforce_taskbar_overlay_style, spawn_taskbar_zorder_guardian,
@@ -33,8 +34,10 @@ use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Key, Margin, Pos2, Rounding, Stroke, Vec2,
     ViewportCommand,
 };
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const WINDOW_TITLE: &str = "Strom-Widget";
@@ -64,8 +67,12 @@ struct SharedSensorData {
     raw: Option<RawSensorSample>,
     sys: SysMonView,
     sys_addon_enabled: bool,
-    /// The System tab is visible: scan ports often (otherwise about once a minute).
+    /// True ONLY when expanded AND on the System tab (never while collapsed).
     ports_wanted: bool,
+    /// Opt-in automatic safe HTTP probing while System tab is open (default false).
+    auto_probe_web_uis: bool,
+    /// One-shot manual trigger from the System tab "Scan Web UIs" button.
+    scan_web_requested: bool,
 }
 
 struct FrozenChart {
@@ -82,6 +89,7 @@ struct StromWidgetApp {
     reading: ComputedReading,
     sys_view: SysMonView,
     sensor_shared: Arc<Mutex<SharedSensorData>>,
+    sensor_wake: Arc<Condvar>,
 
     // UI state
     expanded: bool,
@@ -122,8 +130,8 @@ struct StromWidgetApp {
     claude_history: Arc<Mutex<Vec<ConvoTurn>>>,
 
     // Window positioning & timing
-    last_sensor_tick: Instant,
-    last_rect_sync: Instant,
+    last_sensor_tick: Option<Instant>,
+    last_rect_sync: Option<Instant>,
     // Strip drag inside the taskbar: (cursor x at start in physical px, offset at start)
     strip_drag: Option<(i32, i32)>,
     last_applied_rect: (i32, i32, i32, i32),
@@ -170,25 +178,39 @@ impl StromWidgetApp {
             sys: SysMonView::default(),
             sys_addon_enabled: settings.sys_addon,
             ports_wanted: false,
+            auto_probe_web_uis: settings.auto_probe_web_uis,
+            scan_web_requested: false,
         }));
+        let sensor_wake = Arc::new(Condvar::new());
 
         let shared_bg = Arc::clone(&shared);
+        let wake_bg = Arc::clone(&sensor_wake);
         let ctx_bg = cc.egui_ctx.clone();
         let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
-            let mut sampler = HardwareSampler::new();
+            let mut sampler = HardwareSampler::new(Some(Arc::clone(&wake_bg)));
             loop {
-                let (sys_on, ports_wanted) = shared_bg
-                    .lock()
-                    .map(|s| (s.sys_addon_enabled, s.ports_wanted))
-                    .unwrap_or((true, false));
-                let raw = sampler.sample(sys_on, ports_wanted);
+                let (sys_on, port_opts) = {
+                    let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
+                    (
+                        guard.sys_addon_enabled,
+                        PortScanOpts {
+                            ports_wanted: guard.ports_wanted,
+                            auto_probe_web_uis: guard.auto_probe_web_uis,
+                            scan_web_requested,
+                        },
+                    )
+                };
+                let raw = sampler.sample(sys_on, port_opts);
                 let sys_snapshot = sampler.last_sys_view.clone();
-                if let Ok(mut guard) = shared_bg.lock() {
+                {
+                    let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                     guard.raw = Some(raw);
                     guard.sys = sys_snapshot;
                 }
                 ctx_bg.request_repaint();
-                std::thread::sleep(Duration::from_millis(1800));
+                let guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = wake_bg.wait_timeout(guard, Duration::from_millis(1800));
             }
         });
 
@@ -227,6 +249,7 @@ impl StromWidgetApp {
             reading,
             sys_view: SysMonView::default(),
             sensor_shared: shared,
+            sensor_wake,
             expanded: false,
             grows_up: true,
             active_tab: ActiveTab::Live,
@@ -253,8 +276,8 @@ impl StromWidgetApp {
             claude_input: String::new(),
             claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
             claude_history: Arc::new(Mutex::new(Vec::new())),
-            last_sensor_tick: Instant::now() - Duration::from_secs(5),
-            last_rect_sync: Instant::now() - Duration::from_secs(5),
+            last_sensor_tick: None,
+            last_rect_sync: None,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0),
             z_state,
@@ -269,38 +292,77 @@ impl StromWidgetApp {
     }
 
     fn configure_fonts(ctx: &egui::Context) {
-        let mut fonts = FontDefinitions::default();
+        let mut fonts = FontDefinitions::empty();
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+        let fonts_dir = PathBuf::from(windir).join("Fonts");
 
-        let font_candidates = [
-            (
-                "segoe_var",
-                r"C:\Windows\Fonts\SegoeUIVar.ttf",
-                FontFamily::Proportional,
-            ),
-            (
-                "segoe_semi",
-                r"C:\Windows\Fonts\seguisb.ttf",
-                FontFamily::Proportional,
-            ),
-            (
-                "consolas",
-                r"C:\Windows\Fonts\consola.ttf",
-                FontFamily::Monospace,
-            ),
-        ];
-
-        for (name, path, family) in font_candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert(name.to_string(), FontData::from_owned(bytes));
-                if let Some(fam) = fonts.families.get_mut(&family) {
-                    fam.insert(0, name.to_string());
+        let mut load_first = |slot: &str, files: &[&str]| -> bool {
+            for file in files {
+                if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+                    fonts
+                        .font_data
+                        .insert(slot.to_string(), FontData::from_owned(bytes));
+                    return true;
                 }
             }
+            false
+        };
+
+        let has_prop = load_first(
+            "ui_prop",
+            &["SegUIVar.ttf", "segoeui.ttf", "seguisb.ttf", "arial.ttf"],
+        );
+        let has_mono = load_first(
+            "ui_mono",
+            &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"],
+        );
+        let has_sym = load_first("ui_sym", &["seguisym.ttf", "segmdl2.ttf"]);
+
+        let prop = fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default();
+        if has_prop {
+            prop.push("ui_prop".to_string());
+        } else if has_mono {
+            prop.push("ui_mono".to_string());
+        }
+        if has_sym {
+            prop.push("ui_sym".to_string());
+        }
+
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        if has_mono {
+            mono.push("ui_mono".to_string());
+        } else if has_prop {
+            mono.push("ui_prop".to_string());
+        }
+        if has_prop && has_mono {
+            mono.push("ui_prop".to_string());
+        }
+        if has_sym {
+            mono.push("ui_sym".to_string());
         }
 
         ctx.set_fonts(fonts);
+    }
+
+    pub(crate) fn sync_sensor_flags(&mut self, request_web_scan: bool) {
+        let want_ports = self.expanded && self.active_tab == ActiveTab::System;
+        let wake_needed = {
+            let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+            let opened = want_ports && !guard.ports_wanted;
+            guard.sys_addon_enabled = self.settings.sys_addon;
+            guard.ports_wanted = want_ports;
+            guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+            if request_web_scan {
+                guard.scan_web_requested = true;
+            }
+            opened || request_web_scan
+        };
+        if wake_needed {
+            self.sensor_wake.notify_one();
+        }
     }
 
     /// Changes the taskbar offset from the settings page (buttons), clamped to the taskbar.
@@ -336,10 +398,14 @@ impl StromWidgetApp {
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, force: bool) {
-        if !force && self.last_rect_sync.elapsed() < Duration::from_millis(450) {
+        if !force
+            && self
+                .last_rect_sync
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+        {
             return;
         }
-        self.last_rect_sync = Instant::now();
+        self.last_rect_sync = Some(Instant::now());
 
         let scale = ctx.pixels_per_point().max(1.0);
         let (cw, ch) = self.compact_dimensions();
@@ -381,23 +447,24 @@ impl StromWidgetApp {
     }
 
     fn poll_sensors(&mut self) {
-        if self.last_sensor_tick.elapsed() < Duration::from_millis(1750) {
+        if self
+            .last_sensor_tick
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1750))
+        {
             return;
         }
-        self.last_sensor_tick = Instant::now();
+        self.last_sensor_tick = Some(Instant::now());
 
         let maybe_raw = {
-            if let Ok(mut guard) = self.sensor_shared.lock() {
-                guard.sys_addon_enabled = self.settings.sys_addon;
-                guard.ports_wanted = self.expanded && self.active_tab == ActiveTab::System;
-                self.sys_view = guard.sys.clone();
-                if self.demo_data {
-                    apply_demo_system_data(&mut self.sys_view);
-                }
-                guard.raw.clone()
-            } else {
-                None
+            let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.sys_addon_enabled = self.settings.sys_addon;
+            guard.ports_wanted = self.expanded && self.active_tab == ActiveTab::System;
+            guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+            self.sys_view = guard.sys.clone();
+            if self.demo_data {
+                apply_demo_system_data(&mut self.sys_view);
             }
+            guard.raw.clone()
         };
 
         if let Some(raw) = maybe_raw {
@@ -434,6 +501,7 @@ impl StromWidgetApp {
         if self.expanded {
             self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
         }
+        self.sync_sensor_flags(false);
         self.sync_window_geometry(ctx, true);
     }
 
@@ -473,8 +541,10 @@ impl eframe::App for StromWidgetApp {
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             let mut closed_claude = false;
-            if let Ok(mut st) = self.claude_status.lock() {
+            {
+                let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(*st, ClaudeStatus::Idle) {
+                    claude::cancel_active();
                     *st = ClaudeStatus::Idle;
                     closed_claude = true;
                 }

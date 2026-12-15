@@ -66,10 +66,13 @@ pub(crate) fn bar_chart(
     let n = bars.len().max(1);
     let slot = plot.width() / n as f32;
     let gap = (slot * 0.25).min(3.0);
-    let hovered = resp
-        .hover_pos()
-        .filter(|p| plot.expand2(Vec2::new(0.0, 4.0)).contains(*p))
-        .map(|p| (((p.x - plot.left()) / slot).floor() as usize).min(n - 1));
+    let hovered = if bars.is_empty() {
+        None
+    } else {
+        resp.hover_pos()
+            .filter(|p| plot.expand2(Vec2::new(0.0, 4.0)).contains(*p))
+            .map(|p| (((p.x - plot.left()) / slot).floor().max(0.0) as usize).min(bars.len() - 1))
+    };
 
     for (i, b) in bars.iter().enumerate() {
         let x0 = plot.left() + i as f32 * slot + gap * 0.5;
@@ -110,8 +113,7 @@ pub(crate) fn bar_chart(
         );
     }
 
-    if let Some(i) = hovered {
-        let b = &bars[i];
+    if let Some((i, b)) = hovered.and_then(|i| bars.get(i).map(|b| (i, b))) {
         if !b.future && !b.tip.is_empty() {
             let galley = painter.layout_no_wrap(b.tip.clone(), FontId::proportional(11.0), pal.ink);
             let size = galley.size() + Vec2::new(12.0, 6.0);

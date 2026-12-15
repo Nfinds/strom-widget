@@ -1,15 +1,22 @@
 // Asks the local Claude CLI (user's subscription) about the session data.
 // Runs asynchronously on a background thread so the native Rust UI never blocks.
 
-use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use crate::i18n::{is_en, t};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CLAUDE_TIMEOUT: Duration = Duration::from_secs(90);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CANCEL: Mutex<Option<(u64, Arc<AtomicBool>)>> = Mutex::new(None);
 
 const SYSTEM_PROMPT_DE: &str = "Du bist der Strom-Assistent in einem kleinen Desktop-Widget, das die Leistungsaufnahme eines Windows-PCs sch\u{00e4}tzt \
 Du bekommst Messdaten als JSON und eine Frage. \
@@ -41,8 +48,9 @@ pub struct ConvoTurn {
 pub enum ClaudeStatus {
     Idle,
     Asking {
+        request_id: u64,
         label: String,
-        started_at: std::time::Instant,
+        started_at: Instant,
     },
     Done {
         label: String,
@@ -54,17 +62,78 @@ pub enum ClaudeStatus {
     },
 }
 
-fn claude_exe() -> String {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(profile)
-            .join(".local")
-            .join("bin")
-            .join("claude.exe");
-        if p.exists() {
-            return p.to_string_lossy().to_string();
+/// Signals any in-flight `claude.exe` subprocess to terminate immediately.
+pub fn cancel_active() {
+    let mut guard = ACTIVE_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, flag)) = guard.take() {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn normalize_dir_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_verbatim.to_ascii_lowercase()
+}
+
+fn same_dir(a: &Path, b: Option<&Path>) -> bool {
+    let Some(b) = b else {
+        return false;
+    };
+    normalize_dir_key(a) == normalize_dir_key(b)
+}
+
+/// Resolves `claude.exe` from `%USERPROFILE%\.local\bin\claude.exe` or absolute `PATH`
+/// directories, explicitly excluding CWD and the widget executable's own directory to prevent
+/// binary hijacking from portable download folders.
+fn resolve_claude_in_paths(
+    profile: Option<&Path>,
+    path_dirs: &[PathBuf],
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(prof) = profile {
+        let candidate = prof.join(".local").join("bin").join("claude.exe");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    "claude".to_string()
+    for dir in path_dirs {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if same_dir(dir, cwd) || same_dir(dir, exe_dir) {
+            continue;
+        }
+        let candidate = dir.join("claude.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_claude_exe() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    resolve_claude_in_paths(
+        profile.as_deref(),
+        &path_dirs,
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+    )
+}
+
+fn is_loopback_base_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
 }
 
 pub fn ask_async(
@@ -75,135 +144,275 @@ pub fn ask_async(
     status_slot: Arc<Mutex<ClaudeStatus>>,
     history_slot: Arc<Mutex<Vec<ConvoTurn>>>,
 ) {
+    let req_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut st = status_slot.lock().unwrap();
+        let mut active = ACTIVE_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev_cancel)) = active.replace((req_id, Arc::clone(&cancel))) {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    {
+        let mut st = status_slot.lock().unwrap_or_else(|e| e.into_inner());
         *st = ClaudeStatus::Asking {
+            request_id: req_id,
             label: label.clone(),
-            started_at: std::time::Instant::now(),
+            started_at: Instant::now(),
         };
     }
 
-    std::thread::spawn(move || {
-        let cwd = std::env::temp_dir().join("strom-widget-claude");
-        let _ = std::fs::create_dir_all(&cwd);
+    let status_err = Arc::clone(&status_slot);
+    let label_err = label.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("claude-ask".into())
+        .spawn(move || {
+            let res = run_claude_request(
+                &question,
+                &context_json,
+                &history,
+                &cancel,
+            );
 
-        let convo = history
-            .iter()
-            .map(|h| format!("Frage: {}\nAntwort: {}", h.q, h.a))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
-        let msg = if convo.is_empty() {
-            format!("Daten:\n{}\n\nFrage: {}", context_json, question)
-        } else {
-            format!(
-                "Daten:\n{}\n\nBisheriges Gespr\u{00e4}ch:\n{}\n\nFrage: {}",
-                context_json, convo, question
-            )
-        };
-
-        let mut cmd = Command::new(claude_exe());
-        cmd.current_dir(&cwd)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args([
-                "-p",
-                "--output-format",
-                "json",
-                "--model",
-                "sonnet",
-                "--effort",
-                "low",
-                "--tools",
-                "",
-                "--no-session-persistence",
-                "--setting-sources",
-                "local",
-                "--strict-mcp-config",
-                "--disable-slash-commands",
-                "--system-prompt",
-                system_prompt(),
-            ]);
-
-        cmd.env_remove("ANTHROPIC_API_KEY");
-        cmd.env_remove("CLAUDECODE");
-        for (k, _) in std::env::vars() {
-            if k.starts_with("CLAUDE_CODE_") && k != "CLAUDE_CODE_OAUTH_TOKEN" {
-                cmd.env_remove(&k);
-            }
-        }
-        if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") {
-            if base.contains("localhost") || base.contains("127.0.0.1") {
-                cmd.env_remove("ANTHROPIC_BASE_URL");
-            }
-        }
-
-        let res = match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(msg.as_bytes());
-                }
-                match child.wait_with_output() {
-                    Ok(out) => {
-                        let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-                        let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
-                            let is_err = v
-                                .get("is_error")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(false);
-                            let result_txt = v
-                                .get("result")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if is_err {
-                                Err(login_hint(if result_txt.is_empty() {
-                                    &stderr_str
-                                } else {
-                                    &result_txt
-                                }))
-                            } else {
-                                Ok(result_txt)
-                            }
-                        } else {
-                            Err(login_hint(if !stderr_str.is_empty() {
-                                &stderr_str
-                            } else {
-                                &stdout_str
-                            }))
-                        }
-                    }
-                    Err(e) => Err(tr!("Fehler beim Warten auf Claude: {}", "Error while waiting for Claude: {}", e)),
+            // Clear active handle if it still belongs to this request.
+            {
+                let mut active = ACTIVE_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+                if active.as_ref().is_some_and(|(id, _)| *id == req_id) {
+                    *active = None;
                 }
             }
-            Err(e) => Err(tr!("Claude-CLI nicht gefunden ({}).", "Claude CLI not found ({}).", e)),
-        };
 
-        let mut st = status_slot.lock().unwrap();
-        if matches!(*st, ClaudeStatus::Asking { .. }) {
-            match res {
-                Ok(ans) => {
-                    if let Ok(mut hist) = history_slot.lock() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let mut st = status_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, ClaudeStatus::Asking { request_id, .. } if request_id == req_id) {
+                match res {
+                    Ok(ans) => {
+                        let mut hist = history_slot.lock().unwrap_or_else(|e| e.into_inner());
                         hist.push(ConvoTurn {
                             q: question,
                             a: ans.clone(),
                         });
+                        *st = ClaudeStatus::Done { label, answer: ans };
                     }
-                    *st = ClaudeStatus::Done {
-                        label,
-                        answer: ans,
-                    };
-                }
-                Err(err) => {
-                    *st = ClaudeStatus::Error { label, error: err };
+                    Err(err) => {
+                        *st = ClaudeStatus::Error { label, error: err };
+                    }
                 }
             }
+        });
+
+    if let Err(e) = spawn_res {
+        let mut st = status_err.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, ClaudeStatus::Asking { request_id, .. } if request_id == req_id) {
+            *st = ClaudeStatus::Error {
+                label: label_err,
+                error: tr!(
+                    "Hintergrund-Thread konnte nicht gestartet werden ({}).",
+                    "Could not start background thread ({}).",
+                    e
+                ),
+            };
         }
+    }
+}
+
+fn run_claude_request(
+    question: &str,
+    context_json: &str,
+    history: &[ConvoTurn],
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let Some(exe) = resolve_claude_exe() else {
+        return Err(t(
+            "Claude-CLI nicht gefunden (weder unter %USERPROFILE%\\.local\\bin\\claude.exe noch im PATH).",
+            "Claude CLI not found (neither in %USERPROFILE%\\.local\\bin\\claude.exe nor on PATH).",
+        )
+        .to_string());
+    };
+
+    let cwd = std::env::temp_dir().join("strom-widget-claude");
+    let _ = std::fs::create_dir_all(&cwd);
+
+    let convo = history
+        .iter()
+        .map(|h| format!("Frage: {}\nAntwort: {}", h.q, h.a))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let msg = if convo.is_empty() {
+        format!("Daten:\n{}\n\nFrage: {}", context_json, question)
+    } else {
+        format!(
+            "Daten:\n{}\n\nBisheriges Gespr\u{00e4}ch:\n{}\n\nFrage: {}",
+            context_json, convo, question
+        )
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(&cwd)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "sonnet",
+            "--effort",
+            "low",
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--setting-sources",
+            "local",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--system-prompt",
+            system_prompt(),
+        ]);
+
+    cmd.env_remove("ANTHROPIC_API_KEY");
+    cmd.env_remove("CLAUDECODE");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("CLAUDE_CODE_") && k != "CLAUDE_CODE_OAUTH_TOKEN" {
+            cmd.env_remove(&k);
+        }
+    }
+    if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") {
+        if is_loopback_base_url(&base) {
+            cmd.env_remove("ANTHROPIC_BASE_URL");
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| tr!("Claude-CLI nicht gefunden ({}).", "Claude CLI not found ({}).", e))?;
+
+    // Drain stdout/stderr and write stdin concurrently to prevent 4 KB Windows pipe deadlocks.
+    let stdin_handle = child.stdin.take().and_then(|mut stdin| {
+        std::thread::Builder::new()
+            .name("claude-stdin".into())
+            .spawn(move || {
+                let _ = stdin.write_all(msg.as_bytes());
+            })
+            .ok()
     });
+    let stdout_handle = child.stdout.take().and_then(|mut stdout| {
+        std::thread::Builder::new()
+            .name("claude-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+    let stderr_handle = child.stderr.take().and_then(|mut stderr| {
+        std::thread::Builder::new()
+            .name("claude-stderr".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+
+    let started = Instant::now();
+    let timed_out;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(t("Anfrage abgebrochen.", "Request cancelled.").to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                timed_out = false;
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= CLAUDE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(tr!(
+                    "Fehler beim Warten auf Claude: {}",
+                    "Error while waiting for Claude: {}",
+                    e
+                ));
+            }
+        }
+    }
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if timed_out {
+        return Err(tr!(
+            "Zeit\u{00fc}berschreitung nach {} s beim Warten auf Claude.",
+            "Timed out after {} s waiting for Claude.",
+            CLAUDE_TIMEOUT.as_secs()
+        ));
+    }
+
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
+        let is_err = v
+            .get("is_error")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let result_txt = v
+            .get("result")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if is_err {
+            Err(login_hint(if result_txt.is_empty() {
+                &stderr_str
+            } else {
+                &result_txt
+            }))
+        } else {
+            Ok(result_txt)
+        }
+    } else {
+        Err(login_hint(if !stderr_str.is_empty() {
+            &stderr_str
+        } else {
+            &stdout_str
+        }))
+    }
 }
 
 fn login_hint(text: &str) -> String {
@@ -227,5 +436,48 @@ fn login_hint(text: &str) -> String {
         .to_string()
     } else {
         snippet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_claude_excluding_cwd_and_exe_dir() {
+        let base = std::env::temp_dir().join(format!("sw-claude-resolve-{}", std::process::id()));
+        let cwd = base.join("downloads");
+        let exe_dir = base.join("portable");
+        let safe_bin = base.join("safe-bin");
+        let _ = std::fs::create_dir_all(&cwd);
+        let _ = std::fs::create_dir_all(&exe_dir);
+        let _ = std::fs::create_dir_all(&safe_bin);
+        std::fs::write(cwd.join("claude.exe"), b"decoy").unwrap();
+        std::fs::write(exe_dir.join("claude.exe"), b"decoy").unwrap();
+
+        // Must refuse decoy binaries in CWD, exe_dir, or relative PATH entries
+        let only_unsafe = vec![PathBuf::from("."), cwd.clone(), exe_dir.clone()];
+        assert_eq!(
+            resolve_claude_in_paths(None, &only_unsafe, Some(&cwd), Some(&exe_dir)),
+            None
+        );
+
+        // Must accept absolute safe PATH entry
+        std::fs::write(safe_bin.join("claude.exe"), b"real").unwrap();
+        let with_safe = vec![cwd.clone(), exe_dir.clone(), safe_bin.clone()];
+        assert_eq!(
+            resolve_claude_in_paths(None, &with_safe, Some(&cwd), Some(&exe_dir)),
+            Some(safe_bin.join("claude.exe"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loopback_base_url_detects_ipv4_and_ipv6() {
+        assert!(is_loopback_base_url("http://localhost:8080"));
+        assert!(is_loopback_base_url("http://127.0.0.1:4000"));
+        assert!(is_loopback_base_url("http://[::1]:4000"));
+        assert!(!is_loopback_base_url("https://api.anthropic.com"));
     }
 }

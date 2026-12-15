@@ -3,9 +3,9 @@
 //   estimated: CPU and GPU derived from utilisation only
 // Both add the same rest-of-system and monitor estimate and divide by PSU efficiency.
 
+use crate::storage;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorConfig {
@@ -64,6 +64,10 @@ pub struct Settings {
     /// theme ("label") move to the brand theme once.
     #[serde(default)]
     pub design_v: u32,
+    /// Opt-in automatic HTTP probing for local web UIs while the System tab is open.
+    /// Defaults to `false` (OAuth-safe: zero unsolicited packets to local ports).
+    #[serde(default)]
+    pub auto_probe_web_uis: bool,
 }
 
 /// Version 3 is the black, emerald and white brand design (2.2).
@@ -118,6 +122,7 @@ impl Default for Settings {
             pending_summary_id: None,
             taskbar_offset_x: 0,
             taskbar_display: default_taskbar_display(),
+            auto_probe_web_uis: false,
         }
     }
 }
@@ -148,108 +153,120 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let dir = Self::app_data_dir();
+        Self::load_from(&Self::app_data_dir())
+    }
+
+    pub fn load_from(dir: &Path) -> Self {
         let file = dir.join("settings.json");
         let mut s = Self::default();
-        if let Ok(raw) = fs::read_to_string(&file) {
-            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(obj) = parsed.as_object_mut() {
-                    if let Some(v) = obj.get("priceCt").and_then(|x| x.as_f64()) {
-                        s.price_ct = v;
-                    }
-                    if let Some(v) = obj.get("mode").and_then(|x| x.as_str()) {
+        if let Ok(Some(mut parsed)) = storage::read_json_with_fallback::<serde_json::Value>(&file) {
+            if let Some(obj) = parsed.as_object_mut() {
+                if let Some(v) = obj.get("priceCt").and_then(|x| x.as_f64()).filter(|v| v.is_finite() && *v > 0.0) {
+                    s.price_ct = v.clamp(0.01, 500.0);
+                }
+                if let Some(v) = obj.get("mode").and_then(|x| x.as_str()) {
+                    if v == "measured" || v == "estimated" {
                         s.mode = v.to_string();
                     }
-                    if let Some(v) = obj.get("restW").and_then(|x| x.as_f64()) {
-                        s.rest_w = v;
-                    }
-                    if let Some(v) = obj.get("psuW").and_then(|x| x.as_f64()) {
-                        s.psu_w = v;
-                    }
-                    if let Some(arr) = obj.get("monitors").and_then(|x| x.as_array()) {
-                        let mut mons = Vec::new();
-                        for m in arr {
-                            if let (Some(n), Some(w)) = (
-                                m.get("name").and_then(|x| x.as_str()),
-                                m.get("w").and_then(|x| x.as_f64()),
-                            ) {
-                                mons.push(MonitorConfig {
-                                    name: n.to_string(),
-                                    w,
-                                });
-                            }
-                        }
-                        if !mons.is_empty() {
-                            s.monitors = mons;
+                }
+                if let Some(v) = obj.get("restW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.rest_w = v.clamp(0.0, 500.0);
+                }
+                if let Some(v) = obj.get("psuW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.psu_w = v.clamp(50.0, 3000.0);
+                }
+                if let Some(arr) = obj.get("monitors").and_then(|x| x.as_array()) {
+                    let mut mons = Vec::new();
+                    for m in arr {
+                        if let (Some(n), Some(w)) = (
+                            m.get("name").and_then(|x| x.as_str()),
+                            m.get("w").and_then(|x| x.as_f64()).filter(|v| v.is_finite()),
+                        ) {
+                            mons.push(MonitorConfig {
+                                name: n.to_string(),
+                                w: w.clamp(0.0, 500.0),
+                            });
                         }
                     }
-                    if let Some(v) = obj.get("monitorsOffAfterIdle").and_then(|x| x.as_bool()) {
-                        s.monitors_off_after_idle = v;
+                    if !mons.is_empty() {
+                        s.monitors = mons;
                     }
-                    if let Some(v) = obj.get("cpuIdleW").and_then(|x| x.as_f64()) {
-                        s.cpu_idle_w = v;
+                }
+                if let Some(v) = obj.get("monitorsOffAfterIdle").and_then(|x| x.as_bool()) {
+                    s.monitors_off_after_idle = v;
+                }
+                if let Some(v) = obj.get("cpuIdleW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.cpu_idle_w = v.clamp(0.0, 1000.0);
+                }
+                if let Some(v) = obj.get("cpuMaxW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.cpu_max_w = v.clamp(0.0, 1000.0);
+                }
+                if s.cpu_idle_w > s.cpu_max_w {
+                    std::mem::swap(&mut s.cpu_idle_w, &mut s.cpu_max_w);
+                }
+                if let Some(v) = obj.get("gpuIdleW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.gpu_idle_w = v.clamp(0.0, 1500.0);
+                }
+                if let Some(v) = obj.get("gpuMaxW").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.gpu_max_w = v.clamp(0.0, 1500.0);
+                }
+                if s.gpu_idle_w > s.gpu_max_w {
+                    std::mem::swap(&mut s.gpu_idle_w, &mut s.gpu_max_w);
+                }
+                if let Some(v) = obj.get("pinned").and_then(|x| x.as_bool()) {
+                    s.pinned = v;
+                }
+                if let Some(v) = obj.get("placement").and_then(|x| x.as_str()) {
+                    // Upgrade legacy "custom" or old placements to "taskbar" if not explicitly changed in Rust,
+                    // or preserve if valid. Default is "taskbar".
+                    if v == "taskbar" || v == "tr" || v == "tc" || v == "br" {
+                        s.placement = v.to_string();
+                    } else {
+                        s.placement = "taskbar".to_string();
                     }
-                    if let Some(v) = obj.get("cpuMaxW").and_then(|x| x.as_f64()) {
-                        s.cpu_max_w = v;
-                    }
-                    if let Some(v) = obj.get("gpuIdleW").and_then(|x| x.as_f64()) {
-                        s.gpu_idle_w = v;
-                    }
-                    if let Some(v) = obj.get("gpuMaxW").and_then(|x| x.as_f64()) {
-                        s.gpu_max_w = v;
-                    }
-                    if let Some(v) = obj.get("pinned").and_then(|x| x.as_bool()) {
-                        s.pinned = v;
-                    }
-                    if let Some(v) = obj.get("placement").and_then(|x| x.as_str()) {
-                        // Upgrade legacy "custom" or old placements to "taskbar" if not explicitly changed in Rust,
-                        // or preserve if valid. Default is "taskbar".
-                        if v == "taskbar" || v == "tr" || v == "tc" || v == "br" {
-                            s.placement = v.to_string();
-                        } else {
-                            s.placement = "taskbar".to_string();
-                        }
-                    }
-                    if let Some(v) = obj.get("autostart").and_then(|x| x.as_bool()) {
-                        s.autostart = v;
-                    }
-                    if let Some(v) = obj.get("opacity").and_then(|x| x.as_u64()) {
-                        s.opacity = v.clamp(35, 100) as u8;
-                    }
-                    if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
-                        s.theme = v.to_string();
-                    }
-                    let saved_v = obj.get("designV").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                    if saved_v < DESIGN_V && s.theme == "label" {
-                        s.theme = "brand".to_string();
-                    }
-                    if let Some(v) = obj.get("sysAddon").and_then(|x| x.as_bool()) {
-                        s.sys_addon = v;
-                    }
-                    if let Some(v) = obj.get("stripSys").and_then(|x| x.as_bool()) {
-                        s.strip_sys = v;
-                    }
-                    if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()) {
-                        s.monthly_budget = v.max(0.0);
-                    }
-                    if let Some(v) = obj.get("size").and_then(|x| x.as_str()) {
-                        s.size = v.to_string();
-                    }
-                    if let Some(v) = obj.get("currency").and_then(|x| x.as_str()) {
-                        s.currency = if v == "USD" { "USD" } else { "EUR" }.to_string();
-                    }
-                    if let Some(v) = obj.get("lang").and_then(|x| x.as_str()) {
-                        s.lang = if v == "de" { "de" } else { "en" }.to_string();
-                    }
-                    if let Some(v) = obj.get("taskbarOffsetX").and_then(|x| x.as_i64()) {
-                        s.taskbar_offset_x = v as i32;
-                    }
-                    if let Some(v) = obj.get("taskbarDisplay").and_then(|x| x.as_str()) {
-                        s.taskbar_display = if v == "primary" { "primary" } else { "secondary" }.to_string();
-                    }
-                    if let Some(v) = obj.get("pendingSummaryId").and_then(|x| x.as_str()) {
-                        s.pending_summary_id = Some(v.to_string());
-                    }
+                }
+                if let Some(v) = obj.get("autostart").and_then(|x| x.as_bool()) {
+                    s.autostart = v;
+                }
+                if let Some(v) = obj.get("opacity").and_then(|x| x.as_u64()) {
+                    s.opacity = v.clamp(35, 100) as u8;
+                }
+                if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
+                    s.theme = v.to_string();
+                }
+                let saved_v = obj.get("designV").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if saved_v < DESIGN_V && s.theme == "label" {
+                    s.theme = "brand".to_string();
+                }
+                if let Some(v) = obj.get("sysAddon").and_then(|x| x.as_bool()) {
+                    s.sys_addon = v;
+                }
+                if let Some(v) = obj.get("stripSys").and_then(|x| x.as_bool()) {
+                    s.strip_sys = v;
+                }
+                if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
+                    s.monthly_budget = v.clamp(0.0, 100_000.0);
+                }
+                if let Some(v) = obj.get("size").and_then(|x| x.as_str()) {
+                    s.size = v.to_string();
+                }
+                if let Some(v) = obj.get("currency").and_then(|x| x.as_str()) {
+                    s.currency = if v == "USD" { "USD" } else { "EUR" }.to_string();
+                }
+                if let Some(v) = obj.get("lang").and_then(|x| x.as_str()) {
+                    s.lang = if v == "de" { "de" } else { "en" }.to_string();
+                }
+                if let Some(v) = obj.get("taskbarOffsetX").and_then(|x| x.as_i64()) {
+                    s.taskbar_offset_x = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                }
+                if let Some(v) = obj.get("taskbarDisplay").and_then(|x| x.as_str()) {
+                    s.taskbar_display = if v == "secondary" { "secondary" } else { "primary" }.to_string();
+                }
+                if let Some(v) = obj.get("pendingSummaryId").and_then(|x| x.as_str()) {
+                    s.pending_summary_id = Some(v.to_string());
+                }
+                if let Some(v) = obj.get("autoProbeWebUis").and_then(|x| x.as_bool()) {
+                    s.auto_probe_web_uis = v;
                 }
             }
         }
@@ -258,12 +275,12 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let dir = Self::app_data_dir();
-        let _ = fs::create_dir_all(&dir);
+        self.save_to(&Self::app_data_dir());
+    }
+
+    pub fn save_to(&self, dir: &Path) {
         let file = dir.join("settings.json");
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(file, json);
-        }
+        let _ = storage::atomic_write_json_pretty(&file, self);
     }
 }
 
@@ -308,6 +325,39 @@ pub fn parse_price(input: &str) -> Option<f64> {
         return None;
     }
     Some(if v < 2.0 { v * 100.0 } else { v })
+}
+
+/// Parses a monthly budget in whole currency units (euros/dollars).
+/// Empty or "0" disables the budget (`Some(0.0)`). Never multiplies values < 2 by 100 and never
+/// caps at 300 (unlike `parse_price`, which interprets cents/kWh).
+pub fn parse_budget(input: &str) -> Option<f64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    if trimmed.starts_with('-') {
+        return None;
+    }
+    let cleaned = trimmed.replace(',', ".");
+    let mut num_str = String::new();
+    let mut dot_seen = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_digit() {
+            num_str.push(ch);
+        } else if ch == '.' && !dot_seen && !num_str.is_empty() {
+            dot_seen = true;
+            num_str.push(ch);
+        } else if ch == '-' {
+            return None;
+        } else if !num_str.is_empty() {
+            break;
+        }
+    }
+    let v: f64 = num_str.parse().ok()?;
+    if !v.is_finite() || v < 0.0 || v > 100_000.0 {
+        return None;
+    }
+    Some(v)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,32 +410,61 @@ pub struct ComputedReading {
     pub fg: Option<String>,
 }
 
+fn safe_bounds(a: f64, b: f64, def_lo: f64, def_hi: f64) -> (f64, f64) {
+    let a = if a.is_finite() { a.max(0.0) } else { def_lo };
+    let b = if b.is_finite() { b.max(0.0) } else { def_hi };
+    (a.min(b), a.max(b))
+}
+
 pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> ComputedReading {
-    let util = raw.util;
-    let gpu_util = raw.gpu_util.unwrap_or(0.0);
-
-    let cpu_est = (s.cpu_idle_w + util * ((s.cpu_max_w - s.cpu_idle_w) / 110.0))
-        .clamp(s.cpu_idle_w, s.cpu_max_w);
-    let gpu_est = (s.gpu_idle_w + (gpu_util / 100.0) * (s.gpu_max_w - s.gpu_idle_w))
-        .clamp(s.gpu_idle_w, s.gpu_max_w);
-
-    let monitors: f64 = if monitors_on {
-        s.monitors.iter().map(|m| m.w).sum()
+    let util = if raw.util.is_finite() {
+        raw.util.clamp(0.0, 100.0)
     } else {
         0.0
     };
+    let gpu_util = raw
+        .gpu_util
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0);
+
+    let (cpu_lo, cpu_hi) = safe_bounds(s.cpu_idle_w, s.cpu_max_w, 30.0, 120.0);
+    let (gpu_lo, gpu_hi) = safe_bounds(s.gpu_idle_w, s.gpu_max_w, 30.0, 250.0);
+    let cpu_est = (cpu_lo + util * ((cpu_hi - cpu_lo) / 110.0)).clamp(cpu_lo, cpu_hi);
+    let gpu_est = (gpu_lo + (gpu_util / 100.0) * (gpu_hi - gpu_lo)).clamp(gpu_lo, gpu_hi);
+
+    let monitors: f64 = if monitors_on {
+        s.monitors
+            .iter()
+            .map(|m| if m.w.is_finite() { m.w.max(0.0) } else { 0.0 })
+            .sum()
+    } else {
+        0.0
+    };
+    let rest_w = if s.rest_w.is_finite() {
+        s.rest_w.max(0.0)
+    } else {
+        35.0
+    };
+    let psu_w = if s.psu_w.is_finite() && s.psu_w > 0.0 {
+        s.psu_w
+    } else {
+        750.0
+    };
 
     let wall = |cpu: f64, gpu: f64| -> (f64, f64, f64, f64) {
-        let dc = cpu + gpu + s.rest_w;
-        let eff = psu_efficiency(dc, s.psu_w);
+        let dc = cpu + gpu + rest_w;
+        let eff = psu_efficiency(dc, psu_w);
         let loss = dc / eff - dc;
         let total = dc / eff + monitors;
         (dc, eff, loss, total)
     };
 
+    let cpu_meas = raw.cpu_w.filter(|v| v.is_finite() && *v >= 0.0);
+    let gpu_meas = raw.gpu_w.filter(|v| v.is_finite() && *v >= 0.0);
     let (_est_dc, est_eff, est_loss, est_total) = wall(cpu_est, gpu_est);
     let (_meas_dc, meas_eff, meas_loss, meas_total) =
-        wall(raw.cpu_w.unwrap_or(cpu_est), raw.gpu_w.unwrap_or(gpu_est));
+        wall(cpu_meas.unwrap_or(cpu_est), gpu_meas.unwrap_or(gpu_est));
 
     let use_meas = s.mode == "measured";
     let (chosen_eff, chosen_loss, chosen_total) = if use_meas {
@@ -394,7 +473,7 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
         (est_eff, est_loss, est_total)
     };
 
-    let cpu_part = match raw.cpu_w {
+    let cpu_part = match cpu_meas {
         Some(w) if use_meas => PartReading {
             w,
             src: "gem.".to_string(),
@@ -405,7 +484,7 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
         },
     };
 
-    let gpu_part = match raw.gpu_w {
+    let gpu_part = match gpu_meas {
         Some(w) if use_meas => PartReading {
             w,
             src: "gem.".to_string(),
@@ -424,7 +503,7 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
             cpu: cpu_part,
             gpu: gpu_part,
             rest: PartReading {
-                w: s.rest_w,
+                w: rest_w,
                 src: "gesch.".to_string(),
             },
             psu: PartReading {
@@ -444,8 +523,8 @@ pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> Comput
         util,
         gpu_util: raw.gpu_util,
         gpu_temp: raw.gpu_temp,
-        rapl: raw.rapl_available && raw.cpu_w.is_some(),
-        nv: raw.nv_available && raw.gpu_w.is_some(),
+        rapl: raw.rapl_available && cpu_meas.is_some(),
+        nv: raw.nv_available && gpu_meas.is_some(),
         top: raw.top.clone(),
         fg: raw.fg.clone(),
     }
@@ -467,5 +546,96 @@ pub fn class_of(watts: f64) -> &'static str {
         "F"
     } else {
         "G"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_budget_handles_small_large_and_comma_values() {
+        assert_eq!(parse_budget(""), Some(0.0));
+        assert_eq!(parse_budget("0"), Some(0.0));
+        assert_eq!(parse_budget("1.50"), Some(1.50));
+        assert_eq!(parse_budget("1,50 €"), Some(1.50));
+        assert_eq!(parse_budget("500"), Some(500.0));
+        assert_eq!(parse_budget("$1250.75"), Some(1250.75));
+        assert_eq!(parse_budget("-10"), None);
+        assert_eq!(parse_budget("abc"), None);
+    }
+
+    #[test]
+    fn compute_does_not_panic_when_idle_exceeds_max_or_nan() {
+        let s = Settings {
+            cpu_idle_w: 200.0,
+            cpu_max_w: 50.0,
+            gpu_idle_w: 300.0,
+            gpu_max_w: 20.0,
+            ..Default::default()
+        };
+        let raw = RawSensorSample {
+            cpu_w: Some(f64::NAN),
+            util: f64::NAN,
+            gpu_w: None,
+            gpu_util: Some(f64::INFINITY),
+            gpu_temp: None,
+            rapl_available: true,
+            nv_available: false,
+            top: Vec::new(),
+            fg: None,
+        };
+        let r = compute(&raw, &s, true);
+        assert!(r.watts.is_finite() && r.watts > 0.0);
+        assert!(!r.rapl);
+    }
+
+    #[test]
+    fn settings_backwards_compat_and_atomic_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sw-settings-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Legacy v2.2 settings.json without autoProbeWebUis
+        let legacy = r#"{
+            "priceCt": 32.5,
+            "mode": "measured",
+            "restW": 40.0,
+            "psuW": 850.0,
+            "monitors": [{"name": "Main", "w": 45.0}],
+            "monitorsOffAfterIdle": true,
+            "cpuIdleW": 120.0,
+            "cpuMaxW": 30.0,
+            "gpuIdleW": 25.0,
+            "gpuMaxW": 280.0,
+            "pinned": true,
+            "placement": "taskbar",
+            "autostart": false,
+            "opacity": 90,
+            "theme": "brand",
+            "sysAddon": true,
+            "stripSys": true,
+            "monthlyBudget": 45.0,
+            "size": "xs",
+            "lang": "en",
+            "currency": "EUR",
+            "taskbarOffsetX": -30,
+            "taskbarDisplay": "secondary",
+            "designV": 3
+        }"#;
+        std::fs::write(dir.join("settings.json"), legacy).unwrap();
+        let loaded = Settings::load_from(&dir);
+        assert!((loaded.price_ct - 32.5).abs() < 1e-6);
+        assert_eq!(loaded.taskbar_display, "secondary");
+        assert!(!loaded.auto_probe_web_uis);
+        // Swapped cpuIdleW/cpuMaxW sanitized cleanly
+        assert_eq!(loaded.cpu_idle_w, 30.0);
+        assert_eq!(loaded.cpu_max_w, 120.0);
+
+        let mut updated = loaded.clone();
+        updated.auto_probe_web_uis = true;
+        updated.save_to(&dir);
+        let reloaded = Settings::load_from(&dir);
+        assert!(reloaded.auto_probe_web_uis);
+        assert_eq!(reloaded.taskbar_offset_x, -30);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

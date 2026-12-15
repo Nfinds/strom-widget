@@ -186,13 +186,24 @@ pub(crate) fn seed_demo_session(mgr: &mut crate::session::SessionManager, price_
         .collect();
     let wh: f64 = buckets.iter().map(|b| b.avg_w() / 60.0).sum();
 
-    let spike: Spike = serde_json::from_value(serde_json::json!({
-        "start": spike_at - 60_000, "end": spike_at + 60_000, "base": 153.0, "peak": 214.0,
-        "peakT": spike_at, "sum": 0.0, "n": 0, "extraWh": 2.0, "extraCt": 0.7, "seen": true,
-        "cpuRise": 54.0, "gpuRise": 4.0, "procs": [], "fg": "Blender",
-        "baseCpu": 28.0, "baseGpu": 12.0
-    }))
-    .expect("demo spike matches the Spike fields");
+    let spike = Spike {
+        start: spike_at - 60_000,
+        end: spike_at + 60_000,
+        base: 153.0,
+        peak: 214.0,
+        peak_t: spike_at,
+        sum: 0.0,
+        n: 0,
+        extra_wh: 2.0,
+        extra_ct: 0.7,
+        seen: true,
+        cpu_rise: 54.0,
+        gpu_rise: 4.0,
+        procs: Vec::new(),
+        fg: Some("Blender".to_string()),
+        base_cpu: 28.0,
+        base_gpu: 12.0,
+    };
 
     mgr.live = (0..1800u64)
         .map(|i| {

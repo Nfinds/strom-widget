@@ -2,7 +2,7 @@
 
 use crate::{autostart, i18n, theme, StromWidgetApp};
 use crate::i18n::t;
-use crate::power::parse_price;
+use crate::power::{parse_budget, parse_price};
 use crate::theme::{card, ThemePalette, THEMES};
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Rounding, Stroke, Vec2};
 
@@ -168,9 +168,10 @@ impl StromWidgetApp {
                         egui::TextEdit::singleline(&mut self.budget_buf).hint_text("0"),
                     );
                     if resp.changed() {
-                        let v = parse_price(&self.budget_buf).unwrap_or(0.0).max(0.0);
-                        self.settings.monthly_budget = (v * 100.0).round() / 100.0;
-                        self.settings.save();
+                        if let Some(v) = parse_budget(&self.budget_buf) {
+                            self.settings.monthly_budget = (v * 100.0).round() / 100.0;
+                            self.settings.save();
+                        }
                     }
                 });
             });
@@ -230,9 +231,11 @@ impl StromWidgetApp {
                             )
                             .changed()
                         {
-                            if let Ok(v) = self.monitor_w_bufs[i].parse::<f64>() {
-                                self.settings.monitors[i].w = v.clamp(0.0, 400.0);
-                                self.settings.save();
+                            if let Ok(v) = self.monitor_w_bufs[i].trim().replace(',', ".").parse::<f64>() {
+                                if v.is_finite() {
+                                    self.settings.monitors[i].w = v.clamp(0.0, 400.0);
+                                    self.settings.save();
+                                }
                             }
                         }
                     });
@@ -254,9 +257,11 @@ impl StromWidgetApp {
                         .add_sized([60.0, 20.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
                         .changed()
                     {
-                        if let Ok(v) = self.rest_w_buf.parse::<f64>() {
-                            self.settings.rest_w = v.clamp(0.0, 300.0);
-                            self.settings.save();
+                        if let Ok(v) = self.rest_w_buf.trim().replace(',', ".").parse::<f64>() {
+                            if v.is_finite() {
+                                self.settings.rest_w = v.clamp(0.0, 300.0);
+                                self.settings.save();
+                            }
                         }
                     }
                 });
@@ -274,9 +279,11 @@ impl StromWidgetApp {
                         .add_sized([60.0, 20.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
                         .changed()
                     {
-                        if let Ok(v) = self.psu_w_buf.parse::<f64>() {
-                            self.settings.psu_w = v.clamp(200.0, 2000.0);
-                            self.settings.save();
+                        if let Ok(v) = self.psu_w_buf.trim().replace(',', ".").parse::<f64>() {
+                            if v.is_finite() {
+                                self.settings.psu_w = v.clamp(200.0, 2000.0);
+                                self.settings.save();
+                            }
                         }
                     }
                 });
@@ -411,6 +418,7 @@ impl StromWidgetApp {
                 .changed()
             {
                 self.settings.save();
+                self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);
             }
             if self.settings.sys_addon
@@ -423,6 +431,20 @@ impl StromWidgetApp {
             {
                 self.settings.save();
                 self.sync_window_geometry(ctx, true);
+            }
+            if self.settings.sys_addon
+                && ui
+                    .checkbox(
+                        &mut self.settings.auto_probe_web_uis,
+                        t(
+                            "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
+                            "Auto-scan local web interfaces (System tab only)",
+                        ),
+                    )
+                    .changed()
+            {
+                self.settings.save();
+                self.sync_sensor_flags(false);
             }
             if ui
                 .checkbox(&mut self.settings.pinned, t("Immer im Vordergrund halten", "Keep always on top"))

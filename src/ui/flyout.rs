@@ -40,11 +40,10 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        let claude_active = self
-            .claude_status
-            .lock()
-            .map(|s| !matches!(*s, ClaudeStatus::Idle))
-            .unwrap_or(false);
+        let claude_active = !matches!(
+            *self.claude_status.lock().unwrap_or_else(|e| e.into_inner()),
+            ClaudeStatus::Idle
+        );
 
         egui::Frame::none()
             .inner_margin(Margin { left: 14.0, right: 14.0, top: 10.0, bottom: 8.0 })
@@ -289,6 +288,7 @@ impl StromWidgetApp {
                 if tab_id == ActiveTab::Sessions {
                     self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
                 }
+                self.sync_sensor_flags(false);
             }
             tx += tab_rect.width();
         }

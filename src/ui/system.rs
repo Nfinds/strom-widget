@@ -9,6 +9,25 @@ use eframe::egui::{
     self, Align, FontId, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
+/// Only `http://` and `https://` URLs without whitespace or control characters may be passed to
+/// `open::that_detached` (prevents `file://`, UNC, or custom protocol handler injection).
+pub(crate) fn is_safe_http_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn open_safe_url(url: &str) {
+    if is_safe_http_url(url) {
+        let _ = open::that_detached(url);
+    }
+}
+
 impl StromWidgetApp {
     // =========================================================================
     // TAB 4: SYSTEM & PORTS (Web UIs, All Listening TCP Ports + PID, Top RAM)
@@ -43,22 +62,32 @@ impl StromWidgetApp {
         });
         ui.add_space(16.0);
 
-        section_title(
+        let scan_resp = section_title(
             ui,
             pal,
-            t("Web-Oberfl\u{00e4}chen", "Web interfaces"),
             &if self.sys_view.web.is_empty() {
-                t("keine aktiv", "none active").to_string()
+                t("Web-Oberfl\u{00e4}chen", "Web interfaces").to_string()
             } else {
-                tr!("{} erreichbar", "{} reachable", self.sys_view.web.len())
+                tr!("Web-Oberfl\u{00e4}chen ({})", "Web interfaces ({})", self.sys_view.web.len())
             },
+            t("Web-UIs pr\u{00fc}fen", "Scan Web UIs"),
         );
+        if scan_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(t(
+                "Pr\u{00fc}ft sichere lokale Ports per HTTP HEAD nach Web-Oberfl\u{00e4}chen (ohne OAuth-/DB-Ports)",
+                "Safely scans local non-OAuth/non-DB ports via HTTP HEAD for web interfaces",
+            ))
+            .clicked()
+        {
+            self.sync_sensor_flags(true);
+        }
 
         if self.sys_view.web.is_empty() {
             card(ui, pal, 10.0, Vec2::new(10.0, 8.0), |ui| {
                 ui.label(
                     RichText::new(
-                        t("Gerade antwortet kein lokaler Port mit einer Web-Oberfl\u{00e4}che. Sobald ein Server startet, erscheint er hier klickbar.", "No local port is currently answering with a web interface. As soon as a server starts, it shows up here as a link."),
+                        t("Bekannte lokale Dev-Server erscheinen hier automatisch. F\u{00fc}r weitere Ports oben auf \u{201e}Web-UIs pr\u{00fc}fen\u{201c} klicken (keine automatischen Hintergrund-Anfragen).", "Well-known local dev servers appear here automatically. Click \"Scan Web UIs\" above to check other ports (zero background probing)."),
                     )
                     .font(FontId::proportional(11.0))
                     .color(pal.ink_muted),
@@ -188,7 +217,7 @@ impl StromWidgetApp {
                 );
 
                 if pill_resp.on_hover_text(&w.url).clicked() {
-                    let _ = open::that(&w.url);
+                    open_safe_url(&w.url);
                 }
 
                 ui.add_space(5.0);
@@ -246,7 +275,7 @@ impl StromWidgetApp {
                                     )
                                     .clicked()
                                 {
-                                    let _ = open::that(url);
+                                    open_safe_url(url);
                                 }
                             });
                         }
@@ -322,5 +351,24 @@ impl StromWidgetApp {
                 t("Was frisst RAM?", "What eats RAM?"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validator_allows_http_https_and_rejects_other_schemes() {
+        assert!(is_safe_http_url("http://localhost:5173/"));
+        assert!(is_safe_http_url("https://localhost:8443/app"));
+        assert!(is_safe_http_url("http://[::1]:3000/"));
+        assert!(!is_safe_http_url("file:///C:/Windows/win.ini"));
+        assert!(!is_safe_http_url(r"\\server\share\evil.exe"));
+        assert!(!is_safe_http_url("ms-msdt:/id"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("http://"));
+        assert!(!is_safe_http_url("http://localhost:3000/bad path"));
+        assert!(!is_safe_http_url("http://localhost:3000/\r\n"));
     }
 }
