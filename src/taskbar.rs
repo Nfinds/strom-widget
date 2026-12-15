@@ -178,7 +178,9 @@ unsafe extern "system" fn count_monitors_proc(
     BOOL(1)
 }
 
-fn detect_active_monitors_enum_fallback() -> Vec<String> {
+/// Fast active physical display count via pure GDI `EnumDisplayMonitors` (zero CCD/RPC threads).
+/// Used while collapsed so periodic monitor checks never spin up Windows RPC threadpool workers.
+pub fn detect_active_monitor_count_fast() -> usize {
     let mut count: usize = 0;
     unsafe {
         let _ = EnumDisplayMonitors(
@@ -188,6 +190,11 @@ fn detect_active_monitors_enum_fallback() -> Vec<String> {
             LPARAM(&mut count as *mut usize as isize),
         );
     }
+    count
+}
+
+fn detect_active_monitors_enum_fallback() -> Vec<String> {
+    let count = detect_active_monitor_count_fast();
     (1..=count).map(|i| format!("Monitor {}", i)).collect()
 }
 
@@ -335,9 +342,28 @@ pub(crate) fn compute_taskbar_rect_pure(
     }
 }
 
-/// Calculates logical point coordinates `(x, y, w, h, grows_up)` for either:
+/// Converts a target monitor's logical position `(x_target_pts, y_target_pts)` at `target_sf`
+/// into the logical coordinate space expected by `egui-winit`'s `ViewportCommand::OuterPosition`,
+/// which multiplies by the window's CURRENT `cur_pixels_per_point` before calling Win32.
+pub(crate) fn target_pos_for_winit_outer_position(
+    x_target_pts: f32,
+    y_target_pts: f32,
+    target_sf: f32,
+    cur_pixels_per_point: f32,
+) -> (f32, f32) {
+    let tsf = target_sf.clamp(1.0, 4.0);
+    let cpp = cur_pixels_per_point.clamp(1.0, 4.0);
+    let ratio = tsf / cpp;
+    (x_target_pts * ratio, y_target_pts * ratio)
+}
+
+/// Calculates logical coordinates `(x_winit, y_winit, w_pts, h_pts, grows_up)` for either:
 /// - `"taskbar"`: Docked inside the Windows taskbar next to the system tray / clock
 /// - `"tr"` / `"tc"` / `"br"`: Desktop corner placements
+///
+/// `(x_winit, y_winit)` is converted from exact target-monitor physical pixels using the window's
+/// current `scale_factor` (`ctx.pixels_per_point()`), preventing off-screen jumps on mixed-DPI
+/// multi-monitor transitions (e.g., moving from a 150% primary screen to a 100% secondary screen).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_window_rect(
     placement: &str,
@@ -352,7 +378,7 @@ pub fn compute_window_rect(
 ) -> (f32, f32, f32, f32, bool) {
     if placement == "taskbar" {
         if let Some(tb) = query_taskbar_geometry(taskbar_secondary) {
-            return compute_taskbar_rect_pure(
+            let (tx, ty, w, h, grows_up) = compute_taskbar_rect_pure(
                 tb,
                 expanded,
                 compact_w,
@@ -360,6 +386,8 @@ pub fn compute_window_rect(
                 expanded_h,
                 taskbar_offset_x,
             );
+            let (wx, wy) = target_pos_for_winit_outer_position(tx, ty, tb.scale_factor, scale_factor);
+            return (wx, wy, w, h, grows_up);
         }
     }
 
@@ -414,7 +442,8 @@ pub fn compute_window_rect(
     } else {
         work_top_pts + margin
     };
-    (x, y, w, h, grows_up)
+    let (wx, wy) = target_pos_for_winit_outer_position(x, y, sf, scale_factor);
+    (wx, wy, w, h, grows_up)
 }
 
 /// Checks whether a window rect covers the entire target monitor (supports horizontal,
@@ -428,7 +457,8 @@ pub(crate) fn rect_covers_monitor(win: RECT, mon: RECT) -> bool {
 
 unsafe fn is_shell_or_desktop_window(w: HWND) -> bool {
     let mut buf = [0u16; 64];
-    let len = GetClassNameW(w, &mut buf) as usize;
+    let raw_len = GetClassNameW(w, &mut buf);
+    let len = (raw_len.max(0) as usize).min(buf.len());
     if len == 0 {
         return true;
     }
@@ -554,7 +584,8 @@ unsafe extern "system" fn enum_own_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
         return BOOL(1);
     }
     let mut title_buf = [0u16; 128];
-    let len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+    let raw_len = GetWindowTextW(hwnd, &mut title_buf);
+    let len = (raw_len.max(0) as usize).min(title_buf.len());
     if len == ctx.expected_title.len() && title_buf[..len] == ctx.expected_title[..] {
         ctx.found = hwnd;
         return BOOL(0);
@@ -664,6 +695,23 @@ pub fn enforce_taskbar_overlay_style(
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
                 );
             }
+        } else {
+            // Unpinned desktop placement: release taskbar owner and drop WS_EX_TOPMOST.
+            if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+            }
+            let is_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            if is_topmost {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
+            }
         }
         true
     }
@@ -671,7 +719,7 @@ pub fn enforce_taskbar_overlay_style(
 
 /// Idle fallback interval of the event-driven z-order guardian (catches silent F11 fullscreen).
 /// Foreground switches wake immediately via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`.
-const GUARD_FALLBACK_MS: u32 = 1500;
+const GUARD_FALLBACK_MS: u32 = 10_000;
 
 /// Set by the WinEvent hook or UI geometry changes when z-order should be re-verified immediately.
 static GUARD_DIRTY: AtomicBool = AtomicBool::new(true);
@@ -723,7 +771,7 @@ impl Drop for WinEventGuard {
 
 /// Spawns an event-driven background Win32 thread that keeps the widget at the right z-order:
 /// 1. Wakes immediately on `EVENT_SYSTEM_FOREGROUND` / `EVENT_SYSTEM_MINIMIZEEND` via WinEvent hooks.
-/// 2. Falls back to checking only every `1500 ms` at idle (cutting wakeups from ~18/s to <1/s).
+/// 2. Falls back to checking only every `10 s` at idle (cutting wakeups from ~18/s to ~0.1/s).
 /// 3. Pauses all z-order / HWND scans while `display_power_state() == 0` (monitor off).
 /// 4. Verifies cached HWND belongs to `GetCurrentProcessId()` and uses `SWP_ASYNCWINDOWPOS`.
 pub fn spawn_taskbar_zorder_guardian(
@@ -845,6 +893,22 @@ pub fn spawn_taskbar_zorder_guardian(
                                 was_fullscreen = false;
                             }
                         }
+                    }
+                }
+            } else {
+                // Unpinned desktop placement: clear any stale taskbar owner and TOPMOST flag.
+                unsafe {
+                    let hwnd = own.get_own(title);
+                    if !hwnd.0.is_null() {
+                        if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0 {
+                            let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+                        }
+                        let is_topmost =
+                            (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                        if is_topmost {
+                            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, async_flags);
+                        }
+                        was_fullscreen = false;
                     }
                 }
             }
@@ -1012,5 +1076,19 @@ mod tests {
         assert_eq!(h, 800.0);
         assert!(x >= -1912.0 && x + w <= -8.0, "x={x}, right={}", x + w);
         assert!(y >= 8.0 && y + h <= 1032.0, "y={y}, bottom={}", y + h);
+    }
+
+    #[test]
+    fn mixed_dpi_outer_position_maps_to_exact_target_physical_pixels() {
+        // Window currently on 150% primary monitor moving to 100% secondary monitor at x=3500, y=1038.
+        let (wx, wy) = target_pos_for_winit_outer_position(3500.0, 1038.0, 1.0, 1.5);
+        // egui-winit multiplies by current pixels_per_point (1.5) to get physical position:
+        assert!((wx * 1.5 - 3500.0).abs() < 0.01);
+        assert!((wy * 1.5 - 1038.0).abs() < 0.01);
+
+        // Moving back from 100% secondary to 150% primary (logical x=800 at 150% => physical 1200):
+        let (wx2, wy2) = target_pos_for_winit_outer_position(800.0, 680.0, 1.5, 1.0);
+        assert!((wx2 * 1.0 - 1200.0).abs() < 0.01);
+        assert!((wy2 * 1.0 - 1020.0).abs() < 0.01);
     }
 }

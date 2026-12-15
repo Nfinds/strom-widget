@@ -187,19 +187,22 @@ impl StromWidgetApp {
     }
 
     pub(crate) fn ask_claude(&mut self, question: &str, spike_idx: Option<usize>, label: &str) {
-        let cur_sum = self.session_mgr.current_summary();
-        let mins: Vec<CompactMinute> = self
-            .session_mgr
-            .s
-            .minutes
-            .iter()
-            .rev()
-            .take(180)
-            .rev()
-            .map(compact_minute)
-            .collect();
-        let spikes: Vec<&Spike> = self.session_mgr.s.spikes.iter().rev().take(25).collect();
-        let asked_spike = spike_idx.and_then(|i| self.session_mgr.s.spikes.get(i));
+        let (cur_sum, mins, spikes, asked_spike) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_sum = mgr.current_summary();
+            let mins: Vec<CompactMinute> = mgr
+                .s
+                .minutes
+                .iter()
+                .rev()
+                .take(180)
+                .rev()
+                .map(compact_minute)
+                .collect();
+            let spikes: Vec<Spike> = mgr.s.spikes.iter().rev().take(25).cloned().collect();
+            let asked_spike = spike_idx.and_then(|i| mgr.s.spikes.get(i).cloned());
+            (cur_sum, mins, spikes, asked_spike)
+        };
 
         let ctx_val = serde_json::json!({
             "now": {

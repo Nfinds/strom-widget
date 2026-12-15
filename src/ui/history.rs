@@ -286,14 +286,17 @@ impl StromWidgetApp {
         }
 
         // Rebuild cached PeriodView only when inputs actually changed.
+        let daybook_gen = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.days.generation()
+        };
         let cache_key = HistCacheKey {
             period: self.hist_period,
-            daybook_gen: self.session_mgr.days.generation(),
+            daybook_gen,
             lang: self.settings.lang.clone(),
             currency: self.settings.currency.clone(),
             price_ct_x100: (self.settings.price_ct * 100.0).round() as i64,
-            is_light: pal.is_light,
-            is_brand: crate::theme::is_brand(),
+            theme: self.settings.theme.clone(),
             today,
             hour: if self.hist_period == HistPeriod::Day {
                 now_h
@@ -334,7 +337,8 @@ impl StromWidgetApp {
     }
 
     fn build_period_view(&self, today: NaiveDate, now_h: usize, pal: &ThemePalette) -> PeriodView {
-        let book = &self.session_mgr.days;
+        let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+        let book = &mgr.days;
         let empty = DayStats::default();
         match self.hist_period {
             HistPeriod::Day => {
@@ -581,8 +585,13 @@ impl StromWidgetApp {
             return;
         }
         let budget_ct = self.settings.monthly_budget * 100.0;
-        let spent = self.session_mgr.days.total(month_start(today), today).cost;
-        let projection = daybook::month_projection(&self.session_mgr.days, today);
+        let (spent, projection) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                mgr.days.total(month_start(today), today).cost,
+                daybook::month_projection(&mgr.days, today),
+            )
+        };
         let share = (spent / budget_ct) as f32;
         let proj_share = (projection / budget_ct) as f32;
         let peak_share = share.max(proj_share);
@@ -675,18 +684,27 @@ impl StromWidgetApp {
 
     /// Cached 28x24 weekday-hour heatmap (recomputed only when DayBook generation or date changes).
     fn render_heatmap(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, today: NaiveDate) {
-        let key = (self.session_mgr.days.generation(), today);
+        let mgr_arc = std::sync::Arc::clone(&self.session_mgr);
+        let daybook_gen = mgr_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .days
+            .generation();
+        let key = (daybook_gen, today);
         if self.heatmap_cache_key != Some(key) || self.heatmap_cache.is_none() {
             let mut sums = [[0.0_f64; 24]; 7];
             let mut counts = [0u32; 7];
-            for (day, s) in self.session_mgr.days.range(today - Days::days(27), today) {
-                if s.on_s <= 0.0 {
-                    continue;
-                }
-                let wd = day.weekday().num_days_from_monday() as usize;
-                counts[wd] += 1;
-                for (sum, wh) in sums[wd].iter_mut().zip(s.hours.iter()) {
-                    *sum += wh;
+            {
+                let mgr = mgr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                for (day, s) in mgr.days.range(today - Days::days(27), today) {
+                    if s.on_s <= 0.0 {
+                        continue;
+                    }
+                    let wd = day.weekday().num_days_from_monday() as usize;
+                    counts[wd] += 1;
+                    for (sum, wh) in sums[wd].iter_mut().zip(s.hours.iter()) {
+                        *sum += wh;
+                    }
                 }
             }
             if counts.iter().all(|c| *c == 0) {
@@ -724,7 +742,10 @@ impl StromWidgetApp {
     }
 
     fn render_session_list(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let total = self.session_mgr.session_count();
+        let total = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.session_count()
+        };
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr!("Sessions ({})", "Sessions ({})", total))
@@ -941,7 +962,8 @@ impl StromWidgetApp {
                 .on_hover_cursor(CursorIcon::PointingHand);
             if more.clicked() {
                 self.sessions_shown += 20;
-                self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
+                let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                self.sessions_cache = mgr.list_sessions(self.sessions_shown);
             }
         }
 
@@ -952,33 +974,37 @@ impl StromWidgetApp {
 
     /// Exports all recorded days as RFC 4180 CSV (semicolon in DE, comma in EN, UTF-8 BOM).
     fn export_csv(&self) -> Result<PathBuf, String> {
-        let out = build_csv_export(
-            &self.session_mgr.days,
-            self.settings.currency.as_str(),
-            i18n::is_en(),
-        );
+        let out = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            build_csv_export(&mgr.days, self.settings.currency.as_str(), i18n::is_en())
+        };
         let dir = export_directory()?;
         let stamp = daybook::today().format("%Y-%m-%d");
         let path = dir.join(format!("strom-widget-history-{}.csv", stamp));
         // UTF-8 BOM ensures Excel decodes German umlauts cleanly.
         let bytes = format!("\u{feff}{}", out);
-        crate::storage::atomic_write_bytes(&path, bytes.as_bytes()).map_err(|e| e.to_string())?;
+        crate::storage::atomic_write_bytes_no_backup(&path, bytes.as_bytes())
+            .map_err(|e| e.to_string())?;
         Ok(path)
     }
 
     /// Exports daily history and completed sessions as formatted JSON.
     fn export_json(&self) -> Result<PathBuf, String> {
-        let sessions = self.session_mgr.list_sessions(usize::MAX);
-        let payload = build_json_export(
-            &self.session_mgr.days,
-            &sessions,
-            &self.settings.currency,
-            self.settings.price_ct,
-        );
+        let payload = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let sessions = mgr.list_sessions(usize::MAX);
+            build_json_export(
+                &mgr.days,
+                &sessions,
+                &self.settings.currency,
+                self.settings.price_ct,
+            )
+        };
         let dir = export_directory()?;
         let stamp = daybook::today().format("%Y-%m-%d");
         let path = dir.join(format!("strom-widget-history-{}.json", stamp));
-        crate::storage::atomic_write_json_pretty(&path, &payload).map_err(|e| e.to_string())?;
+        crate::storage::atomic_write_json_pretty_no_backup(&path, &payload)
+            .map_err(|e| e.to_string())?;
         Ok(path)
     }
 }

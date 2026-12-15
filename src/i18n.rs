@@ -71,13 +71,16 @@ pub fn cent_unit() -> &'static str {
     }
 }
 
-/// A money amount given in cents, e.g. "1,23 \u{20ac}" or "$1.23".
+/// A money amount given in cents, e.g. "1,23 \u{20ac}", "-1,23 \u{20ac}", "$1.23", or "-$1.23".
 pub fn money(ct: f64) -> String {
-    let v = format!("{:.2}", ct / 100.0).replace('.', dec());
+    let ct = if ct.is_finite() { ct } else { 0.0 };
+    let neg = ct < 0.0 && (ct / 100.0).abs() >= 0.005;
+    let sign = if neg { "-" } else { "" };
+    let v = format!("{:.2}", ct.abs() / 100.0).replace('.', dec());
     if is_usd() {
-        format!("${}", v)
+        format!("{sign}${v}")
     } else {
-        format!("{} \u{20ac}", v)
+        format!("{sign}{v} \u{20ac}")
     }
 }
 
@@ -87,7 +90,8 @@ pub fn system_default_currency() -> &'static str {
     let mut buf = [0u16; 85];
     let n = unsafe { GetUserDefaultLocaleName(&mut buf) };
     if n > 0 {
-        let name = String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]).to_uppercase();
+        let len = (n.max(0) as usize).min(buf.len()).saturating_sub(1);
+        let name = String::from_utf16_lossy(&buf[..len]).to_uppercase();
         if name.ends_with("-US") {
             return "USD";
         }
@@ -121,6 +125,7 @@ mod tests {
         assert_eq!(dec(), ",");
         assert_eq!(cent_unit(), "ct");
         assert_eq!(money(123.0), "1,23 \u{20ac}");
+        assert_eq!(money(-123.0), "-1,23 \u{20ac}");
 
         set_en(true);
         set_usd(true);
@@ -128,6 +133,7 @@ mod tests {
         assert_eq!(dec(), ".");
         assert_eq!(cent_unit(), "\u{00a2}");
         assert_eq!(money(123.0), "$1.23");
+        assert_eq!(money(-123.0), "-$1.23");
 
         set_en(true);
         set_usd(false);

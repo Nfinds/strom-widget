@@ -15,14 +15,23 @@ pub(crate) fn format_de_price(v: f64) -> String {
 
 /// Small amounts in cents ("7,0 ct" / "7.0\u{00a2}"), from one euro/dollar on as money.
 pub(crate) fn fmt_money_ct(ct: f64) -> String {
-    if ct >= 100.0 {
+    let ct = if ct.is_finite() { ct } else { 0.0 };
+    let abs = ct.abs();
+    if abs >= 100.0 {
         return i18n::money(ct);
     }
-    let num = if ct < 1.0 { format!("{:.2}", ct) } else { format!("{:.1}", ct) }.replace('.', crate::i18n::dec());
-    if i18n::is_usd() {
-        format!("{}\u{00a2}", num)
+    let neg = ct < 0.0 && abs >= 0.005;
+    let sign = if neg { "-" } else { "" };
+    let num = if abs < 1.0 {
+        format!("{:.2}", abs)
     } else {
-        format!("{} ct", num)
+        format!("{:.1}", abs)
+    }
+    .replace('.', crate::i18n::dec());
+    if i18n::is_usd() {
+        format!("{sign}{num}\u{00a2}")
+    } else {
+        format!("{sign}{num} ct")
     }
 }
 
@@ -149,6 +158,8 @@ mod tests {
         assert_eq!(fmt_money_ct(0.45), "0,45 ct");
         assert_eq!(fmt_money_ct(7.3), "7,3 ct");
         assert_eq!(fmt_money_ct(150.0), "1,50 \u{20ac}");
+        assert_eq!(fmt_money_ct(-150.0), "-1,50 \u{20ac}");
+        assert_eq!(fmt_money_ct(-7.3), "-7,3 ct");
         assert_eq!(fmt_euro(245.0), "2,45 \u{20ac}");
         assert_eq!(fmt_dec(12.34, 1), "12,3");
 
@@ -158,6 +169,8 @@ mod tests {
         assert_eq!(fmt_money_ct(0.45), "0.45\u{00a2}");
         assert_eq!(fmt_money_ct(7.3), "7.3\u{00a2}");
         assert_eq!(fmt_money_ct(150.0), "$1.50");
+        assert_eq!(fmt_money_ct(-150.0), "-$1.50");
+        assert_eq!(fmt_money_ct(-7.3), "-7.3\u{00a2}");
         assert_eq!(fmt_euro(245.0), "$2.45");
         assert_eq!(fmt_dec(12.34, 2), "12.34");
 

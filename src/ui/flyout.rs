@@ -86,6 +86,9 @@ impl StromWidgetApp {
                 ui.add_space(12.0);
 
                 let mut bottom_reserve = FOOTER_H;
+                if claude_active || self.claude_bar_open {
+                    bottom_reserve += 8.0;
+                }
                 if self.claude_bar_open {
                     bottom_reserve += CLAUDE_BAR_H;
                 }
@@ -112,7 +115,20 @@ impl StromWidgetApp {
                         ActiveTab::Summary => self.render_tab_summary(ui, pal),
                     });
 
-                ui.add_space(6.0);
+                if claude_active || self.claude_bar_open {
+                    let sep_w = ui.available_width();
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(sep_w, 8.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(sep_rect.left() - 14.0, sep_rect.center().y),
+                            Pos2::new(sep_rect.right() + 14.0, sep_rect.center().y),
+                        ],
+                        Stroke::new(1.0_f32, pal.rule),
+                    );
+                } else {
+                    ui.add_space(6.0);
+                }
                 if claude_active {
                     self.render_claude_answer_box(ui, ctx, pal);
                 }
@@ -155,14 +171,18 @@ impl StromWidgetApp {
             Pos2::new(bar.left() + 26.0, bar.top()),
             Pos2::new((pin_rect.left() - 6.0).max(bar.left() + 40.0), bar.bottom()),
         );
+        let (sess_cost, sess_dur) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            (mgr.s.cost, mgr.dur_s())
+        };
         ui.painter().with_clip_rect(title_clip).text(
             Pos2::new(bar.left() + 26.0, cy),
             egui::Align2::LEFT_CENTER,
             tr!(
                 "Live \u{00b7} Session {} \u{00b7} {}",
                 "Live \u{00b7} Session {} \u{00b7} {}",
-                fmt_euro(self.session_mgr.s.cost),
-                fmt_dur(self.session_mgr.dur_s())
+                fmt_euro(sess_cost),
+                fmt_dur(sess_dur)
             ),
             FontId::monospace(TYPE_SM),
             pal.ink_muted,
@@ -299,7 +319,10 @@ impl StromWidgetApp {
             Stroke::new(1.0_f32, pal.rule),
         );
 
-        let unseen = self.session_mgr.unseen();
+        let unseen = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.unseen()
+        };
         let port_count = self.sys_view.all_ports.len();
         let mut tabs: Vec<(ActiveTab, &str, Option<usize>, &str)> = vec![
             (
@@ -539,8 +562,7 @@ impl StromWidgetApp {
             },
         );
         if quit_resp.clicked() {
-            self.flush_settings_if_dirty(true);
-            self.session_mgr.end_on_quit();
+            self.shutdown_cleanly();
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
         }
     }

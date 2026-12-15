@@ -368,6 +368,7 @@ pub fn apply_egui_visuals(ctx: &egui::Context, pal: &ThemePalette) {
     v.faint_bg_color = pal.card;
     v.selection.bg_fill = pal.action.gamma_multiply(if pal.is_light { 0.22 } else { 0.28 });
     v.selection.stroke = Stroke::new(1.0_f32, pal.action);
+    v.slider_trailing_fill = true;
 
     v.widgets.noninteractive.bg_fill = pal.card;
     v.widgets.noninteractive.weak_bg_fill = pal.card;

@@ -29,7 +29,7 @@ Run the full local verification suite before opening a PR (CI enforces all four 
 cargo build --locked
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo deny check licenses
+cargo deny --locked check licenses
 ```
 
 - **Unit tests (`cargo test --locked`):** 85+ deterministic unit tests covering atomic `.bak`
@@ -44,7 +44,7 @@ cargo deny check licenses
 - **Zero-warning hygiene:** Zero crate-level lint suppressions; `cargo clippy --all-targets --locked -- -D warnings` must pass with 0 warnings.
 - **Permissive license policy (`deny.toml` & `THIRD_PARTY_NOTICES.md`):** `deny.toml` enforces a
   strict permissive-only SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `0BSD`, `ISC`,
-  `Zlib`, `Unlicense`, `CC0-1.0`, `BSL-1.0`, `Unicode-3.0`) and rejects `OFL-1.1`, `UFL-1.0`,
+  `Zlib`, `Unlicense`, `BSL-1.0`, `Unicode-3.0`) and rejects `OFL-1.1`, `UFL-1.0`,
   `MPL-2.0`, `GPL-*`, `LGPL-*`, and non-OSI licenses. `THIRD_PARTY_NOTICES.md` documents every
   compiled Windows dependency and is published with every release.
 
@@ -100,6 +100,7 @@ The icon is [`assets/icon.svg`](../assets/icon.svg); sizes of 32 px and below in
 | `src/endsession.rs` | Hidden top-level Win32 watcher for `WM_ENDSESSION`, sleep, and `GUID_CONSOLE_DISPLAY_STATE` DPMS notifications |
 | `src/taskbar.rs` | Event-driven z-order guardian, PID-verified HWND lookup, per-monitor HiDPI & work-area clamping, and `QueryDisplayConfig` active display detection |
 | `src/theme.rs` | Design-DNA `brand` & `brand_light` palettes, EU energy label A–G, WCAG 2.1 AA contrast math, `egui::Visuals` sync, and vector icons |
+| `src/ui/mod.rs` | UI module wiring and shared rendering helpers |
 | `src/ui/strip.rs` | Clipped tabular collapsed strip for taskbar or desktop corners |
 | `src/ui/flyout.rs`, `chart.rs`, `bars.rs` | Expanded panel shell, interactive power chart, decimal/binary bar charts, and weekday × hour heatmap |
 | `src/ui/live.rs`, `history.rs`, `net.rs`, `system.rs` | Now, History (CSV/JSON export), Network, and System & Ports tabs |
@@ -120,5 +121,5 @@ git tag v2.3.0
 git push origin v2.3.0
 ```
 
-GitHub Actions checks that the tag matches `Cargo.toml`, builds the exe with `build-release.ps1`,
+GitHub Actions checks that the tag matches `Cargo.toml`, runs `cargo test --locked` and `cargo deny --locked check licenses`, builds the exe with `build-release.ps1`,
 and publishes `Strom-Widget.exe`, `SHA256SUMS.txt`, and `THIRD_PARTY_NOTICES.md`.

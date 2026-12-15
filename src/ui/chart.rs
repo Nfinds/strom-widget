@@ -125,14 +125,14 @@ impl StromWidgetApp {
         pal: &ThemePalette,
     ) {
         let now = now_ms();
-        let (pts, from, to, spikes): (Vec<ChartPoint>, u64, u64, &[Spike]) =
+        let (pts, from, to, spikes): (Vec<ChartPoint>, u64, u64, Vec<Spike>) =
             if let Some(ref fz) = self.frozen_chart {
-                (fz.points.clone(), fz.from, fz.to, &fz.spikes)
-            } else if self.chart_range_s == 0 {
-                let p: Vec<ChartPoint> =
-                    if self.session_mgr.s.minutes.len() * 30 > self.session_mgr.live.len() {
-                        self.session_mgr
-                            .s
+                (fz.points.clone(), fz.from, fz.to, fz.spikes.clone())
+            } else {
+                let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                if self.chart_range_s == 0 {
+                    let p: Vec<ChartPoint> = if mgr.s.minutes.len() * 30 > mgr.live.len() {
+                        mgr.s
                             .minutes
                             .iter()
                             .map(|m| {
@@ -146,8 +146,7 @@ impl StromWidgetApp {
                             })
                             .collect()
                     } else {
-                        self.session_mgr
-                            .live
+                        mgr.live
                             .iter()
                             .map(|s| ChartPoint {
                                 t: s.t,
@@ -157,22 +156,22 @@ impl StromWidgetApp {
                             })
                             .collect()
                     };
-                (p, self.session_mgr.s.start, now, &self.session_mgr.s.spikes)
-            } else {
-                let from_t = now.saturating_sub(self.chart_range_s * 1000);
-                let p: Vec<ChartPoint> = self
-                    .session_mgr
-                    .live
-                    .iter()
-                    .filter(|s| s.t >= from_t)
-                    .map(|s| ChartPoint {
-                        t: s.t,
-                        w: s.w,
-                        cpu: Some(s.cpu),
-                        gpu: Some(s.gpu),
-                    })
-                    .collect();
-                (p, from_t, now, &self.session_mgr.s.spikes)
+                    (p, mgr.s.start, now, mgr.s.spikes.clone())
+                } else {
+                    let from_t = now.saturating_sub(self.chart_range_s * 1000);
+                    let p: Vec<ChartPoint> = mgr
+                        .live
+                        .iter()
+                        .filter(|s| s.t >= from_t)
+                        .map(|s| ChartPoint {
+                            t: s.t,
+                            w: s.w,
+                            cpu: Some(s.cpu),
+                            gpu: Some(s.gpu),
+                        })
+                        .collect();
+                    (p, from_t, now, mgr.s.spikes.clone())
+                }
             };
 
         let gutter = 34.0;
@@ -245,7 +244,7 @@ impl StromWidgetApp {
         );
 
         // Distinct high-contrast spike overlay (never blends into emerald brand fill).
-        for sp in spikes {
+        for sp in &spikes {
             if sp.end < from || sp.start > to {
                 continue;
             }
@@ -403,7 +402,9 @@ impl StromWidgetApp {
         if let Some((pi, pbk)) = peak_bucket {
             if pbk.w > 1.0 {
                 let px = plot_rect.left() + (pi as f32 + 0.5) * COL_W;
-                let py = y_of(pbk.w).clamp(plot_rect.top() + 2.0, plot_rect.bottom() - 2.0);
+                let py_min = plot_rect.top() + 2.0;
+                let py_max = (plot_rect.bottom() - 2.0).max(py_min);
+                let py = y_of(pbk.w).clamp(py_min, py_max);
                 let peak_col = if is_brand() {
                     pal.warn
                 } else {
@@ -418,7 +419,8 @@ impl StromWidgetApp {
                         pal.ink,
                     );
                     let ps = pill_g.size() + Vec2::new(8.0, 3.0);
-                    let bx = (px - ps.x * 0.5).clamp(plot_rect.left(), plot_rect.right() - ps.x);
+                    let bx = (px - ps.x * 0.5)
+                        .clamp(plot_rect.left(), (plot_rect.right() - ps.x).max(plot_rect.left()));
                     let by = if py - ps.y - 5.0 >= rect.top() {
                         py - ps.y - 5.0
                     } else {
@@ -441,7 +443,9 @@ impl StromWidgetApp {
             return;
         };
         let x = plot_rect.left() + (i as f32 + 0.5) * COL_W;
-        let y = y_of(bk.w).clamp(plot_rect.top() + 2.0, plot_rect.bottom() - 2.0);
+        let y_min = plot_rect.top() + 2.0;
+        let y_max = (plot_rect.bottom() - 2.0).max(y_min);
+        let y = y_of(bk.w).clamp(y_min, y_max);
         painter.line_segment(
             [Pos2::new(x, plot_rect.top()), Pos2::new(x, plot_rect.bottom())],
             Stroke::new(1.0_f32, pal.ink_muted.gamma_multiply(0.65)),

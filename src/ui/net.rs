@@ -72,8 +72,6 @@ impl StromWidgetApp {
 
         // 2. Volume per day (binary base-2 axis).
         let today = daybook::today();
-        let book = &self.session_mgr.days;
-        let empty = DayStats::default();
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         ui.painter().text(
             Pos2::new(row.left(), row.center().y),
@@ -102,11 +100,51 @@ impl StromWidgetApp {
             let f = today - Days::days(6);
             (f, f - Days::days(7), f - Days::days(1))
         };
-        let counted_from = book.first_net_day(from, today).unwrap_or(from);
-        let span = (today - counted_from).num_days() as f64 + 1.0;
-        let cur = book.total(from, today);
-        let prev = book.total(prev_from, prev_to);
-        let t_day = book.day(today).unwrap_or(&empty);
+        let to = if self.net_month {
+            month_start(today) + Days::days(days_in_month(today) as i64 - 1)
+        } else {
+            today
+        };
+        let (span, cur, prev, t_day, bars, busiest) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let book = &mgr.days;
+            let empty = DayStats::default();
+            let counted_from = book.first_net_day(from, today).unwrap_or(from);
+            let span = (today - counted_from).num_days() as f64 + 1.0;
+            let cur = book.total(from, today);
+            let prev = book.total(prev_from, prev_to);
+            let t_day = book.day(today).cloned().unwrap_or(empty.clone());
+            let n = (to - from).num_days() + 1;
+            let bars: Vec<Bar> = (0..n)
+                .map(|i| {
+                    let day = from + Days::days(i);
+                    let s = book.day(day).unwrap_or(&empty);
+                    let label = if self.net_month {
+                        if day.day() == 1 || day.day().is_multiple_of(5) {
+                            day.day().to_string()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        fmt_short_date(day)
+                    };
+                    Bar {
+                        value: s.rx + s.tx,
+                        label,
+                        tip: format!(
+                            "{} \u{00b7} \u{2193} {} \u{00b7} \u{2191} {}",
+                            fmt_short_date(day),
+                            fmt_volume(s.rx),
+                            fmt_volume(s.tx)
+                        ),
+                        current: day == today,
+                        future: day > today,
+                    }
+                })
+                .collect();
+            let busiest = book.busiest_net_day(from, today);
+            (span, cur, prev, t_day, bars, busiest)
+        };
         let cur_vol = cur.rx + cur.tx;
         let prev_vol = prev.rx + prev.tx;
         let (vs_txt, vs_col) = if prev_vol > 0.0 {
@@ -164,40 +202,6 @@ impl StromWidgetApp {
             );
         });
         ui.add_space(12.0);
-
-        let to = if self.net_month {
-            month_start(today) + Days::days(days_in_month(today) as i64 - 1)
-        } else {
-            today
-        };
-        let n = (to - from).num_days() + 1;
-        let bars: Vec<Bar> = (0..n)
-            .map(|i| {
-                let day = from + Days::days(i);
-                let s = book.day(day).unwrap_or(&empty);
-                let label = if self.net_month {
-                    if day.day() == 1 || day.day().is_multiple_of(5) {
-                        day.day().to_string()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    fmt_short_date(day)
-                };
-                Bar {
-                    value: s.rx + s.tx,
-                    label,
-                    tip: format!(
-                        "{} \u{00b7} \u{2193} {} \u{00b7} \u{2191} {}",
-                        fmt_short_date(day),
-                        fmt_volume(s.rx),
-                        fmt_volume(s.tx)
-                    ),
-                    current: day == today,
-                    future: day > today,
-                }
-            })
-            .collect();
         bar_chart_binary(
             ui,
             pal,
@@ -235,7 +239,7 @@ impl StromWidgetApp {
                 &fmt_rate(cur.peak_rx),
             );
         }
-        if let Some((day, vol)) = book.busiest_net_day(from, today) {
+        if let Some((day, vol)) = busiest {
             any = true;
             self.record_row(
                 ui,
@@ -321,18 +325,19 @@ impl StromWidgetApp {
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
         let painter = ui.painter();
         let plot = Rect::from_min_max(
-            Pos2::new(rect.left() + 50.0, rect.top() + 6.0),
+            Pos2::new(rect.left() + 58.0, rect.top() + 8.0),
             Pos2::new(rect.right(), rect.bottom() - 15.0),
         );
         let now = now_ms();
         let from = now.saturating_sub(15 * 60 * 1000);
-        let pts: Vec<(u64, f64, f64)> = self
-            .session_mgr
-            .live
-            .iter()
-            .filter(|s| s.t >= from)
-            .map(|s| (s.t, s.rx, s.tx))
-            .collect();
+        let pts: Vec<(u64, f64, f64)> = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.live
+                .iter()
+                .filter(|s| s.t >= from)
+                .map(|s| (s.t, s.rx, s.tx))
+                .collect()
+        };
         let peak = pts.iter().map(|p| p.1.max(p.2)).fold(0.0_f64, f64::max);
         // Binary base-2 ceiling, minimum 100 KiB/s so idle traffic stays calm at the bottom.
         let max = nice_binary_ceiling((peak * 1.1).max(102_400.0));
@@ -344,8 +349,8 @@ impl StromWidgetApp {
                 Stroke::new(1.0_f32, pal.rule),
             );
             painter.text(
-                Pos2::new(rect.left(), y),
-                egui::Align2::LEFT_CENTER,
+                Pos2::new(plot.left() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
                 if f == 0.0 {
                     "0".to_string()
                 } else {

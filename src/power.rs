@@ -13,8 +13,7 @@ pub struct MonitorConfig {
     pub w: f64,
 }
 
-#[allow(dead_code)] // preserved for settings.json round-trip compatibility
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SavedBounds {
     pub x: i32,
     pub y: i32,
@@ -50,15 +49,10 @@ pub struct Settings {
     pub lang: String, // "de" | "en"
     #[serde(default = "default_currency")]
     pub currency: String, // "EUR" | "USD"
-    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<SavedBounds>,
-    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u64>,
-    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_summary_id: Option<String>,
     #[serde(default = "default_taskbar_offset")]
     pub taskbar_offset_x: i32,
     /// Which taskbar the strip docks into: "secondary" (second screen) or "primary".
@@ -153,7 +147,6 @@ impl Default for Settings {
             currency: default_currency(),
             bounds: None,
             display_id: None,
-            pending_summary_id: None,
             taskbar_offset_x: 0,
             taskbar_display: default_taskbar_display(),
             auto_probe_web_uis: false,
@@ -298,8 +291,19 @@ impl Settings {
                 if let Some(v) = obj.get("taskbarDisplay").and_then(|x| x.as_str()) {
                     s.taskbar_display = if v == "secondary" { "secondary" } else { "primary" }.to_string();
                 }
-                if let Some(v) = obj.get("pendingSummaryId").and_then(|x| x.as_str()) {
-                    s.pending_summary_id = Some(v.to_string());
+                if let Some(b) = obj.get("bounds").and_then(|x| x.as_object()) {
+                    if let (Some(x), Some(y)) = (
+                        b.get("x").and_then(|v| v.as_i64()),
+                        b.get("y").and_then(|v| v.as_i64()),
+                    ) {
+                        s.bounds = Some(SavedBounds {
+                            x: x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                            y: y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        });
+                    }
+                }
+                if let Some(v) = obj.get("displayId").and_then(|x| x.as_u64()) {
+                    s.display_id = Some(v);
                 }
                 if let Some(v) = obj.get("autoProbeWebUis").and_then(|x| x.as_bool()) {
                     s.auto_probe_web_uis = v;
@@ -745,8 +749,6 @@ pub fn compute_with_monitor_factor(
     };
     let effective_gpu_source = if gpu_meas.is_some() && use_meas {
         GpuSource::Nvml
-    } else if raw.gpu_source != GpuSource::IdleOnly {
-        raw.gpu_source
     } else if raw.gpu_util.is_some() {
         GpuSource::PdhEstimated
     } else {
@@ -775,9 +777,8 @@ pub fn compute_with_monitor_factor(
         util,
         gpu_util: raw.gpu_util,
         gpu_temp: raw.gpu_temp,
-        rapl: (raw.rapl_available || effective_cpu_source != CpuSource::Estimated)
-            && cpu_meas.is_some(),
-        nv: (raw.nv_available || raw.gpu_source == GpuSource::Nvml) && gpu_meas.is_some(),
+        rapl: effective_cpu_source != CpuSource::Estimated,
+        nv: effective_gpu_source == GpuSource::Nvml,
         cpu_source: effective_cpu_source,
         gpu_source: effective_gpu_source,
         battery: raw.battery,
@@ -1093,6 +1094,31 @@ mod tests {
         assert_eq!(r_idle.gpu_source, GpuSource::IdleOnly);
         assert!(!r_idle.nv);
         assert!((r_idle.parts.gpu.w - 25.0).abs() < 1e-6);
+
+        // 4. Estimated mode on an NVIDIA rig MUST NOT claim GpuSource::Nvml (Measured)
+        let mut s_est = s.clone();
+        s_est.mode = "estimated".to_string();
+        let r_est = compute(&nvml_raw, &s_est, false);
+        assert_eq!(r_est.gpu_source, GpuSource::PdhEstimated);
+        assert!(!r_est.nv);
+        assert_eq!(r_est.parts.gpu.src, "gesch.");
+
+        // 5. NVML reporting util/temp without power_usage() MUST NOT claim GpuSource::Nvml
+        let powerless_nvml = RawSensorSample {
+            cpu_w: Some(45.0),
+            rapl_available: true,
+            cpu_source: CpuSource::RaplPackage,
+            gpu_w: None,
+            gpu_util: Some(50.0),
+            gpu_temp: Some(55.0),
+            nv_available: true,
+            gpu_source: GpuSource::Nvml,
+            ..Default::default()
+        };
+        let r_powerless = compute(&powerless_nvml, &s, false);
+        assert_eq!(r_powerless.gpu_source, GpuSource::PdhEstimated);
+        assert!(!r_powerless.nv);
+        assert_eq!(r_powerless.parts.gpu.src, "gesch.");
     }
 
     #[test]
@@ -1159,6 +1185,44 @@ mod tests {
         assert_eq!(parsed.design_v, 0);
         assert!(parsed.bounds.is_none());
         assert!(parsed.display_id.is_none());
-        assert!(parsed.pending_summary_id.is_none());
+    }
+
+    #[test]
+    fn settings_preserves_bounds_display_id_and_survives_two_launches_after_corrupt_primary() {
+        let dir = std::env::temp_dir().join(format!("sw-settings-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let initial = Settings {
+            price_ct: 41.5,
+            bounds: Some(SavedBounds { x: 120, y: 240 }),
+            display_id: Some(987654321),
+            ..Default::default()
+        };
+        initial.save_to(&dir);
+        initial.save_to(&dir); // populate settings.json.bak
+
+        // Corrupt primary in place.
+        std::fs::write(dir.join("settings.json"), b"{corrupt").unwrap();
+
+        // Launch 1 recovers from .bak and restores primary.
+        let s1 = Settings::load_from(&dir);
+        assert!((s1.price_ct - 41.5).abs() < 1e-6);
+        assert_eq!(s1.bounds, Some(SavedBounds { x: 120, y: 240 }));
+        assert_eq!(s1.display_id, Some(987654321));
+
+        // Launch 2 without any user edit must still recover settings (no silent reset!).
+        let s2 = Settings::load_from(&dir);
+        assert!((s2.price_ct - 41.5).abs() < 1e-6);
+        assert_eq!(s2.bounds, Some(SavedBounds { x: 120, y: 240 }));
+        assert_eq!(s2.display_id, Some(987654321));
+
+        // Explicit round-trip save preserves bounds & displayId.
+        s2.save_to(&dir);
+        let s3 = Settings::load_from(&dir);
+        assert_eq!(s3.bounds, Some(SavedBounds { x: 120, y: 240 }));
+        assert_eq!(s3.display_id, Some(987654321));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

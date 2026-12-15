@@ -84,10 +84,10 @@ fn move_file_replace_with_retry(src: &Path, dst: &Path, write_through: bool) -> 
 
 /// Atomically and durably writes `bytes` to `path`:
 /// 1. Write to `<path>.tmp.<pid>.<seq>`, `sync_all()`, and close handle.
-/// 2. Best-effort copy existing non-empty `path` to `<path>.bak`.
+/// 2. If `create_backup`, best-effort copy existing non-empty `path` to `<path>.bak`.
 /// 3. Atomically replace `path` via `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`)
 ///    with retry backoff.
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], create_backup: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -106,7 +106,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     }
 
-    if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+    if create_backup && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
         let bak = backup_path(path);
         let _ = fs::copy(path, &bak);
     }
@@ -116,6 +116,18 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Atomically and durably writes `bytes` to `path`, updating `<path>.bak` when replacing an
+/// existing non-empty file.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_bytes_inner(path, bytes, true)
+}
+
+/// Atomically and durably writes `bytes` to `path` without creating a `<path>.bak` sibling
+/// (used for user-facing CSV/JSON exports in `Downloads`).
+pub fn atomic_write_bytes_no_backup(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_bytes_inner(path, bytes, false)
 }
 
 /// Atomically writes compact JSON to `path`.
@@ -130,6 +142,13 @@ pub fn atomic_write_json_pretty<T: Serialize>(path: &Path, value: &T) -> io::Res
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
     atomic_write_bytes(path, &bytes)
+}
+
+/// Atomically writes pretty-printed JSON to `path` without creating a `.bak` sibling.
+pub fn atomic_write_json_pretty_no_backup<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    atomic_write_bytes_no_backup(path, &bytes)
 }
 
 fn read_string_with_retry(path: &Path) -> io::Result<String> {
@@ -152,7 +171,8 @@ fn read_string_with_retry(path: &Path) -> io::Result<String> {
 /// Reads and deserializes JSON from `path` with `.bak` fallback:
 /// - `NotFound` -> `Ok(None)` (fresh state, file has not been created yet).
 /// - Read or parse failure -> attempts `<path>.bak`; if `.bak` succeeds after a parse error,
-///   quarantines the corrupt primary to `<path>.corrupt` and returns `Ok(Some(bak_value))`.
+///   quarantines the corrupt primary to `<path>.corrupt`, immediately restores `path` atomically
+///   from the verified `.bak` payload (without overwriting `.bak`), and returns `Ok(Some(bak_value))`.
 /// - Returns `Err` only when `path` exists (or cannot be accessed) and neither `path` nor `.bak`
 ///   can be read and parsed — so callers never silently wipe history on transient locks or corruption.
 pub fn read_json_with_fallback<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -172,8 +192,25 @@ pub fn read_json_with_fallback<T: DeserializeOwned>(path: &Path) -> io::Result<O
             Err(parse_err) => {
                 if let Ok(bak_raw) = read_string_with_retry(&bak) {
                     if let Ok(val) = serde_json::from_str::<T>(&bak_raw) {
+                        // Stage & fsync the restored bytes BEFORE quarantining the corrupt primary
+                        // so `path` is restored immediately and never left missing for a 2nd launch.
+                        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let tmp =
+                            append_suffix(path, &format!(".tmp.{}.{}", std::process::id(), seq));
+                        let staged = File::create(&tmp).and_then(|mut f| {
+                            f.write_all(bak_raw.as_bytes())?;
+                            f.sync_all()
+                        });
                         let corrupt = corrupt_path(path);
                         let _ = move_file_replace_with_retry(path, &corrupt, false);
+                        if staged.is_ok() {
+                            if move_file_replace_with_retry(&tmp, path, true).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        } else {
+                            let _ = fs::remove_file(&tmp);
+                            let _ = atomic_write_bytes_no_backup(path, bak_raw.as_bytes());
+                        }
                         return Ok(Some(val));
                     }
                 }
@@ -335,6 +372,22 @@ mod tests {
             .expect("some");
         assert_eq!(recovered, good);
         assert!(corrupt_path(&path).exists());
+        assert!(path.exists(), "primary must be restored immediately after .bak recovery");
+        let second_launch: Sample = read_json_with_fallback(&path)
+            .expect("second launch after recovery must still read primary")
+            .expect("some");
+        assert_eq!(second_launch, good);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_backup_write_omits_bak_sibling_on_overwrite() {
+        let dir = temp_dir("no_backup");
+        let path = dir.join("export.csv");
+        atomic_write_bytes_no_backup(&path, b"a,b\n1,2\n").expect("write 1");
+        atomic_write_bytes_no_backup(&path, b"a,b\n3,4\n").expect("write 2");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a,b\n3,4\n");
+        assert!(!backup_path(&path).exists(), "export must not leave .bak litter");
         let _ = fs::remove_dir_all(&dir);
     }
 }

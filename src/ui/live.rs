@@ -17,6 +17,49 @@ use eframe::egui::{
 /// Gap between the segments of the stacked bar.
 const SEG_GAP: f32 = 2.0;
 
+/// Computes panic-free, overflow-clamped segment widths for the stacked breakdown bar.
+/// Never violates `f32::clamp(min <= max)` even under extreme skewed ratios or ultra-narrow bars.
+pub(crate) fn compute_breakdown_segment_widths(
+    weights: &[f64],
+    bar_w: f32,
+    gap: f32,
+) -> Vec<(usize, f32)> {
+    let visible: Vec<(usize, f64)> = weights
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.is_finite() && **w > 0.5)
+        .map(|(i, w)| (i, *w))
+        .collect();
+    if visible.is_empty() || !bar_w.is_finite() || bar_w <= 0.5 {
+        return Vec::new();
+    }
+    let total: f64 = visible.iter().map(|(_, w)| w.max(0.0)).sum::<f64>().max(1.0);
+    let gaps = gap * visible.len().saturating_sub(1) as f32;
+    let usable = (bar_w - gaps).max(1.0);
+    let mut out = Vec::with_capacity(visible.len());
+    let mut x = 0.0_f32;
+    for (pos, &(orig_idx, w)) in visible.iter().enumerate() {
+        let remaining = (bar_w - x).max(0.0);
+        if remaining <= 0.5 {
+            break;
+        }
+        let seg_w = if pos + 1 == visible.len() {
+            remaining
+        } else {
+            let min_w = 2.0_f32.min(remaining);
+            let raw = usable * (w / total) as f32;
+            if raw.is_finite() {
+                raw.clamp(min_w, remaining)
+            } else {
+                min_w
+            }
+        };
+        out.push((orig_idx, seg_w));
+        x += seg_w + gap;
+    }
+    out
+}
+
 pub(crate) fn psu_rating_label(rating: &str) -> &'static str {
     match normalize_psu_rating(rating) {
         "standard" => "80+ Standard",
@@ -182,7 +225,7 @@ impl StromWidgetApp {
                 (
                     Color32::from_rgb(0x1E, 0x29, 0x3B),
                     Color32::from_rgb(0x47, 0x55, 0x69),
-                    Color32::from_rgb(0x64, 0x74, 0x8B),
+                    Color32::from_rgb(0x63, 0x5B, 0x9E),
                     Color32::from_rgb(0x94, 0xA3, 0xB8),
                 )
             } else {
@@ -253,33 +296,22 @@ impl StromWidgetApp {
             ),
         );
 
-        let visible: Vec<&(&str, f64, bool, Color32)> =
-            parts.iter().filter(|p| p.1 > 0.5).collect();
-        let total: f64 = visible.iter().map(|p| p.1.max(0.0)).sum::<f64>().max(1.0);
+        let weights: [f64; 5] = [parts[0].1, parts[1].1, parts[2].1, parts[3].1, parts[4].1];
         let bar_w = ui.available_width();
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
-        let gaps = SEG_GAP * visible.len().saturating_sub(1) as f32;
-        let usable = (bar_w - gaps).max(1.0);
+        let seg_widths = compute_breakdown_segment_widths(&weights, bar_w, SEG_GAP);
 
-        // Compute widths and clamp final segment so bar never overflows `bar_rect.right()`.
+        // Render overflow-clamped segments safely without ever violating `f32::clamp` bounds.
         let mut x = bar_rect.left();
-        for (i, (name, w, measured, col)) in visible.iter().enumerate() {
-            let remaining = (bar_rect.right() - x).max(0.0);
-            if remaining <= 0.5 {
-                break;
-            }
-            let seg_w = if i + 1 == visible.len() {
-                remaining
-            } else {
-                (usable * (*w / total) as f32).clamp(2.0, remaining)
-            };
+        for (orig_idx, seg_w) in seg_widths {
+            let (name, w, measured, col) = parts[orig_idx];
             let seg = Rect::from_min_size(Pos2::new(x, bar_rect.top()), Vec2::new(seg_w, bar_rect.height()));
-            if brand && !*measured {
-                draw_hatched(ui.painter(), seg, pal.card, *col);
+            if brand && !measured {
+                draw_hatched(ui.painter(), seg, pal.card, col);
             } else {
-                ui.painter().rect_filled(seg, Rounding::same(2.5), *col);
+                ui.painter().rect_filled(seg, Rounding::same(2.5), col);
             }
-            ui.interact(seg, egui::Id::new(("seg", *name)), Sense::hover())
+            ui.interact(seg, egui::Id::new(("seg", name)), Sense::hover())
                 .on_hover_text(format!("{} {:.0} W", name, w));
             x += seg_w + SEG_GAP;
         }
@@ -370,39 +402,65 @@ impl StromWidgetApp {
 
     /// Cost, average, peak, and session Min / Avg / Max + CPU/GPU breakdown.
     fn render_session_facts(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let s = &self.session_mgr.s;
-        let dur_s = self.session_mgr.dur_s();
-        let (avg_txt, avg_sub) = if dur_s >= 60.0 {
-            let avg_w = s.wh / (dur_s / 3600.0);
+        let (
+            dur_s,
+            wh,
+            cost,
+            peak_w,
+            peak_t,
+            start,
+            min_w,
+            total_count,
+            total_stats_avg,
+            max_w,
+            cpu_count,
+            cpu_avg,
+            gpu_avg,
+        ) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let s = &mgr.s;
             (
+                mgr.dur_s(),
+                s.wh,
+                s.cost,
+                s.peak.w,
+                s.peak.t,
+                s.start,
+                mgr.total_stats.min.or(s.min_w),
+                mgr.total_stats.count,
+                mgr.total_stats.avg(),
+                mgr.total_stats.max.max(s.peak.w),
+                mgr.cpu_stats.count,
+                mgr.cpu_stats.avg(),
+                mgr.gpu_stats.avg(),
+            )
+        };
+
+        // Single canonical session average used by BOTH the "Average" KPI and the "Min · Avg · Max"
+        // summary line so the two figures in the same card always agree.
+        let canonical_avg_w = if dur_s >= 60.0 {
+            Some(wh / (dur_s / 3600.0))
+        } else if total_count > 0 {
+            Some(total_stats_avg)
+        } else if dur_s >= 5.0 {
+            Some(wh / (dur_s / 3600.0))
+        } else {
+            None
+        };
+        let (avg_txt, avg_sub) = match canonical_avg_w {
+            Some(avg_w) if dur_s >= 60.0 => (
                 format!("{:.0} W", avg_w),
                 tr!("Klasse {}", "Class {}", class_of(avg_w)),
-            )
-        } else if self.session_mgr.total_stats.count > 0 {
-            let avg_w = self.session_mgr.total_stats.avg();
-            (
+            ),
+            Some(avg_w) => (
                 format!("{:.0} W", avg_w),
                 t("laufend", "running").to_string(),
-            )
-        } else {
-            ("\u{2013}".to_string(), t("ab 1 min", "after 1 min").to_string())
+            ),
+            None => ("\u{2013}".to_string(), t("ab 1 min", "after 1 min").to_string()),
         };
-        let kwh = format!("{} kWh", fmt_dec(s.wh / 1000.0, 2));
-        let (cost, peak_w, peak_t) = (s.cost, s.peak.w, s.peak.t);
-        let start = s.start;
-
-        let min_w = self.session_mgr.total_stats.min.or(s.min_w);
-        let total_avg_w = if self.session_mgr.total_stats.count > 0 {
-            self.session_mgr.total_stats.avg()
-        } else if dur_s >= 5.0 {
-            s.wh / (dur_s / 3600.0)
-        } else {
-            0.0
-        };
-        let max_w = self.session_mgr.total_stats.max.max(peak_w);
-        let cpu_avg = self.session_mgr.cpu_stats.avg();
-        let gpu_avg = self.session_mgr.gpu_stats.avg();
-        let has_stats = self.session_mgr.total_stats.count > 0 || min_w.is_some();
+        let kwh = format!("{} kWh", fmt_dec(wh / 1000.0, 2));
+        let total_avg_w = canonical_avg_w.unwrap_or(0.0);
+        let has_stats = total_count > 0 || min_w.is_some();
 
         card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
             section_title(
@@ -436,7 +494,7 @@ impl StromWidgetApp {
                 let min_str = min_w
                     .map(|v| format!("{:.0}", v))
                     .unwrap_or_else(|| "\u{2013}".to_string());
-                let summary_line = if self.session_mgr.cpu_stats.count > 0 {
+                let summary_line = if cpu_count > 0 {
                     tr!(
                         "Min {} W \u{00b7} \u{00d8} {:.0} W \u{00b7} Max {:.0} W   |   CPU \u{00d8} {:.0} W \u{00b7} GPU \u{00d8} {:.0} W",
                         "Min {} W \u{00b7} Avg {:.0} W \u{00b7} Max {:.0} W   |   CPU avg {:.0} W \u{00b7} GPU avg {:.0} W",
@@ -466,7 +524,33 @@ impl StromWidgetApp {
 
     /// The latest spikes as short rows; a click opens the full spike list at that spike.
     fn render_spike_overview(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let total = self.session_mgr.s.spikes.len();
+        struct OverviewSpikeRow {
+            idx: usize,
+            seen: bool,
+            start: u64,
+            peak: f64,
+            cause: String,
+            extra_ct: f64,
+        }
+        let (total, overview_rows) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let total = mgr.s.spikes.len();
+            let rows: Vec<OverviewSpikeRow> = (0..total)
+                .rev()
+                .take(crate::ui::spikes::OVERVIEW_SPIKES)
+                .filter_map(|idx| {
+                    mgr.s.spikes.get(idx).map(|sp| OverviewSpikeRow {
+                        idx,
+                        seen: sp.seen,
+                        start: sp.start,
+                        peak: sp.peak,
+                        cause: sp.cause_line(),
+                        extra_ct: sp.extra_ct,
+                    })
+                })
+                .collect();
+            (total, rows)
+        };
         let note = if total == 0 {
             String::new()
         } else {
@@ -491,10 +575,15 @@ impl StromWidgetApp {
         }
 
         let mut open: Option<usize> = None;
-        for idx in self.overview_spikes() {
-            let Some(sp) = self.session_mgr.s.spikes.get(idx) else {
-                continue;
-            };
+        for row_item in overview_rows {
+            let OverviewSpikeRow {
+                idx,
+                seen,
+                start: sp_start,
+                peak: sp_peak,
+                cause,
+                extra_ct,
+            } = row_item;
             let row_w = ui.available_width();
             let (row, resp) = ui.allocate_exact_size(Vec2::new(row_w, 36.0), Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -505,12 +594,12 @@ impl StromWidgetApp {
                     pal.hover,
                 );
             }
-            let dot_col = if sp.seen {
+            let dot_col = if seen {
                 faint(pal)
             } else if is_brand() {
                 pal.warn
             } else {
-                number_color(sp.peak, pal)
+                number_color(sp_peak, pal)
             };
             ui.painter()
                 .circle_filled(Pos2::new(row.left() + 4.0, row.center().y), 3.5, dot_col);
@@ -520,8 +609,8 @@ impl StromWidgetApp {
                 tr!(
                     "{} \u{00b7} bis {:.0} W",
                     "{} \u{00b7} up to {:.0} W",
-                    fmt_clock(sp.start),
-                    sp.peak
+                    fmt_clock(sp_start),
+                    sp_peak
                 ),
                 FontId::monospace(TYPE_MD),
                 pal.ink,
@@ -531,14 +620,14 @@ impl StromWidgetApp {
             ui.painter().with_clip_rect(cause_clip).text(
                 Pos2::new(row.left() + 16.0, row.center().y + 8.0),
                 egui::Align2::LEFT_CENTER,
-                sp.cause_line(),
+                cause,
                 FontId::proportional(TYPE_XS),
                 pal.ink_muted,
             );
             ui.painter().text(
                 Pos2::new(row.right(), row.center().y),
                 egui::Align2::RIGHT_CENTER,
-                format!("+{}", fmt_money_ct(sp.extra_ct)),
+                format!("+{}", fmt_money_ct(extra_ct)),
                 FontId::monospace(TYPE_MD),
                 pal.ink,
             );
@@ -550,5 +639,28 @@ impl StromWidgetApp {
             self.open_spike_idx = Some(idx);
             self.switch_tab(ActiveTab::Spikes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakdown_segment_widths_never_panic_on_skewed_or_narrow_bars() {
+        // Exact reproducer from audit: 5 segments (460, 1, 1, 1, 1) at bar_w = 400.0
+        let skewed = [460.0, 1.0, 1.0, 1.0, 1.0];
+        for bar_w in [400.0_f32, 120.0, 15.0, 5.0, 1.0, 0.0] {
+            let segs = compute_breakdown_segment_widths(&skewed, bar_w, SEG_GAP);
+            let mut cursor = 0.0_f32;
+            for &(_, w) in &segs {
+                assert!(w.is_finite() && w > 0.0);
+                assert!(cursor + w <= bar_w + 0.01, "overflow at bar_w={bar_w}");
+                cursor += w + SEG_GAP;
+            }
+        }
+        // Extreme NaN / zero / empty inputs never panic
+        assert!(compute_breakdown_segment_widths(&[0.0, f64::NAN, 0.2], 400.0, SEG_GAP).is_empty());
+        assert!(compute_breakdown_segment_widths(&skewed, f32::NAN, SEG_GAP).is_empty());
     }
 }

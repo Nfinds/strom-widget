@@ -100,7 +100,7 @@ fn bar_chart_with_ceiling(
     let painter = ui.painter_at(rect.expand2(Vec2::new(0.0, 16.0)));
     let has_labels = bars.iter().any(|b| !b.label.is_empty());
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 50.0, rect.top() + 6.0),
+        Pos2::new(rect.left() + 56.0, rect.top() + 8.0),
         Pos2::new(
             rect.right(),
             rect.bottom() - if has_labels { 16.0 } else { 2.0 },
@@ -123,8 +123,8 @@ fn bar_chart_with_ceiling(
             Stroke::new(1.0_f32, pal.rule),
         );
         painter.text(
-            Pos2::new(rect.left(), y),
-            egui::Align2::LEFT_CENTER,
+            Pos2::new(plot.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
             if f == 0.0 {
                 "0".to_string()
             } else {
@@ -192,13 +192,26 @@ fn bar_chart_with_ceiling(
             3.0,
             3.0,
         ));
-        painter.text(
-            Pos2::new(plot.right(), y - 3.0),
-            egui::Align2::RIGHT_BOTTOM,
+        // Keep >= 4 px vertical clearance from the avg line, top 100% gridline, and 50% gridline.
+        let mid_y = y_of(max * 0.5);
+        let hits_top = y - plot.top() < 18.0;
+        let hits_mid = y > mid_y && (y - mid_y) < 18.0;
+        let room_below = plot.bottom() - y >= 18.0;
+        let place_below = (hits_top || hits_mid) && room_below;
+        let galley = painter.layout_no_wrap(
             tr!("\u{00d8} {}", "avg {}", axis(a)),
             FontId::monospace(TYPE_XS),
             pal.ink,
         );
+        let gsize = galley.size();
+        let top_left = if place_below {
+            Pos2::new(plot.right() - 2.0 - gsize.x, y + 4.0)
+        } else {
+            Pos2::new(plot.right() - 2.0 - gsize.x, y - 4.0 - gsize.y)
+        };
+        let pill = Rect::from_min_size(top_left, gsize).expand2(Vec2::new(3.0, 1.0));
+        painter.rect_filled(pill, Rounding::same(2.0), pal.ground);
+        painter.galley(top_left, galley, pal.ink);
     }
 
     if let Some((i, b)) = hovered.and_then(|i| bars.get(i).map(|b| (i, b))) {

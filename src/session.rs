@@ -293,7 +293,6 @@ pub struct SessionManager {
     pub total_stats: MetricStats,
     pub cpu_stats: MetricStats,
     pub gpu_stats: MetricStats,
-    last_instant: Option<Instant>,
     active_spike: Option<usize>,
     calm: u32,
     above: u32,
@@ -317,7 +316,6 @@ impl SessionManager {
             total_stats: MetricStats::default(),
             cpu_stats: MetricStats::default(),
             gpu_stats: MetricStats::default(),
-            last_instant: None,
             active_spike: None,
             calm: 0,
             above: 0,
@@ -404,7 +402,6 @@ impl SessionManager {
         self.total_stats = MetricStats::default();
         self.cpu_stats = MetricStats::default();
         self.gpu_stats = MetricStats::default();
-        self.last_instant = None;
         self.active_spike = None;
         self.calm = 0;
         self.above = 0;
@@ -456,7 +453,6 @@ impl SessionManager {
         now: u64,
         dt: f64,
     ) -> Option<Spike> {
-        self.last_instant = Some(Instant::now());
         if now >= self.s.last {
             self.s.last = now;
         }
@@ -722,9 +718,9 @@ impl SessionManager {
         let (summary, wrote) = self.write_final_checked(&self.s, reason);
         if wrote {
             self.remove_current_files();
+            self.index.insert(0, summary.clone());
+            self.save_index();
         }
-        self.index.insert(0, summary.clone());
-        self.save_index();
         self.days.flush();
         summary
     }
@@ -1073,6 +1069,27 @@ mod tests {
         assert!(!dir.join(endsession::MARKER_FILE).exists());
 
         crate::i18n::set_en(prev_en);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_does_not_insert_ghost_index_entry_on_archive_write_failure() {
+        let dir = std::env::temp_dir().join(format!("sw-session-ghost-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let r = make_reading(180.0, 40.0, 40.0, None);
+        let t0 = 2_000_000u64;
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+        mgr.add_with_timing(&r, 35.0, (0.0, 0.0), t0 + 2000, 2.0);
+        mgr.save();
+        assert!(mgr.current_file.exists());
+
+        // Force `write_final_checked` to fail via an invalid session ID.
+        mgr.s.id = "../bad-id".to_string();
+        let _ = mgr.finalize("Good night");
+        assert_eq!(mgr.session_count(), 0, "ghost entry must not be added to index");
+        assert!(mgr.current_file.exists(), "current.json must remain on write failure");
         let _ = fs::remove_dir_all(&dir);
     }
 }

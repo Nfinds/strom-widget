@@ -230,7 +230,8 @@ impl StromWidgetApp {
                     1.0_f32,
                     if scanning { pal.action } else { pal.rule_strong },
                 ))
-                .rounding(Rounding::same(6.0));
+                .rounding(Rounding::same(6.0))
+                .min_size(Vec2::new(0.0, 24.0));
                 if ui
                     .add(scan_btn)
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -758,7 +759,8 @@ impl StromWidgetApp {
         )
         .fill(pal.card)
         .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-        .rounding(Rounding::same(6.0));
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(0.0, 26.0));
         if ui
             .add(ask_ram)
             .on_hover_cursor(CursorIcon::PointingHand)

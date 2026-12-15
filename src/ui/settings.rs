@@ -248,13 +248,25 @@ impl StromWidgetApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut op = self.settings.opacity as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut op, 35..=100).suffix(" %"))
-                        .changed()
-                    {
-                        self.settings.opacity = op as u8;
-                        self.mark_settings_dirty();
-                    }
+                    ui.scope(|ui| {
+                        let v = ui.visuals_mut();
+                        v.slider_trailing_fill = true;
+                        v.widgets.inactive.bg_fill = if pal.is_light {
+                            pal.hover
+                        } else {
+                            egui::Color32::from_rgb(0x28, 0x2B, 0x32)
+                        };
+                        v.selection.bg_fill = pal
+                            .action
+                            .gamma_multiply(if pal.is_light { 0.40 } else { 0.60 });
+                        if ui
+                            .add(egui::Slider::new(&mut op, 35..=100).suffix(" %"))
+                            .changed()
+                        {
+                            self.settings.opacity = op as u8;
+                            self.mark_settings_dirty();
+                        }
+                    });
                 });
             });
         });
@@ -271,6 +283,10 @@ impl StromWidgetApp {
             "",
         );
         card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+            // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
+            let note_w = 88.0;
+            let input_w = 72.0;
+
             // Electricity price
             ui.horizontal(|ui| {
                 ui.label(
@@ -283,21 +299,27 @@ impl StromWidgetApp {
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "= {} {}/kWh",
-                            fmt_dec(self.settings.price_ct, 1),
-                            i18n::cent_unit()
-                        ))
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(if self.price_input_valid {
-                            pal.action
-                        } else {
-                            pal.danger
-                        }),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "= {} {}/kWh",
+                                    fmt_dec(self.settings.price_ct, 1),
+                                    i18n::cent_unit()
+                                ))
+                                .font(FontId::monospace(TYPE_XS))
+                                .color(if self.price_input_valid {
+                                    pal.action
+                                } else {
+                                    pal.danger
+                                }),
+                            );
+                        },
                     );
                     let resp = ui.add_sized(
-                        [80.0, 22.0],
+                        [input_w, 22.0],
                         egui::TextEdit::singleline(&mut self.price_input_buf),
                     );
                     if resp.changed() {
@@ -326,17 +348,23 @@ impl StromWidgetApp {
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.settings.monthly_budget > 0.0 {
-                            t("im Verlauf", "in History")
-                        } else {
-                            t("aus", "off")
-                        })
-                        .font(FontId::proportional(TYPE_XS))
-                        .color(pal.ink_muted),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(if self.settings.monthly_budget > 0.0 {
+                                    t("im Verlauf", "in History")
+                                } else {
+                                    t("aus", "off")
+                                })
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                            );
+                        },
                     );
                     let resp = ui.add_sized(
-                        [80.0, 22.0],
+                        [input_w, 22.0],
                         egui::TextEdit::singleline(&mut self.budget_buf).hint_text("0"),
                     );
                     if resp.changed() {
@@ -358,17 +386,23 @@ impl StromWidgetApp {
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.settings.high_watt_alert_w > 0.0 {
-                            t("ab 3 Samples", "3 samples")
-                        } else {
-                            t("0 = aus", "0 = off")
-                        })
-                        .font(FontId::proportional(TYPE_XS))
-                        .color(pal.ink_muted),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(if self.settings.high_watt_alert_w > 0.0 {
+                                    t("ab 3 Samples", "3 samples")
+                                } else {
+                                    t("0 = aus", "0 = off")
+                                })
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                            );
+                        },
                     );
                     let resp = ui.add_sized(
-                        [80.0, 22.0],
+                        [input_w, 22.0],
                         egui::TextEdit::singleline(&mut self.high_watt_alert_buf).hint_text("0"),
                     );
                     if resp.changed() {
@@ -456,9 +490,19 @@ impl StromWidgetApp {
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("W").font(FontId::monospace(TYPE_XS)).color(pal.ink_muted));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("W")
+                                    .font(FontId::monospace(TYPE_XS))
+                                    .color(pal.ink_muted),
+                            );
+                        },
+                    );
                     if ui
-                        .add_sized([64.0, 22.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
+                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
                         .changed()
                     {
                         if let Ok(v) = self.psu_w_buf.trim().replace(',', ".").parse::<f64>() {
@@ -484,9 +528,19 @@ impl StromWidgetApp {
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("W").font(FontId::monospace(TYPE_XS)).color(pal.ink_muted));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(note_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("W")
+                                    .font(FontId::monospace(TYPE_XS))
+                                    .color(pal.ink_muted),
+                            );
+                        },
+                    );
                     if ui
-                        .add_sized([64.0, 22.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
+                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
                         .changed()
                     {
                         if let Ok(v) = self.rest_w_buf.trim().replace(',', ".").parse::<f64>() {
@@ -578,14 +632,20 @@ impl StromWidgetApp {
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("W")
-                                .font(FontId::monospace(TYPE_XS))
-                                .color(pal.ink_muted),
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(note_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("W")
+                                        .font(FontId::monospace(TYPE_XS))
+                                        .color(pal.ink_muted),
+                                );
+                            },
                         );
                         if ui
                             .add_sized(
-                                [64.0, 22.0],
+                                [input_w, 22.0],
                                 egui::TextEdit::singleline(&mut self.monitor_w_bufs[i]),
                             )
                             .changed()

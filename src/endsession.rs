@@ -208,13 +208,18 @@ unsafe extern "system" fn wnd_proc(
                 PBT_POWERSETTINGCHANGE => {
                     let ptr = lparam.0 as *const POWERBROADCAST_SETTING;
                     if !ptr.is_null() {
-                        let setting = &*ptr;
-                        if setting.DataLength >= 4 {
-                            let data_ptr = std::ptr::addr_of!(setting.Data) as *const u8;
-                            let bytes = std::slice::from_raw_parts(data_ptr, 4);
-                            if let Some(state) =
-                                parse_display_power_state(setting.PowerSetting, bytes)
-                            {
+                        // Read fields via raw-pointer unaligned loads (no `&*ptr` reference over
+                        // the `[u8; 1]` flexible array member, avoiding Stacked/Tree Borrows UB).
+                        let power_setting =
+                            std::ptr::addr_of!((*ptr).PowerSetting).read_unaligned();
+                        let data_len = std::ptr::addr_of!((*ptr).DataLength).read_unaligned();
+                        if data_len >= 4 {
+                            let data_offset = std::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+                            let bytes = (ptr as *const u8)
+                                .add(data_offset)
+                                .cast::<[u8; 4]>()
+                                .read_unaligned();
+                            if let Some(state) = parse_display_power_state(power_setting, &bytes) {
                                 DISPLAY_STATE.store(state, Ordering::Release);
                             }
                         }

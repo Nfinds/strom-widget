@@ -10,7 +10,7 @@ use crate::theme::{
 };
 use crate::ui::draw_meter_bar;
 use crate::{ActiveTab, ChartPoint, FrozenChart, StromWidgetApp, CREATE_NO_WINDOW};
-use eframe::egui::{self, CursorIcon, FontId, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, CursorIcon, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -184,41 +184,62 @@ impl StromWidgetApp {
                             .color(pal.ink_muted),
                     );
                     let tot_share: f64 = sum.top.iter().map(|p| p.share).sum::<f64>().max(1.0);
+                    let name_w = 148.0;
+                    let pct_w = 44.0;
                     for p in &sum.top {
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(150.0, 16.0), |ui| {
-                                ui.label(
-                                    RichText::new(&p.n)
-                                        .font(FontId::proportional(TYPE_SM))
-                                        .color(pal.ink),
-                                );
-                            });
-                            let (r_bar, _) =
-                                ui.allocate_exact_size(Vec2::new(140.0, 7.0), Sense::hover());
-                            draw_meter_bar(
-                                ui.painter(),
-                                r_bar,
-                                (p.share / tot_share) as f32,
-                                pal.action,
-                                pal.rule,
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 20.0),
+                            Sense::hover(),
+                        );
+                        let cy = row.center().y;
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_size(
+                                row.min,
+                                Vec2::new(name_w - 8.0, row.height()),
+                            ))
+                            .text(
+                                Pos2::new(row.left(), cy),
+                                egui::Align2::LEFT_CENTER,
+                                &p.n,
+                                FontId::proportional(TYPE_SM),
+                                pal.ink,
                             );
-                            ui.label(
-                                RichText::new(format!("{:.0} %", p.share))
-                                    .font(FontId::monospace(TYPE_SM))
-                                    .color(pal.ink_muted),
-                            );
-                        });
+                        let bar_left = row.left() + name_w;
+                        let bar_right = (row.right() - pct_w - 8.0).max(bar_left + 16.0);
+                        let bar_rect = Rect::from_min_max(
+                            Pos2::new(bar_left, cy - 3.5),
+                            Pos2::new(bar_right, cy + 3.5),
+                        );
+                        draw_meter_bar(
+                            ui.painter(),
+                            bar_rect,
+                            (p.share / tot_share) as f32,
+                            pal.action,
+                            pal.rule,
+                        );
+                        ui.painter().text(
+                            Pos2::new(row.right(), cy),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{:.0} %", p.share),
+                            FontId::monospace(TYPE_SM),
+                            pal.ink_muted,
+                        );
                     }
                 }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
                     if self.summary_fresh {
                         if !self.shutdown_scheduled {
-                            let is_armed = self
+                            let armed_rem = self
                                 .shutdown_armed_until
-                                .map(|t| Instant::now() < t)
-                                .unwrap_or(false);
+                                .and_then(|t| t.checked_duration_since(Instant::now()));
+                            let is_armed = armed_rem.is_some();
+                            if let Some(rem) = armed_rem {
+                                ui.ctx()
+                                    .request_repaint_after(rem.min(Duration::from_secs(4)));
+                            }
                             let btn_txt = if is_armed {
                                 t("Zum Best\u{00e4}tigen nochmal klicken", "Click again to confirm")
                             } else {
@@ -231,7 +252,8 @@ impl StromWidgetApp {
                                     .color(pal.action_ink),
                             )
                             .fill(if is_armed { pal.danger } else { pal.action })
-                            .rounding(Rounding::same(6.0));
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 26.0));
                             if ui
                                 .add(sh_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -254,7 +276,8 @@ impl StromWidgetApp {
                             )
                             .fill(pal.hover)
                             .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                            .rounding(Rounding::same(6.0));
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 26.0));
                             if ui
                                 .add(abort_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -272,7 +295,8 @@ impl StromWidgetApp {
                     )
                     .fill(pal.card)
                     .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                    .rounding(Rounding::same(6.0));
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(0.0, 26.0));
                     if ui
                         .add(claude_btn)
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -299,7 +323,8 @@ impl StromWidgetApp {
                     )
                     .fill(pal.card)
                     .stroke(Stroke::new(1.0_f32, pal.rule))
-                    .rounding(Rounding::same(6.0));
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(0.0, 26.0));
                     if ui
                         .add(close_btn)
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -315,12 +340,12 @@ impl StromWidgetApp {
             SummaryAction::None => {}
             SummaryAction::ArmShutdown => {
                 self.shutdown_armed_until = Some(Instant::now() + Duration::from_secs(4));
+                ui.ctx().request_repaint_after(Duration::from_secs(4));
             }
             SummaryAction::ExecuteShutdown => {
                 self.shutdown_armed_until = None;
                 if let Some(exe) = system_shutdown_exe() {
-                    self.shutdown_scheduled = true;
-                    let _ = Command::new(exe)
+                    if Command::new(exe)
                         .creation_flags(CREATE_NO_WINDOW)
                         .args([
                             "/s",
@@ -332,7 +357,11 @@ impl StromWidgetApp {
                                 "Good night. Strom-Widget is shutting the PC down.",
                             ),
                         ])
-                        .spawn();
+                        .spawn()
+                        .is_ok()
+                    {
+                        self.shutdown_scheduled = true;
+                    }
                 }
             }
             SummaryAction::CancelShutdown => {
@@ -360,6 +389,11 @@ impl StromWidgetApp {
         title: &str,
         fresh: bool,
     ) {
+        self.frozen_chart = None;
+        self.shutdown_armed_until = None;
+        if !fresh {
+            self.shutdown_scheduled = false;
+        }
         self.summary_title = title.to_string();
         self.summary_fresh = fresh;
         self.summary_return_tab = if fresh {
@@ -368,7 +402,11 @@ impl StromWidgetApp {
             ActiveTab::Sessions
         };
         if let Some(ref s) = sum {
-            if let Some(detail) = self.session_mgr.load_session_detail(&s.id) {
+            let detail = {
+                let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.load_session_detail(&s.id)
+            };
+            if let Some(detail) = detail {
                 let pts: Vec<ChartPoint> = detail
                     .minutes
                     .iter()
@@ -390,6 +428,7 @@ impl StromWidgetApp {
         }
         self.active_summary = sum;
         self.active_tab = ActiveTab::Summary;
+        self.sync_sensor_flags(false);
     }
 }
 

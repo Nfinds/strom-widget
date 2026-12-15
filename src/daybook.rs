@@ -437,6 +437,14 @@ mod tests {
         assert!((d.rx - 123_456.0).abs() < 1e-6);
         assert!((d.tx - 65_432.0).abs() < 1e-6);
         assert!(storage::corrupt_path(&path).exists());
+        assert!(path.exists(), "days.json must be restored after .bak recovery");
+
+        // Second launch without flushing in between must still preserve full network history.
+        let book2 = DayBook::load(&dir, &sessions);
+        assert!(!book2.load_failed);
+        let d2 = book2.day(day).expect("second launch still recovers days.json");
+        assert!((d2.rx - 123_456.0).abs() < 1e-6);
+        assert!((d2.tx - 65_432.0).abs() < 1e-6);
         let _ = fs::remove_dir_all(&dir);
     }
 

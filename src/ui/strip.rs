@@ -105,13 +105,17 @@ impl StromWidgetApp {
         x += 5.0;
 
         // 2. Session so far: cost on top, running time below (tabular monospace).
+        let (sess_cost, sess_dur) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            (mgr.s.cost, mgr.dur_s())
+        };
         let cost_galley = painter.layout_no_wrap(
-            fmt_euro(self.session_mgr.s.cost),
+            fmt_euro(sess_cost),
             FontId::monospace(if in_taskbar { TYPE_SM } else { TYPE_MD }),
             pal.ink,
         );
         let dur_galley = painter.layout_no_wrap(
-            fmt_dur(self.session_mgr.dur_s()),
+            fmt_dur(sess_dur),
             FontId::monospace(TYPE_XS),
             pal.ink_muted,
         );

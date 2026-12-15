@@ -70,11 +70,35 @@ pub fn cancel_active() {
     }
 }
 
+fn lexical_clean_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let normalized = p.to_string_lossy().replace('/', "\\");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn normalize_dir_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let trimmed = s.trim_end_matches(['\\', '/']);
-    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    without_verbatim.to_ascii_lowercase()
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| lexical_clean_path(p));
+    let replaced = resolved.to_string_lossy().replace('/', "\\");
+    let without_verbatim = if let Some(unc) = replaced.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else if let Some(stripped) = replaced.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        replaced
+    };
+    without_verbatim
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 fn same_dir(a: &Path, b: Option<&Path>) -> bool {
@@ -339,25 +363,18 @@ fn run_claude_request(
     });
 
     let started = Instant::now();
-    let timed_out;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut wait_err: Option<std::io::Error> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            return Err(t("Anfrage abgebrochen.", "Request cancelled.").to_string());
+            cancelled = true;
+            break;
         }
         match child.try_wait() {
             Ok(Some(_)) => {
-                timed_out = false;
                 break;
             }
             Ok(None) => {
@@ -372,11 +389,8 @@ fn run_claude_request(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(tr!(
-                    "Fehler beim Warten auf Claude: {}",
-                    "Error while waiting for Claude: {}",
-                    e
-                ));
+                wait_err = Some(e);
+                break;
             }
         }
     }
@@ -391,6 +405,16 @@ fn run_claude_request(
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
+    if cancelled {
+        return Err(t("Anfrage abgebrochen.", "Request cancelled.").to_string());
+    }
+    if let Some(e) = wait_err {
+        return Err(tr!(
+            "Fehler beim Warten auf Claude: {}",
+            "Error while waiting for Claude: {}",
+            e
+        ));
+    }
     if timed_out {
         return Err(tr!(
             "Zeit\u{00fc}berschreitung nach {} s beim Warten auf Claude.",
@@ -474,8 +498,18 @@ mod tests {
         std::fs::write(cwd.join("claude.exe"), b"decoy").unwrap();
         std::fs::write(exe_dir.join("claude.exe"), b"decoy").unwrap();
 
-        // Must refuse decoy binaries in CWD, exe_dir, or relative PATH entries
-        let only_unsafe = vec![PathBuf::from("."), cwd.clone(), exe_dir.clone()];
+        // Must refuse decoy binaries in CWD, exe_dir, or relative/slash/dot-segment PATH entries
+        let cwd_fwd = PathBuf::from(cwd.to_string_lossy().replace('\\', "/"));
+        let cwd_dot = cwd.join(".");
+        let exe_parent_roundtrip = exe_dir.join("sub").join("..").join("");
+        let only_unsafe = vec![
+            PathBuf::from("."),
+            cwd.clone(),
+            cwd_fwd,
+            cwd_dot,
+            exe_dir.clone(),
+            exe_parent_roundtrip,
+        ];
         assert_eq!(
             resolve_claude_in_paths(None, &only_unsafe, Some(&cwd), Some(&exe_dir)),
             None

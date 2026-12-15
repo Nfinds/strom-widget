@@ -15,13 +15,6 @@ use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, 
 pub(crate) const OVERVIEW_SPIKES: usize = 3;
 
 impl StromWidgetApp {
-    /// Which spikes the "Now" tab shows, as indices into `session_mgr.s.spikes`, in display
-    /// order (top row first). At most `OVERVIEW_SPIKES`.
-    pub(crate) fn overview_spikes(&self) -> Vec<usize> {
-        let spikes = &self.session_mgr.s.spikes;
-        (0..spikes.len()).rev().take(OVERVIEW_SPIKES).collect()
-    }
-
     pub(crate) fn render_tab_spikes(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let back = ui.add(
             egui::Label::new(
@@ -36,27 +29,30 @@ impl StromWidgetApp {
         }
         ui.add_space(8.0);
 
-        let spike_count = self.session_mgr.s.spikes.len();
-        if spike_count == 0 {
-            card(ui, pal, 10.0, Vec2::new(12.0, 12.0), |ui| {
-                ui.label(
-                    RichText::new(t(
-                        "Noch keine Spikes in dieser Session.\nAls Spike z\u{00e4}hlt, wenn die Leistung mindestens 60 W und 35 % \u{00fc}ber der Grundlast der letzten zwei Minuten liegt.",
-                        "No spikes in this session yet.\nA spike is counted when the power is at least 60 W and 35 % above the base load of the last two minutes.",
-                    ))
-                    .font(FontId::proportional(TYPE_MD))
-                    .color(pal.ink_muted),
-                );
-            });
-            return;
-        }
-
+        let mgr_arc = std::sync::Arc::clone(&self.session_mgr);
         let mut toggle_idx: Option<usize> = None;
         let mut ask_spike_req: Option<(usize, String)> = None;
         let open_idx = self.open_spike_idx;
 
-        for idx in (0..spike_count).rev() {
-            let sp = &self.session_mgr.s.spikes[idx];
+        {
+            let mgr = mgr_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let spike_count = mgr.s.spikes.len();
+            if spike_count == 0 {
+                card(ui, pal, 10.0, Vec2::new(12.0, 12.0), |ui| {
+                    ui.label(
+                        RichText::new(t(
+                            "Noch keine Spikes in dieser Session.\nAls Spike z\u{00e4}hlt, wenn die Leistung mindestens 60 W und 35 % \u{00fc}ber der Grundlast der letzten zwei Minuten liegt.",
+                            "No spikes in this session yet.\nA spike is counted when the power is at least 60 W and 35 % above the base load of the last two minutes.",
+                        ))
+                        .font(FontId::proportional(TYPE_MD))
+                        .color(pal.ink_muted),
+                    );
+                });
+                return;
+            }
+
+            for idx in (0..spike_count).rev() {
+                let sp = &mgr.s.spikes[idx];
             let is_open = open_idx == Some(idx);
             let secs = ((sp.end.saturating_sub(sp.start)) as f64 / 1000.0).max(2.0);
             let dur_txt = if secs < 60.0 {
@@ -193,6 +189,7 @@ impl StromWidgetApp {
                 }
             });
             ui.add_space(5.0);
+        }
         }
 
         if let Some(idx) = toggle_idx {

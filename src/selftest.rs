@@ -356,26 +356,27 @@ impl StromWidgetApp {
     }
 
     fn open_selftest_summary_receipt(&mut self) {
-        let sum = self
-            .session_mgr
-            .summary_of(&self.session_mgr.s, crate::i18n::t("Gute Nacht", "Good night"));
-        let pts: Vec<ChartPoint> = self
-            .session_mgr
-            .s
-            .minutes
-            .iter()
-            .map(|m| ChartPoint {
-                t: m.t + 30_000,
-                w: m.avg_w(),
-                cpu: Some(m.cpu),
-                gpu: Some(m.gpu),
-            })
-            .collect();
+        let (sum, pts, spikes) = {
+            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            let sum = mgr.summary_of(&mgr.s, crate::i18n::t("Gute Nacht", "Good night"));
+            let pts: Vec<ChartPoint> = mgr
+                .s
+                .minutes
+                .iter()
+                .map(|m| ChartPoint {
+                    t: m.t + 30_000,
+                    w: m.avg_w(),
+                    cpu: Some(m.cpu),
+                    gpu: Some(m.gpu),
+                })
+                .collect();
+            (sum, pts, mgr.s.spikes.clone())
+        };
         self.frozen_chart = Some(FrozenChart {
             points: pts,
             from: sum.start,
             to: sum.end,
-            spikes: self.session_mgr.s.spikes.clone(),
+            spikes,
             label: format!(
                 "Session {}\u{2013}{}",
                 crate::format::fmt_clock(sum.start),
@@ -387,6 +388,7 @@ impl StromWidgetApp {
         self.summary_return_tab = ActiveTab::Live;
         self.active_summary = Some(sum);
         self.active_tab = ActiveTab::Summary;
+        self.sync_sensor_flags(false);
     }
 }
 
@@ -484,7 +486,12 @@ pub(crate) fn seed_demo_history(mgr: &mut crate::session::SessionManager, price_
             {
                 let ts = dt.timestamp_millis().max(0) as u64;
                 let hour_w = base_w + if h >= 19 { 35.0 } else { 0.0 };
-                let rx_rate = 320_000.0 + ((offset as f64) * 55_000.0 % 480_000.0);
+                let rx_rate = if offset == 2 && h == 20 {
+                    // Realistic peak download burst above live demo rate (1.4 MB/s).
+                    2_520_000.0
+                } else {
+                    320_000.0 + ((offset as f64) * 55_000.0 % 480_000.0)
+                };
                 let tx_rate = 42_000.0 + ((h as f64) * 3_500.0);
                 mgr.days.add(ts, 3600.0, hour_w, price_ct, rx_rate, tx_rate);
             }
