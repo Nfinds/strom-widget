@@ -1,5 +1,4 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(deprecated, dead_code)]
 
 #[macro_use]
 mod i18n;
@@ -59,11 +58,55 @@ enum ActiveTab {
 
 /// Period shown in the History tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistPeriod {
+pub(crate) enum HistPeriod {
     Day,
     Week,
     Month,
     Year,
+}
+
+/// Sort mode for the process list in the System tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcSort {
+    Ram,
+    Cpu,
+    Name,
+}
+
+/// Single sample point used by `chart.rs` (both live and archived sessions).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChartPoint {
+    pub t: u64,
+    pub w: f64,
+    pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
+}
+
+/// Updates the debounced high-wattage alert state machine:
+/// - Trips after 3 consecutive samples strictly above `threshold_w` (when `> 0.0`).
+/// - Clears with 5% hysteresis once power drops below `0.95 * threshold_w` (or threshold disabled).
+pub(crate) fn step_high_watt_alert(
+    watts: f64,
+    threshold_w: f64,
+    streak: &mut u8,
+    active: &mut bool,
+) {
+    if !threshold_w.is_finite() || threshold_w <= 0.0 || !watts.is_finite() {
+        *streak = 0;
+        *active = false;
+        return;
+    }
+    if watts > threshold_w {
+        *streak = streak.saturating_add(1);
+        if *streak >= 3 {
+            *active = true;
+        }
+    } else {
+        *streak = 0;
+        if *active && watts < threshold_w * 0.95 {
+            *active = false;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -180,11 +223,24 @@ struct SharedSensorData {
 }
 
 struct FrozenChart {
-    points: Vec<(u64, f64)>,
+    points: Vec<ChartPoint>,
     from: u64,
     to: u64,
     spikes: Vec<Spike>,
     label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistCacheKey {
+    period: HistPeriod,
+    daybook_gen: u64,
+    lang: String,
+    currency: String,
+    price_ct_x100: i64,
+    is_light: bool,
+    is_brand: bool,
+    today: chrono::NaiveDate,
+    hour: u32,
 }
 
 struct StromWidgetApp {
@@ -198,6 +254,13 @@ struct StromWidgetApp {
     sensor_wake: Arc<Condvar>,
     last_sensor_seq: u64,
 
+    // Debounced high-wattage alert (3 samples above threshold, 5% hysteresis)
+    high_watt_streak: u8,
+    high_watt_alert_active: bool,
+
+    // Theme visuals synchronization tracker
+    applied_theme_id: String,
+
     // UI state
     expanded: bool,
     grows_up: bool,
@@ -206,18 +269,30 @@ struct StromWidgetApp {
     open_spike_idx: Option<usize>,
     show_all_ports: bool,
 
-    // History & network tabs
+    // System tab filter, sort, scan feedback, and clipboard copy feedback
+    sys_filter: String,
+    proc_sort: ProcSort,
+    web_scan_started_at: Option<Instant>,
+    copy_feedback: Option<(String, Instant)>,
+
+    // History & network tabs + cached views (zero per-frame recomputation)
     hist_period: HistPeriod,
+    hist_cache_key: Option<HistCacheKey>,
+    hist_period_cache: Option<ui::history::PeriodView>,
+    heatmap_cache_key: Option<(u64, chrono::NaiveDate)>,
+    heatmap_cache: Option<[[f64; 24]; 7]>,
     sessions_shown: usize,
     /// Network tab: true = month view of the daily volume, false = last 7 days.
     net_month: bool,
-    /// Result of the last CSV export (path or error) for the note under the list.
-    export_note: Option<String>,
+    /// Result of the last CSV/JSON export `(message, is_error)` for the note under the list.
+    export_note: Option<(String, bool)>,
+    last_export_dir: Option<PathBuf>,
 
     // Summary state
     active_summary: Option<SessionSummary>,
     summary_title: String,
     summary_fresh: bool,
+    summary_return_tab: ActiveTab,
     frozen_chart: Option<FrozenChart>,
     shutdown_armed_until: Option<Instant>,
     shutdown_scheduled: bool,
@@ -226,6 +301,7 @@ struct StromWidgetApp {
     price_input_buf: String,
     price_input_valid: bool,
     budget_buf: String,
+    high_watt_alert_buf: String,
     rest_w_buf: String,
     psu_w_buf: String,
     monitor_w_bufs: Vec<String>,
@@ -305,6 +381,10 @@ impl StromWidgetApp {
         self_test_dir: Option<String>,
     ) -> Self {
         Self::configure_fonts(&cc.egui_ctx);
+        let init_pal = ThemePalette::for_id(&settings.theme);
+        theme::set_brand(theme::is_brand_theme(&settings.theme));
+        theme::apply_egui_visuals(&cc.egui_ctx, &init_pal);
+        let applied_theme_id = settings.theme.clone();
 
         // Start collapsed in EcoQoS mode to keep idle CPU & power minimal.
         set_eco_qos(true);
@@ -510,6 +590,11 @@ impl StromWidgetApp {
         } else {
             String::new()
         };
+        let high_watt_alert_buf = if settings.high_watt_alert_w > 0.0 {
+            format!("{:.0}", settings.high_watt_alert_w)
+        } else {
+            String::new()
+        };
         let rest_w_buf = format!("{:.0}", settings.rest_w);
         let psu_w_buf = format!("{:.0}", settings.psu_w);
         let monitor_w_bufs = settings
@@ -538,25 +623,39 @@ impl StromWidgetApp {
             sensor_shared: shared,
             sensor_wake,
             last_sensor_seq: 0,
+            high_watt_streak: 0,
+            high_watt_alert_active: false,
+            applied_theme_id,
             expanded: false,
             grows_up: true,
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
             open_spike_idx: None,
             show_all_ports: true,
+            sys_filter: String::new(),
+            proc_sort: ProcSort::Ram,
+            web_scan_started_at: None,
+            copy_feedback: None,
             hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
             sessions_shown: 20,
             net_month: true,
             export_note: None,
+            last_export_dir: None,
             active_summary,
             summary_title,
             summary_fresh: false,
+            summary_return_tab: ActiveTab::Live,
             frozen_chart: None,
             shutdown_armed_until: None,
             shutdown_scheduled: false,
             price_input_buf,
             price_input_valid: true,
             budget_buf,
+            high_watt_alert_buf,
             rest_w_buf,
             psu_w_buf,
             monitor_w_bufs,
@@ -822,6 +921,12 @@ impl StromWidgetApp {
             self.reading =
                 compute_with_monitor_factor(&sample.raw, &self.settings, sample.monitor_factor);
             self.has_real_reading = true;
+            step_high_watt_alert(
+                self.reading.watts,
+                self.settings.high_watt_alert_w,
+                &mut self.high_watt_streak,
+                &mut self.high_watt_alert_active,
+            );
             if self.demo_data {
                 self.reading.fg = Some("VS Code".to_string());
             }
@@ -875,6 +980,90 @@ impl StromWidgetApp {
         self.sync_window_geometry(ctx, true);
     }
 
+    /// Switches active tab cleanly, flushing settings and clearing transient summary state.
+    pub(crate) fn switch_tab(&mut self, tab_id: ActiveTab) {
+        if self.active_tab == ActiveTab::Settings && tab_id != ActiveTab::Settings {
+            self.flush_settings_if_dirty(true);
+        }
+        if self.active_tab == ActiveTab::Summary && tab_id != ActiveTab::Summary {
+            self.frozen_chart = None;
+            self.summary_fresh = false;
+        }
+        self.active_tab = tab_id;
+        if tab_id == ActiveTab::Sessions {
+            self.sessions_cache = self.session_mgr.list_sessions(self.sessions_shown);
+        }
+        if tab_id == ActiveTab::Spikes {
+            self.session_mgr.mark_seen();
+        }
+        self.sync_sensor_flags(false);
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        let text_focused = ctx.wants_keyboard_input();
+
+        if self.expanded
+            && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::K))
+        {
+            self.claude_bar_open = !self.claude_bar_open;
+            return;
+        }
+
+        if !text_focused && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            let mut closed_claude = false;
+            {
+                let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(*st, ClaudeStatus::Idle) {
+                    claude::cancel_active();
+                    *st = ClaudeStatus::Idle;
+                    closed_claude = true;
+                }
+            }
+            if !closed_claude && self.claude_bar_open {
+                self.claude_bar_open = false;
+                closed_claude = true;
+            }
+            if !closed_claude && self.expanded {
+                self.toggle_expand(ctx, Some(false));
+            }
+            return;
+        }
+
+        if self.expanded && !text_focused {
+            let no_mods = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
+            if no_mods {
+                let target = ctx.input(|i| {
+                    if i.key_pressed(Key::Num1) {
+                        Some(ActiveTab::Live)
+                    } else if i.key_pressed(Key::Num2) {
+                        Some(ActiveTab::Sessions)
+                    } else if i.key_pressed(Key::Num3) {
+                        Some(if self.settings.sys_addon {
+                            ActiveTab::Net
+                        } else {
+                            ActiveTab::Settings
+                        })
+                    } else if i.key_pressed(Key::Num4) {
+                        if self.settings.sys_addon {
+                            Some(ActiveTab::System)
+                        } else {
+                            Some(ActiveTab::Spikes)
+                        }
+                    } else if i.key_pressed(Key::Num5) {
+                        Some(ActiveTab::Settings)
+                    } else if i.key_pressed(Key::Num6) {
+                        Some(ActiveTab::Spikes)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(tab) = target {
+                    self.switch_tab(tab);
+                }
+            }
+        }
+    }
+
     fn trigger_goodnight(&mut self, ctx: &egui::Context) {
         let dur_s =
             (self.session_mgr.s.last.saturating_sub(self.session_mgr.s.start)) as f64 / 1000.0;
@@ -921,23 +1110,20 @@ impl eframe::App for StromWidgetApp {
             self.session_mgr.end_on_quit();
         }
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            let mut closed_claude = false;
-            {
-                let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(*st, ClaudeStatus::Idle) {
-                    claude::cancel_active();
-                    *st = ClaudeStatus::Idle;
-                    closed_claude = true;
-                }
-            }
-            if !closed_claude && self.expanded {
-                self.toggle_expand(ctx, Some(false));
-            }
+        self.handle_keyboard_shortcuts(ctx);
+
+        // Keep high-wattage alert synchronized immediately if user clears or raises the threshold.
+        if self.settings.high_watt_alert_w <= 0.0 {
+            self.high_watt_streak = 0;
+            self.high_watt_alert_active = false;
         }
 
         let pal = ThemePalette::for_id(&self.settings.theme);
-        crate::theme::set_brand(self.settings.theme == "brand");
+        theme::set_brand(theme::is_brand_theme(&self.settings.theme));
+        if self.applied_theme_id != self.settings.theme {
+            theme::apply_egui_visuals(ctx, &pal);
+            self.applied_theme_id = self.settings.theme.clone();
+        }
         let alpha = if self.expanded {
             1.0
         } else {
@@ -1134,5 +1320,34 @@ mod tests {
         };
         let c = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn high_watt_alert_debounces_three_samples_and_uses_hysteresis() {
+        let mut streak = 0u8;
+        let mut active = false;
+        // 1st and 2nd sample above 300 W do not trip yet
+        step_high_watt_alert(320.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 1);
+        step_high_watt_alert(310.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        assert_eq!(streak, 2);
+        // 3rd consecutive sample trips alert
+        step_high_watt_alert(305.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        // Dropping to 290 W (still >= 95% = 285 W) keeps alert active (hysteresis)
+        step_high_watt_alert(290.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        // Dropping below 285 W clears alert
+        step_high_watt_alert(280.0, 300.0, &mut streak, &mut active);
+        assert!(!active);
+        // Threshold 0 disables alert immediately
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        step_high_watt_alert(400.0, 300.0, &mut streak, &mut active);
+        assert!(active);
+        step_high_watt_alert(400.0, 0.0, &mut streak, &mut active);
+        assert!(!active);
     }
 }

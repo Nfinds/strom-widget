@@ -296,7 +296,9 @@ pub(crate) fn compute_taskbar_rect_pure(
     let tb_top_pts = (tb.taskbar_top as f32) / sf;
     let tb_left_pts = (tb.taskbar_left as f32) / sf;
     let tb_right_pts = (tb.taskbar_right as f32) / sf;
+    let work_left_pts = (tb.work_left as f32) / sf;
     let work_top_pts = (tb.work_top as f32) / sf;
+    let work_right_pts = (tb.work_right as f32) / sf;
     let work_bottom_pts = (tb.work_bottom as f32) / sf;
     let work_h_pts = (work_bottom_pts - work_top_pts).max(260.0);
 
@@ -312,11 +314,21 @@ pub(crate) fn compute_taskbar_rect_pure(
         let y = tb_top_pts + (tb_h_pts - strip_h_pts) / 2.0;
         (x, y, strip_w_pts, strip_h_pts, true)
     } else {
-        let max_w = ((tb_right_pts - tb_left_pts) - 16.0).max(320.0);
+        let span_left = if work_right_pts > work_left_pts {
+            work_left_pts
+        } else {
+            tb_left_pts
+        };
+        let span_right = if work_right_pts > work_left_pts {
+            work_right_pts
+        } else {
+            tb_right_pts
+        };
+        let max_w = ((span_right - span_left) - 16.0).max(320.0);
         let w = (expanded_w as f32).min(max_w);
         let h = (expanded_h as f32).min((work_h_pts - 16.0).max(240.0));
-        let x_min = tb_left_pts + 8.0;
-        let x_max = (tb_right_pts - w - 8.0).max(x_min);
+        let x_min = span_left + 8.0;
+        let x_max = (span_right - w - 8.0).max(x_min);
         let x = (flyout_anchor_pts - w).clamp(x_min, x_max);
         let y = (tb_top_pts - h - 8.0).max(work_top_pts + 8.0);
         (x, y, w, h, true)

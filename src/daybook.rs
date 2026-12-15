@@ -54,6 +54,8 @@ pub struct DayBook {
     /// True when an existing `days.json` failed to load (and had no usable `.bak`):
     /// never overwrite the file on disk so user network history is never silently wiped.
     load_failed: bool,
+    /// Monotonic counter incremented whenever day statistics change (for UI view caching).
+    generation: u64,
 }
 
 /// Local date and hour of a timestamp in ms.
@@ -65,7 +67,14 @@ fn local_day_hour(ms: u64) -> Option<(NaiveDate, usize)> {
 impl DayBook {
     /// A book with no days that is never saved over an existing file before `load` replaced it.
     pub fn empty(dir: &Path) -> Self {
-        Self { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false }
+        Self {
+            path: dir.join("days.json"),
+            days: BTreeMap::new(),
+            last_save: u64::MAX,
+            dirty: false,
+            load_failed: false,
+            generation: 0,
+        }
     }
 
     /// Loads `days.json` from `dir`; if it is genuinely missing, rebuilds it once from the
@@ -79,6 +88,7 @@ impl DayBook {
                 last_save: 0,
                 dirty: false,
                 load_failed: false,
+                generation: 1,
             },
             Ok(None) => {
                 let mut book = Self {
@@ -87,6 +97,7 @@ impl DayBook {
                     last_save: 0,
                     dirty: false,
                     load_failed: false,
+                    generation: 1,
                 };
                 book.backfill(sessions_dir);
                 book.flush();
@@ -99,6 +110,7 @@ impl DayBook {
                     last_save: 0,
                     dirty: false,
                     load_failed: true,
+                    generation: 1,
                 };
                 book.backfill(sessions_dir);
                 book
@@ -152,6 +164,7 @@ impl DayBook {
             d.peak_rx_t = now_ms;
         }
         self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
         if now_ms.saturating_sub(self.last_save) > SAVE_EVERY_MS {
             self.last_save = now_ms;
             self.flush();
@@ -170,6 +183,11 @@ impl DayBook {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Monotonic generation counter for UI caching of PeriodView and heatmap cells.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn day(&self, d: NaiveDate) -> Option<&DayStats> {
@@ -324,7 +342,7 @@ mod tests {
     }
 
     fn book_with(days: &[(NaiveDate, f64, [f64; 24])]) -> DayBook {
-        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false };
+        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
         for (d, cost, hours) in days {
             b.days.insert(*d, DayStats { cost: *cost, on_s: 3600.0, wh: hours.iter().sum(), hours: *hours, ..Default::default() });
         }
@@ -369,7 +387,7 @@ mod tests {
     fn add_splits_into_days_and_hours() {
         let dir = std::env::temp_dir().join(format!("sw-daybook-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false };
+        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
         let t = Local.with_ymd_and_hms(2026, 11, 24, 21, 30, 0).single().unwrap().timestamp_millis() as u64;
         b.add(t, 3600.0, 200.0, 35.0, 1000.0, 10.0);
         let d = b.day(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()).unwrap();

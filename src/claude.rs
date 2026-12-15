@@ -238,16 +238,31 @@ fn run_claude_request(
 
     let convo = history
         .iter()
-        .map(|h| format!("Frage: {}\nAntwort: {}", h.q, h.a))
+        .map(|h| {
+            tr!(
+                "Frage: {}\nAntwort: {}",
+                "Question: {}\nAnswer: {}",
+                h.q,
+                h.a
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
 
     let msg = if convo.is_empty() {
-        format!("Daten:\n{}\n\nFrage: {}", context_json, question)
+        tr!(
+            "Daten:\n{}\n\nFrage: {}",
+            "Data:\n{}\n\nQuestion: {}",
+            context_json,
+            question
+        )
     } else {
-        format!(
+        tr!(
             "Daten:\n{}\n\nBisheriges Gespr\u{00e4}ch:\n{}\n\nFrage: {}",
-            context_json, convo, question
+            "Data:\n{}\n\nConversation so far:\n{}\n\nQuestion: {}",
+            context_json,
+            convo,
+            question
         )
     };
 

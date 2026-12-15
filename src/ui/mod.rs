@@ -7,7 +7,7 @@ mod chart;
 mod net;
 mod claude_bar;
 mod flyout;
-mod history;
+pub(crate) mod history;
 mod live;
 mod settings;
 mod spikes;

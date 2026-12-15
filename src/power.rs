@@ -13,6 +13,7 @@ pub struct MonitorConfig {
     pub w: f64,
 }
 
+#[allow(dead_code)] // preserved for settings.json round-trip compatibility
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct SavedBounds {
     pub x: i32,
@@ -49,10 +50,13 @@ pub struct Settings {
     pub lang: String, // "de" | "en"
     #[serde(default = "default_currency")]
     pub currency: String, // "EUR" | "USD"
+    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<SavedBounds>,
+    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u64>,
+    #[allow(dead_code)] // preserved for settings.json round-trip compatibility
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_summary_id: Option<String>,
     #[serde(default = "default_taskbar_offset")]
@@ -370,11 +374,6 @@ pub fn psu_efficiency_for(dc_w: f64, psu_w: f64, rating: &str) -> f64 {
     (pts[4] - (f - 1.0) * 0.10).clamp(0.65, 0.99)
 }
 
-/// Default 80 PLUS Gold efficiency curve (kept for backwards compatibility).
-pub fn psu_efficiency(dc_w: f64, psu_w: f64) -> f64 {
-    psu_efficiency_for(dc_w, psu_w, "gold")
-}
-
 /// Accepts "35", "0,35", "35 ct", "0.35 €", "$0.17", "17¢": values below 2 are whole euros/dollars, otherwise cents.
 pub fn parse_price(input: &str) -> Option<f64> {
     let cleaned = input.replace(',', ".");
@@ -596,6 +595,7 @@ pub fn effective_monitor_watts(
     sum * factor
 }
 
+#[cfg(test)]
 pub fn compute(raw: &RawSensorSample, s: &Settings, monitors_on: bool) -> ComputedReading {
     compute_with_monitor_factor(raw, s, if monitors_on { 1.0 } else { 0.0 })
 }

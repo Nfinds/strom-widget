@@ -109,3 +109,18 @@ pub(crate) fn fmt_rate_short(b: f64) -> String {
         format!("{:.0}K", b / 1024.0)
     }
 }
+
+/// Locale-aware short calendar date: "08.12." in German, "Dec 08" in English.
+pub(crate) fn fmt_short_date(d: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    if crate::i18n::is_en() {
+        d.format("%b %d").to_string()
+    } else {
+        format!("{:02}.{:02}.", d.day(), d.month())
+    }
+}
+
+/// Formats a floating-point number with `places` decimals using the active locale separator.
+pub(crate) fn fmt_dec(v: f64, places: usize) -> String {
+    format!("{:.*}", places, v).replace('.', crate::i18n::dec())
+}

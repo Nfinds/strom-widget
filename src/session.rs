@@ -8,6 +8,7 @@ use crate::i18n::t;
 use crate::power::{ComputedReading, TopProcSample};
 use crate::storage;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -241,9 +242,30 @@ pub struct SessionSummary {
     pub peak: PeakRecord,
     pub spikes: usize,
     #[serde(default)]
-    pub big_spikes: Vec<Spike>,
-    #[serde(default)]
     pub top: Vec<TopProcShare>,
+}
+
+/// Normalizes and localizes historical `SessionSummary.reason` values (which may have been
+/// persisted in either German or English in older session files) to the active UI language.
+pub fn localize_reason(reason: &str) -> Cow<'_, str> {
+    match reason.trim() {
+        "Gute Nacht" | "Good night" => Cow::Borrowed(t("Gute Nacht", "Good night")),
+        "Widget beendet" | "widget closed" => Cow::Borrowed(t("Widget beendet", "Widget closed")),
+        "Energiesparmodus" | "sleep" | "Sleep" => Cow::Borrowed(t("Energiesparmodus", "Sleep")),
+        "PC heruntergefahren oder neu gestartet" | "PC shut down or restarted" => Cow::Borrowed(t(
+            "PC heruntergefahren oder neu gestartet",
+            "PC shut down or restarted",
+        )),
+        "abgemeldet" | "signed out" | "Signed out" => Cow::Borrowed(t("Abgemeldet", "Signed out")),
+        "unerwartet beendet (Strom weg oder Absturz)" | "ended unexpectedly (power loss or crash)" => {
+            Cow::Borrowed(t(
+                "Unerwartet beendet (Strom weg oder Absturz)",
+                "Ended unexpectedly (power loss or crash)",
+            ))
+        }
+        "l\u{00e4}uft" | "running" | "Running" => Cow::Borrowed(t("L\u{00e4}uft", "Running")),
+        other => Cow::Borrowed(other),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,18 +445,6 @@ impl SessionManager {
             self.remove_current_files();
         }
         Some(summary)
-    }
-
-    /// Adds one reading using monotonic `Instant` for `dt` (immune to NTP wall-clock jumps).
-    /// `net` is (download, upload) in bytes/s.
-    pub fn add(&mut self, r: &ComputedReading, price_ct: f64, net: (f64, f64)) -> Option<Spike> {
-        let now_inst = Instant::now();
-        let dt = self
-            .last_instant
-            .map(|lt| now_inst.duration_since(lt).as_secs_f64())
-            .unwrap_or(2.0);
-        self.last_instant = Some(now_inst);
-        self.add_with_timing(r, price_ct, net, now_ms(), dt)
     }
 
     /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
@@ -677,14 +687,6 @@ impl SessionManager {
             })
             .collect();
 
-        let mut big_spikes = s.spikes.clone();
-        big_spikes.sort_by(|a, b| {
-            b.extra_ct
-                .partial_cmp(&a.extra_ct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        big_spikes.truncate(5);
-
         SessionSummary {
             id: s.id.clone(),
             start: s.start,
@@ -698,7 +700,6 @@ impl SessionManager {
             wh_estimated: s.wh_estimated,
             peak: s.peak.clone(),
             spikes: s.spikes.len(),
-            big_spikes,
             top,
         }
     }
@@ -716,10 +717,6 @@ impl SessionManager {
         };
         let wrote = storage::atomic_write_json(&file, &archive).is_ok();
         (summary, wrote)
-    }
-
-    pub fn write_final(&self, s: &SessionState, reason: &str) -> SessionSummary {
-        self.write_final_checked(s, reason).0
     }
 
     pub fn finalize(&mut self, reason: &str) -> SessionSummary {
@@ -767,7 +764,7 @@ impl SessionManager {
     }
 
     pub fn current_summary(&self) -> SessionSummary {
-        self.summary_of(&self.s, "l\u{00e4}uft")
+        self.summary_of(&self.s, t("l\u{00e4}uft", "running"))
     }
 
     /// The newest `limit` completed sessions, from the index (no file reads).
@@ -852,5 +849,41 @@ mod tests {
         assert_eq!(legacy.peak.w, 150.0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_summary_ignores_legacy_big_spikes_and_localizes_reasons() {
+        let legacy_summary_json = r#"{
+            "id": "2026-11-18T13-09-04-425Z",
+            "start": 1000,
+            "end": 61000,
+            "reason": "Gute Nacht",
+            "durS": 60.0,
+            "wh": 3.5,
+            "cost": 0.12,
+            "avgW": 210.0,
+            "whMeasured": 2.4,
+            "whEstimated": 1.1,
+            "peak": {"w": 280.0, "t": 30000},
+            "spikes": 1,
+            "bigSpikes": [{"start": 20000, "end": 40000, "base": 150.0, "peak": 280.0, "peakT": 30000, "extraWh": 0.5, "extraCt": 0.02, "cpuRise": 50.0, "gpuRise": 80.0}],
+            "top": []
+        }"#;
+        let parsed: SessionSummary =
+            serde_json::from_str(legacy_summary_json).expect("ignores legacy bigSpikes");
+        assert_eq!(parsed.id, "2026-11-18T13-09-04-425Z");
+        assert_eq!(parsed.spikes, 1);
+
+        // Re-serializing no longer bloats sessions-index.json with bigSpikes.
+        let out = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!out.contains("bigSpikes"));
+
+        // Localizes both DE and EN stored reason strings cleanly.
+        crate::i18n::set_en(true);
+        assert_eq!(localize_reason("Gute Nacht"), "Good night");
+        assert_eq!(localize_reason("Energiesparmodus"), "Sleep");
+        crate::i18n::set_en(false);
+        assert_eq!(localize_reason("Good night"), "Gute Nacht");
+        assert_eq!(localize_reason("widget closed"), "Widget beendet");
     }
 }
