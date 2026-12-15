@@ -7,7 +7,7 @@ use crate::i18n::t;
 use crate::power::class_of;
 use crate::theme::{
     class_bg_color, draw_class_arrow, draw_close_icon, draw_gear_icon, draw_moon_icon,
-    draw_pin_icon, draw_three_phase, number_color, ThemePalette, TYPE_2XL, TYPE_MD, TYPE_SM,
+    draw_brand_mark, draw_pin_icon, number_color, ThemePalette, TYPE_2XL, TYPE_MD, TYPE_SM,
     TYPE_XS,
 };
 use crate::{ActiveTab, StromWidgetApp};
@@ -160,7 +160,7 @@ impl StromWidgetApp {
         // Title line (calm, static mark — zero continuous 20 FPS repaint loop).
         let (bar, _) = ui.allocate_exact_size(Vec2::new(avail_w, 30.0), Sense::hover());
         let cy = bar.center().y;
-        draw_three_phase(ui.painter(), Pos2::new(bar.left() + 9.0, cy), 18.0, pal);
+        draw_brand_mark(ui.painter(), Pos2::new(bar.left() + 10.0, cy), 20.0, pal);
 
         let btn = 28.0;
         let close_rect =

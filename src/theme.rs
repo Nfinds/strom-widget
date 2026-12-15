@@ -831,48 +831,86 @@ pub fn theme_label(id: &str) -> &'static str {
 }
 
 /// Arc as a polyline: `start` and `sweep` in radians, clockwise on screen, 0 = to the right.
-fn arc_points(center: Pos2, radius: f32, start: f32, sweep: f32) -> Vec<Pos2> {
-    let steps = ((sweep.abs() * radius / 2.0).ceil() as usize).clamp(8, 96);
-    (0..=steps)
-        .map(|i| {
-            let a = start + sweep * (i as f32 / steps as f32);
-            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
-        })
-        .collect()
-}
-
-/// The static three-phase mark (assets/icon.svg): crisp obsidian disc, emerald ring and
-/// three arcs turned 120 degrees against each other. Respects light and dark themes cleanly.
-pub fn draw_three_phase(painter: &egui::Painter, center: Pos2, size: f32, pal: &ThemePalette) {
-    let k = size / 256.0;
-    let small = size * painter.ctx().pixels_per_point() < 24.0;
-    let disc = if pal.is_light {
-        Color32::from_rgb(0x11, 0x12, 0x14)
-    } else {
-        Color32::from_rgb(0x0B, 0x0B, 0x0C)
-    };
-    let ring_col = if pal.is_light {
-        EMERALD_LIGHT_ACCENT
-    } else {
-        EMERALD
-    };
-    painter.circle_filled(center, 122.0 * k, disc);
-    let (ring_r, ring_w) = if small { (110.0, 24.0) } else { (114.0, 16.0) };
-    painter.circle_stroke(center, ring_r * k, Stroke::new(ring_w * k, ring_col));
-    let tau = std::f32::consts::TAU;
-    let arcs: &[(f32, f32)] = if small {
-        &[(36.0, 0.0), (76.0, 0.5)]
-    } else {
-        &[(34.0, 0.0), (60.0, 1.0 / 3.0), (86.0, 2.0 / 3.0)]
-    };
-    let stroke_w = if small { 26.0 } else { 15.0 } * k;
-    for &(r, offset) in arcs {
-        let pts = arc_points(center, r * k, offset * tau, tau * 2.0 / 3.0);
-        painter.add(Shape::line(pts.clone(), Stroke::new(stroke_w, Color32::WHITE)));
-        for p in [pts[0], pts[pts.len() - 1]] {
-            painter.circle_filled(p, stroke_w * 0.5, Color32::WHITE);
-        }
+/// Sculptural Blitz-Monolith brand mark (assets/icon.svg): obsidian rounded tile,
+/// faceted white upper/lower lightning halves with charcoal depth facets and an emerald
+/// diamond core in the center. Crisp at 18–256 px on both dark and light themes.
+pub fn draw_brand_mark(painter: &egui::Painter, center: Pos2, size: f32, pal: &ThemePalette) {
+    let half = size * 0.5;
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    let tile_col = Color32::from_rgb(0x0B, 0x0B, 0x0C);
+    painter.rect_filled(rect, Rounding::same(size * 0.22), tile_col);
+    if !pal.is_light {
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            Rounding::same(size * 0.22),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        );
     }
+
+    // Map normalized 512x512 coordinates into `rect`.
+    let pt = |x: f32, y: f32| -> Pos2 {
+        Pos2::new(
+            center.x - half + (x / 512.0) * size,
+            center.y - half + (y / 512.0) * size,
+        )
+    };
+    let shadow = Color32::from_rgb(0x28, 0x2B, 0x30);
+    let emerald = Color32::from_rgb(0x10, 0x93, 0x6B);
+
+    // Charcoal depth facets (upper-right & lower-right sculptural bevels)
+    painter.add(Shape::convex_polygon(
+        vec![pt(352.0, 58.0), pt(308.0, 84.0), pt(271.0, 177.0), pt(298.0, 195.0)],
+        shadow,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(379.0, 221.0), pt(340.0, 240.0), pt(178.0, 456.0), pt(221.0, 434.0)],
+        shadow,
+        Stroke::NONE,
+    ));
+    // Sculptural white upper bolt plates
+    painter.add(Shape::convex_polygon(
+        vec![pt(264.0, 56.0), pt(349.0, 56.0), pt(307.0, 82.0), pt(218.0, 82.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(216.0, 84.0), pt(305.0, 84.0), pt(268.0, 176.0), pt(215.0, 221.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(214.0, 92.0), pt(212.0, 171.0), pt(173.0, 265.0), pt(133.0, 280.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    // Sculptural white lower bolt plates
+    painter.add(Shape::convex_polygon(
+        vec![pt(325.0, 202.0), pt(379.0, 217.0), pt(340.0, 235.0), pt(280.0, 218.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(277.0, 221.0), pt(337.0, 238.0), pt(204.0, 416.0), pt(238.0, 328.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(213.0, 309.0), pt(235.0, 326.0), pt(197.0, 425.0), pt(177.0, 452.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    // Emerald crystal core suspended in the center split
+    painter.add(Shape::convex_polygon(
+        vec![
+            pt(267.0, 196.0),
+            pt(289.0, 260.0),
+            pt(243.0, 308.0),
+            pt(213.0, 238.0),
+        ],
+        emerald,
+        Stroke::NONE,
+    ));
 }
 
 /// A rounded bar segment with diagonal hatching: shows an estimated component cleanly.

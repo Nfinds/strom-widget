@@ -80,11 +80,12 @@ The composite images in [`docs/img`](img) built from HTML are screenshots of the
 
 | Image | Source | Size |
 |---|---|---|
-| `hero.png` | [`docs/hero/hero.html`](hero/hero.html) | 1600 × 860 |
+| `hero-dark.png` | [`docs/hero/hero.html`](hero/hero.html) | 1600 × 860 |
+| `hero-light.png` | [`docs/hero/hero.html?light`](hero/hero.html) | 1600 × 860 |
 | `tabs.png` | [`docs/hero/tabs.html`](hero/tabs.html) | 1600 × 950 |
 
-The icon is [`assets/icon.svg`](../assets/icon.svg); sizes of 32 px and below in `icon.ico` use
-[`assets/icon-small.svg`](../assets/icon-small.svg).
+The sculptural lightning-monolith icon is [`assets/icon.svg`](../assets/icon.svg); sizes of 32 px
+and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
 
 ## What is in this repository
 
