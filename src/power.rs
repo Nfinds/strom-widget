@@ -1266,9 +1266,9 @@ mod tests {
         };
         assert_eq!(s.taskbar_strip_width(), 192);
         s.strip_sys = true;
-        assert_eq!(s.taskbar_strip_width(), 256);
+        assert_eq!(s.taskbar_strip_width(), 228);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 292);
+        assert_eq!(s.taskbar_strip_width(), 264);
         s.theme = "rail".to_string();
         assert_eq!(s.taskbar_strip_width(), 214);
         s.size = "xs".to_string();

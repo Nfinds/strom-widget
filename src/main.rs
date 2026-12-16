@@ -193,13 +193,14 @@ pub(crate) fn compute_strip_sig(
         _ => 0,
     };
     let dur_min = match layout {
-        theme::SkinLayout::Rail | theme::SkinLayout::Cockpit => 0,
+        theme::SkinLayout::Rail => 0,
+        theme::SkinLayout::Cockpit if settings.strip_shows_sys() => 0,
         _ if dur_s.is_finite() && dur_s > 0.0 => (dur_s / 60.0).floor() as u64,
         _ => 0,
     };
     let sys_sig = match layout {
         theme::SkinLayout::Rail => (0, 0, 0, 0),
-        theme::SkinLayout::Cockpit if settings.sys_addon => (
+        theme::SkinLayout::Cockpit if settings.strip_shows_sys() => (
             sys.cpu.round().clamp(0.0, 100.0) as u8,
             0,
             rate_display_bucket(sys.down),
@@ -1852,6 +1853,192 @@ mod tests {
             }
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_and_cockpit_secondary_tabs_never_overflow_in_german_or_english() {
+        let _locale_guard = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+
+        let dir = std::env::temp_dir().join(format!(
+            "strom-widget-headless-overflow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let settings = selftest::demo_settings();
+        let mut session_mgr = SessionManager::new(dir.clone());
+        selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+        selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+        let sessions_cache = session_mgr.list_sessions(20);
+        let mut sys_view = SysMonView::default();
+        apply_demo_system_data(&mut sys_view);
+        let reading = selftest::demo_reading();
+        let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let shared = Arc::new(Mutex::new(SharedSensorData {
+            seq: 1,
+            sessions_gen: 0,
+            reading: reading.clone(),
+            has_real_reading: true,
+            high_watt_alert_active: false,
+            sys: sys_view.clone(),
+            settings_snap: settings.clone(),
+            expanded: true,
+            ports_wanted: false,
+            auto_probe_web_uis: false,
+            scan_web_requested: false,
+            wake_now: false,
+            active_monitors: vec!["Main Display".to_string(), "Side Display".to_string()],
+            last_strip_sig: None,
+            ws_trim_at: None,
+        }));
+
+        let mut app = StromWidgetApp {
+            price_input_buf: "35".into(),
+            price_input_valid: true,
+            budget_buf: "45".into(),
+            high_watt_alert_buf: "0".into(),
+            rest_w_buf: "35".into(),
+            psu_w_buf: "750".into(),
+            monitor_w_bufs: vec!["38".into(), "28".into()],
+            applied_theme_id: settings.theme.clone(),
+            settings,
+            session_mgr,
+            reading,
+            has_real_reading: true,
+            sys_view,
+            detected_monitors: vec!["Main Display".into(), "Side Display".into()],
+            sensor_shared: shared,
+            sensor_wake: Arc::new(Condvar::new()),
+            probing_allowed: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_sensor_seq: 1,
+            last_sessions_gen: 0,
+            high_watt_alert_active: false,
+            expanded: true,
+            grows_up: true,
+            active_tab: ActiveTab::Settings,
+            chart_range_s: 900,
+            open_spike_idx: None,
+            sys_filter: String::new(),
+            sys_port_filter: PortFilter::All,
+            proc_sort: ProcSort::Ram,
+            web_scan_started_at: None,
+            copy_feedback: None,
+            hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
+            sessions_shown: 20,
+            net_month: true,
+            export_note: None,
+            last_export_dir: None,
+            active_summary: None,
+            summary_title: String::new(),
+            summary_fresh: false,
+            summary_return_tab: ActiveTab::Live,
+            frozen_chart: None,
+            shutdown_armed_until: None,
+            shutdown_scheduled: false,
+            settings_dirty_since: None,
+            claude_bar_open: false,
+            claude_input: String::new(),
+            claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
+            claude_history: Arc::new(Mutex::new(Vec::new())),
+            last_rect_sync: None,
+            initial_style_applied: true,
+            strip_drag: None,
+            last_applied_rect: (0, 0, 0, 0, 0),
+            z_state: Arc::new(AtomicU8::new(0)),
+            sessions_cache,
+            self_test_dir: None,
+            self_test_isolated_appdata: None,
+            self_test_step: 0,
+            self_test_timer: Instant::now(),
+            self_test_waiting: false,
+            self_test_settled_frames: 0,
+            self_test_scroll: None,
+            demo_data: true,
+        };
+
+        let ctx = egui::Context::default();
+        for en in [false, true] {
+            i18n::set_en(en);
+            for sys_addon in [true, false] {
+                app.settings.sys_addon = sys_addon;
+                for skin in ["instrument", "rail", "cockpit"] {
+                    app.settings.theme = skin.to_string();
+                    let pal = ThemePalette::for_id(skin);
+                    theme::set_brand(theme::is_brand_theme(skin));
+                    theme::apply_visuals(&ctx, &pal);
+                    let (ew, eh) = app.expanded_dimensions();
+                    let inner_w = ew as f32 - 28.0;
+
+                    // Verify Settings content fits strictly within expanded width without horizontal overflow.
+                    let mut settings_max_w = 0.0_f32;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(ew as f32, eh as f32),
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)))
+                            .show(ctx, |ui| {
+                                app.render_tab_settings(ui, ctx, &pal);
+                                settings_max_w = ui.min_rect().width();
+                            });
+                    });
+                    assert!(
+                        settings_max_w <= inner_w + 4.0,
+                        "Settings horizontal overflow in skin={skin} en={en} sys_addon={sys_addon}: used {settings_max_w:.1} pt > {inner_w:.1} pt"
+                    );
+
+                    // Verify secondary tabs (Settings + History) and strip with strip_sys toggled both ways render cleanly.
+                    for tab in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings] {
+                        app.active_tab = tab;
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(ew as f32, eh as f32),
+                            )),
+                            ..Default::default()
+                        };
+                        let out = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                app.render_expanded_flyout(ui, ctx, &pal);
+                            });
+                        });
+                        assert!(!out.shapes.is_empty());
+                    }
+
+                    for strip_sys in [false, true] {
+                        app.settings.strip_sys = strip_sys;
+                        let (cw, ch) = app.compact_dimensions();
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(cw as f32, ch as f32),
+                            )),
+                            ..Default::default()
+                        };
+                        let out = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                app.render_compact_strip(ui, ctx, &pal);
+                            });
+                        });
+                        assert!(!out.shapes.is_empty());
+                    }
+                }
+            }
+        }
+
+        i18n::set_en(prev_en);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

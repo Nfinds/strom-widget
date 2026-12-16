@@ -13,10 +13,10 @@ use crate::format::{fmt_clock, fmt_dec, fmt_dur, fmt_euro, fmt_money_ct};
 use crate::i18n::{self, t};
 use crate::power::{class_of, normalize_psu_rating, CpuSource, GpuSource};
 use crate::theme::{
-    card, class_bg_color, draw_battery_icon, draw_check_icon, draw_class_arrow, draw_moon_icon,
-    draw_power_icon, draw_status_badge, draw_warn_triangle_icon, draw_wave_icon, faint, is_brand,
-    number_color, skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_2XL, TYPE_LG, TYPE_MD,
-    TYPE_SM, TYPE_XL, TYPE_XS,
+    card, class_bg_color, draw_battery_icon, draw_check_icon, draw_class_arrow,
+    draw_class_arrow_outlined, draw_moon_icon, draw_power_icon, draw_status_badge,
+    draw_warn_triangle_icon, draw_wave_icon, faint, is_brand, number_color, skin_layout,
+    SkinLayout, StatusIcon, ThemePalette, TYPE_2XL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::ui::{draw_meter_bar, two_columns};
 use crate::{ActiveTab, StromWidgetApp};
@@ -814,7 +814,7 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // 3. ULTRAWIDE COCKPIT (730 x 520 True 2-Column Zero-Scroll!)
+    // 3. ULTRAWIDE COCKPIT (730 x 500 True 2-Column Zero-Scroll!)
     // =========================================================================
     fn render_tab_live_cockpit(
         &mut self,
@@ -834,353 +834,382 @@ impl StromWidgetApp {
         let mut do_goodnight = false;
         let mut do_quit = false;
 
-        // 58% Left Column (Live Hero + Chart + Breakdown) / 42% Right Column (Session + Budget + Spike + Actions)
+        // 58.5% Left Column (Live Hero + Chart + Breakdown) / 41.5% Right Column (Session + Budget + Spike + Actions)
         two_columns(ui, 0.585, 12.0, |left, right| {
             // Left Card 1: Live Hero + Filled Area Chart
-                card(left, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-                    let tariff = tr!(
-                        "Strompreis {} {}/kWh",
-                        "Tariff {} {}/kWh",
-                        fmt_dec(self.settings.price_ct, 1),
-                        i18n::cent_unit()
-                    );
-                    self.render_hero_row(
-                        ui,
-                        pal,
-                        t("Live-Leistung", "Live power"),
-                        &tariff,
-                        TYPE_2XL,
-                    );
-                    ui.add_space(4.0);
-                    let chart_sub = match snap.canonical_avg_w {
-                        Some(avg) => tr!(
-                            "\u{00d8} {:.0} W \u{00b7} Peak {:.0} W",
-                            "Avg {:.0} W \u{00b7} Peak {:.0} W",
-                            avg,
-                            snap.peak_w
-                        ),
-                        None => t("Warte auf Messdaten", "Waiting for readings").to_string(),
-                    };
-                    self.render_chart_with_options(ui, pal, 92.0, Some(&chart_sub), true);
-                });
+            card(left, pal, 10.0, Vec2::new(13.0, 12.0), |ui| {
+                let tariff = tr!(
+                    "Strompreis {} {}/kWh",
+                    "Tariff {} {}/kWh",
+                    fmt_dec(self.settings.price_ct, 1),
+                    i18n::cent_unit()
+                );
+                self.render_hero_row(
+                    ui,
+                    pal,
+                    t("Live-Leistung", "Live power"),
+                    &tariff,
+                    TYPE_2XL,
+                );
+                ui.add_space(6.0);
+                let chart_sub = match snap.canonical_avg_w {
+                    Some(avg) => tr!(
+                        "\u{00d8} {:.0} W \u{00b7} Peak {:.0} W",
+                        "Avg {:.0} W \u{00b7} Peak {:.0} W",
+                        avg,
+                        snap.peak_w
+                    ),
+                    None => t("Warte auf Messdaten", "Waiting for readings").to_string(),
+                };
+                self.render_chart_with_options(ui, pal, 112.0, Some(&chart_sub), true);
+            });
 
-                left.add_space(10.0);
+            left.add_space(10.0);
 
-                // Left Card 2: Graphic Components Breakdown + Semantic Sensor Badge
-                card(left, pal, 10.0, Vec2::new(12.0, 9.0), |ui| {
-                    let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t("Woher die Leistung kommt", "Where the power goes"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
-                                .color(pal.ink),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            draw_status_badge(ui, ic, &lbl, fg, bg, border);
-                        });
+            // Left Card 2: Graphic Components Breakdown + Semantic Sensor Badge
+            card(left, pal, 10.0, Vec2::new(13.0, 11.0), |ui| {
+                let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Woher die Leistung kommt", "Where the power goes"))
+                            .font(FontId::proportional(TYPE_MD))
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        draw_status_badge(ui, ic, &lbl, fg, bg, border);
                     });
-                    ui.add_space(6.0);
-                    self.render_breakdown_rows(ui, pal, true);
                 });
+                ui.add_space(7.0);
+                self.render_breakdown_rows(ui, pal, true);
+            });
 
-                // Right Card 1: Active Session
-                card(right, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-                    ui.horizontal(|ui| {
+            let left_bottom_y = left.min_rect().bottom();
+
+            // Right Card 1: Active Session
+            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Aktive Sitzung", "Active session"))
+                            .font(FontId::proportional(TYPE_MD))
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(t("Aktive Sitzung", "Active session"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
-                                .color(pal.ink),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(tr!(
-                                    "seit {} \u{00b7} {}",
-                                    "since {} \u{00b7} {}",
-                                    fmt_clock(snap.start),
-                                    fmt_dur(snap.dur_s)
-                                ))
-                                .font(FontId::monospace(TYPE_XS))
-                                .color(pal.ink_muted),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(fmt_euro(snap.cost))
-                                .font(FontId::monospace(TYPE_XL))
-                                .strong()
-                                .color(pal.ink),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let avg_str = snap
-                                .canonical_avg_w
-                                .map(|a| tr!("\u{00d8} {:.0} W", "avg {:.0} W", a))
-                                .unwrap_or_else(|| "\u{00d8} \u{2013}".to_string());
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} kWh \u{00b7} {}",
-                                    fmt_dec(snap.wh / 1000.0, 2),
-                                    avg_str
-                                ))
-                                .font(FontId::monospace(TYPE_SM))
-                                .color(pal.ink_muted),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let sep_w = ui.available_width();
-                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(sep_w, 1.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [sep_r.left_center(), sep_r.right_center()],
-                        Stroke::new(1.0_f32, pal.rule),
-                    );
-                    ui.add_space(6.0);
-
-                    let min_str = snap
-                        .min_w
-                        .map(|v| format!("Min {:.0} W", v))
-                        .unwrap_or_else(|| "Min \u{2013}".to_string());
-                    let max_str = format!("Max {:.0} W", snap.max_w);
-                    let third_str = if let Some(temp) = self.reading.gpu_temp.filter(|v| v.is_finite()) {
-                        format!("GPU {:.0} \u{00b0}C", temp)
-                    } else {
-                        format!("CPU {:.0} %", self.reading.util)
-                    };
-                    let (row_r, _) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 15.0), Sense::hover());
-                    let rcy = row_r.center().y;
-                    ui.painter().text(
-                        Pos2::new(row_r.left(), rcy),
-                        egui::Align2::LEFT_CENTER,
-                        min_str,
-                        FontId::monospace(TYPE_XS),
-                        pal.ink_muted,
-                    );
-                    ui.painter().text(
-                        Pos2::new(row_r.center().x, rcy),
-                        egui::Align2::CENTER_CENTER,
-                        max_str,
-                        FontId::monospace(TYPE_XS),
-                        pal.ink_muted,
-                    );
-                    let temp_col = if self.reading.gpu_temp.is_some_and(|t| t >= 90.0) {
-                        pal.danger
-                    } else if self.reading.gpu_temp.is_some_and(|t| t >= 80.0) {
-                        pal.warn
-                    } else {
-                        pal.ink_muted
-                    };
-                    ui.painter().text(
-                        Pos2::new(row_r.right(), rcy),
-                        egui::Align2::RIGHT_CENTER,
-                        third_str,
-                        FontId::monospace(TYPE_XS),
-                        temp_col,
-                    );
-                });
-
-                right.add_space(10.0);
-
-                // Right Card 2: Monthly Budget
-                card(right, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-                    if let Some(ref b) = budget {
-                        let (b_col, b_ic) = if b.peak_share >= 1.0 {
-                            (pal.danger, StatusIcon::WarnTriangle)
-                        } else if b.peak_share >= 0.80 {
-                            (pal.warn, StatusIcon::WarnTriangle)
-                        } else {
-                            (pal.ok, StatusIcon::Check)
-                        };
-                        let soft = if pal.is_light { 0.11 } else { 0.14 };
-                        let line = if pal.is_light { 0.30 } else { 0.34 };
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("Monatsbudget", "Monthly budget"))
-                                    .font(FontId::proportional(TYPE_MD))
-                                    .strong()
-                                    .color(pal.ink),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                draw_status_badge(
-                                    ui,
-                                    b_ic,
-                                    &format!("{:.0} %", b.share * 100.0),
-                                    b_col,
-                                    b_col.gamma_multiply(soft),
-                                    b_col.gamma_multiply(line),
-                                );
-                            });
-                        });
-                        ui.add_space(7.0);
-                        let (bar_r, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 7.0),
-                            Sense::hover(),
-                        );
-                        draw_meter_bar(
-                            ui.painter(),
-                            bar_r,
-                            b.share.min(1.0),
-                            if b.peak_share >= 1.0 {
-                                pal.danger
-                            } else if b.peak_share >= 0.80 {
-                                pal.warn
-                            } else {
-                                pal.action_solid
-                            },
-                            pal.input_ground,
-                        );
-                        ui.add_space(7.0);
-                        let (sub_r, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 14.0),
-                            Sense::hover(),
-                        );
-                        ui.painter().text(
-                            Pos2::new(sub_r.left(), sub_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)),
-                            FontId::monospace(TYPE_XS),
-                            pal.ink_muted,
-                        );
-                        ui.painter().text(
-                            Pos2::new(sub_r.right(), sub_r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            tr!("Prognose {}", "Forecast {}", fmt_euro(b.projection_ct)),
-                            FontId::monospace(TYPE_XS),
-                            pal.ink_muted,
-                        );
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("Monatsbudget", "Monthly budget"))
-                                    .font(FontId::proportional(TYPE_MD))
-                                    .strong()
-                                    .color(pal.ink),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let set_btn = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(t("Festlegen", "Set limit"))
-                                                .font(FontId::proportional(TYPE_SM))
-                                                .color(pal.action),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                if set_btn.clicked() {
-                                    go_tab = Some(ActiveTab::Settings);
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t(
-                                "Optionales Monatslimit in den Einstellungen aktivieren.",
-                                "Enable an optional monthly limit in Settings.",
+                            RichText::new(tr!(
+                                "seit {} \u{00b7} {}",
+                                "since {} \u{00b7} {}",
+                                fmt_clock(snap.start),
+                                fmt_dur(snap.dur_s)
                             ))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_faint),
+                            .font(FontId::monospace(TYPE_XS))
+                            .color(pal.ink_muted),
                         );
-                    }
+                    });
                 });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(fmt_euro(snap.cost))
+                            .font(FontId::monospace(TYPE_XL))
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let avg_str = snap
+                            .canonical_avg_w
+                            .map(|a| tr!("\u{00d8} {:.0} W", "avg {:.0} W", a))
+                            .unwrap_or_else(|| "\u{00d8} \u{2013}".to_string());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} kWh \u{00b7} {}",
+                                fmt_dec(snap.wh / 1000.0, 2),
+                                avg_str
+                            ))
+                            .font(FontId::monospace(TYPE_SM))
+                            .color(pal.ink_muted),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                let sep_w = ui.available_width();
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(sep_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [sep_r.left_center(), sep_r.right_center()],
+                    Stroke::new(1.0_f32, pal.rule),
+                );
+                ui.add_space(10.0);
 
-                right.add_space(10.0);
+                let min_str = snap
+                    .min_w
+                    .map(|v| format!("Min {:.0} W", v))
+                    .unwrap_or_else(|| "Min \u{2013}".to_string());
+                let max_str = format!("Max {:.0} W", snap.max_w);
+                let third_str = if let Some(temp) = self.reading.gpu_temp.filter(|v| v.is_finite())
+                {
+                    format!("GPU {:.0} \u{00b0}C", temp)
+                } else {
+                    format!("CPU {:.0} %", self.reading.util)
+                };
+                let (row_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+                let rcy = row_r.center().y;
+                ui.painter().text(
+                    Pos2::new(row_r.left(), rcy),
+                    egui::Align2::LEFT_CENTER,
+                    min_str,
+                    FontId::monospace(TYPE_XS),
+                    pal.ink_muted,
+                );
+                ui.painter().text(
+                    Pos2::new(row_r.center().x, rcy),
+                    egui::Align2::CENTER_CENTER,
+                    max_str,
+                    FontId::monospace(TYPE_XS),
+                    pal.ink_muted,
+                );
+                let temp_col = if self.reading.gpu_temp.is_some_and(|t| t >= 90.0) {
+                    pal.danger
+                } else if self.reading.gpu_temp.is_some_and(|t| t >= 80.0) {
+                    pal.warn
+                } else {
+                    pal.ink_muted
+                };
+                ui.painter().text(
+                    Pos2::new(row_r.right(), rcy),
+                    egui::Align2::RIGHT_CENTER,
+                    third_str,
+                    FontId::monospace(TYPE_XS),
+                    temp_col,
+                );
+            });
 
-                // Right Card 3: Latest Spike
-                card(right, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+            right.add_space(12.0);
+
+            // Right Card 2: Monthly Budget
+            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+                if let Some(ref b) = budget {
+                    let (b_col, b_ic) = if b.peak_share >= 1.0 {
+                        (pal.danger, StatusIcon::WarnTriangle)
+                    } else if b.peak_share >= 0.80 {
+                        (pal.warn, StatusIcon::WarnTriangle)
+                    } else {
+                        (pal.ok, StatusIcon::Check)
+                    };
                     let soft = if pal.is_light { 0.11 } else { 0.14 };
                     let line = if pal.is_light { 0.30 } else { 0.34 };
-                    if let Some(ref sp) = snap.latest_spike {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("Letzte Lastspitze", "Latest spike"))
-                                    .font(FontId::proportional(TYPE_MD))
-                                    .strong()
-                                    .color(pal.ink),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                draw_status_badge(
-                                    ui,
-                                    StatusIcon::WarnTriangle,
-                                    &format!("+{:.0} W", sp.rise_w),
-                                    pal.warn,
-                                    pal.warn.gamma_multiply(soft),
-                                    pal.warn.gamma_multiply(line),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        let (row_r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 18.0),
-                            Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let clip = Rect::from_min_max(
-                            row_r.min,
-                            Pos2::new((row_r.right() - 62.0).max(row_r.left() + 40.0), row_r.bottom()),
-                        );
-                        ui.painter().with_clip_rect(clip).text(
-                            Pos2::new(row_r.left(), row_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            tr!(
-                                "{} \u{00b7} {} \u{00b7} bis {:.0} W",
-                                "{} \u{00b7} {} \u{00b7} up to {:.0} W",
-                                sp.label,
-                                fmt_clock(sp.start),
-                                sp.peak
-                            ),
-                            FontId::proportional(TYPE_SM),
-                            if resp.hovered() { pal.action } else { pal.ink },
-                        );
-                        ui.painter().text(
-                            Pos2::new(row_r.right(), row_r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            format!("+{}", fmt_money_ct(sp.extra_ct)),
-                            FontId::monospace(TYPE_SM),
-                            pal.warn,
-                        );
-                        if resp.clicked() {
-                            open_spikes = Some(Some(sp.idx));
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("Letzte Lastspitze", "Latest spike"))
-                                    .font(FontId::proportional(TYPE_MD))
-                                    .strong()
-                                    .color(pal.ink),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                draw_status_badge(
-                                    ui,
-                                    StatusIcon::Check,
-                                    t("Stabil", "Calm"),
-                                    pal.ok,
-                                    pal.ok.gamma_multiply(soft),
-                                    pal.ok.gamma_multiply(line),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(t(
-                                "Noch keine Lastspitze in dieser Sitzung.",
-                                "No power spikes recorded in this session yet.",
-                            ))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_faint),
+                            RichText::new(t("Monatsbudget", "Monthly budget"))
+                                .font(FontId::proportional(TYPE_MD))
+                                .strong()
+                                .color(pal.ink),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_status_badge(
+                                ui,
+                                b_ic,
+                                &format!("{:.0} %", b.share * 100.0),
+                                b_col,
+                                b_col.gamma_multiply(soft),
+                                b_col.gamma_multiply(line),
+                            );
+                        });
+                    });
+                    ui.add_space(12.0);
+                    let (bar_r, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                    draw_meter_bar(
+                        ui.painter(),
+                        bar_r,
+                        b.share.min(1.0),
+                        if b.peak_share >= 1.0 {
+                            pal.danger
+                        } else if b.peak_share >= 0.80 {
+                            pal.warn
+                        } else {
+                            pal.action_solid
+                        },
+                        pal.input_ground,
+                    );
+                    ui.add_space(12.0);
+                    let (sub_r, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 17.0), Sense::hover());
+                    ui.painter().text(
+                        Pos2::new(sub_r.left(), sub_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)),
+                        FontId::monospace(TYPE_XS),
+                        pal.ink_muted,
+                    );
+                    ui.painter().text(
+                        Pos2::new(sub_r.right(), sub_r.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        tr!("Prognose {}", "Forecast {}", fmt_euro(b.projection_ct)),
+                        FontId::monospace(TYPE_XS),
+                        pal.ink_muted,
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("Monatsbudget", "Monthly budget"))
+                                .font(FontId::proportional(TYPE_MD))
+                                .strong()
+                                .color(pal.ink),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let set_btn = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(t("Festlegen", "Set limit"))
+                                            .font(FontId::proportional(TYPE_SM))
+                                            .color(pal.action),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if set_btn.clicked() {
+                                go_tab = Some(ActiveTab::Settings);
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(t(
+                            "Optionales Monatslimit in den Einstellungen aktivieren.",
+                            "Enable an optional monthly limit in Settings.",
+                        ))
+                        .font(FontId::proportional(TYPE_XS))
+                        .color(pal.ink_faint),
+                    );
+                }
+            });
+
+            right.add_space(12.0);
+
+            // Right Card 3: Latest Spike
+            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+                let soft = if pal.is_light { 0.11 } else { 0.14 };
+                let line = if pal.is_light { 0.30 } else { 0.34 };
+                if let Some(ref sp) = snap.latest_spike {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("Letzte Lastspitze", "Latest spike"))
+                                .font(FontId::proportional(TYPE_MD))
+                                .strong()
+                                .color(pal.ink),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_status_badge(
+                                ui,
+                                StatusIcon::WarnTriangle,
+                                &format!("+{:.0} W", sp.rise_w),
+                                pal.warn,
+                                pal.warn.gamma_multiply(soft),
+                                pal.warn.gamma_multiply(line),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let (row_r, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let top_y = row_r.top() + 9.0;
+                    let bot_y = row_r.bottom() - 7.0;
+                    let clip = Rect::from_min_max(
+                        row_r.min,
+                        Pos2::new((row_r.right() - 62.0).max(row_r.left() + 40.0), row_r.bottom()),
+                    );
+                    ui.painter().with_clip_rect(clip).text(
+                        Pos2::new(row_r.left(), top_y),
+                        egui::Align2::LEFT_CENTER,
+                        tr!(
+                            "{} \u{00b7} {} \u{00b7} bis {:.0} W",
+                            "{} \u{00b7} {} \u{00b7} up to {:.0} W",
+                            sp.label,
+                            fmt_clock(sp.start),
+                            sp.peak
+                        ),
+                        FontId::proportional(TYPE_SM),
+                        if resp.hovered() { pal.action } else { pal.ink },
+                    );
+                    ui.painter().text(
+                        Pos2::new(row_r.right(), top_y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("+{}", fmt_money_ct(sp.extra_ct)),
+                        FontId::monospace(TYPE_SM),
+                        pal.warn,
+                    );
+                    let count_sub = if snap.spike_count == 1 {
+                        t("1 Spitze in dieser Sitzung", "1 spike in this session").to_string()
+                    } else {
+                        tr!(
+                            "{} Spitzen in dieser Sitzung",
+                            "{} spikes in this session",
+                            snap.spike_count
+                        )
+                    };
+                    ui.painter().text(
+                        Pos2::new(row_r.left(), bot_y),
+                        egui::Align2::LEFT_CENTER,
+                        count_sub,
+                        FontId::proportional(TYPE_XS),
+                        pal.ink_faint,
+                    );
+                    ui.painter().text(
+                        Pos2::new(row_r.right(), bot_y),
+                        egui::Align2::RIGHT_CENTER,
+                        t("Details \u{2192}", "Details \u{2192}"),
+                        FontId::proportional(TYPE_XS),
+                        if resp.hovered() {
+                            pal.action
+                        } else {
+                            pal.ink_faint
+                        },
+                    );
+                    if resp.clicked() {
+                        open_spikes = Some(Some(sp.idx));
                     }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("Letzte Lastspitze", "Latest spike"))
+                                .font(FontId::proportional(TYPE_MD))
+                                .strong()
+                                .color(pal.ink),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_status_badge(
+                                ui,
+                                StatusIcon::Check,
+                                t("Stabil", "Calm"),
+                                pal.ok,
+                                pal.ok.gamma_multiply(soft),
+                                pal.ok.gamma_multiply(line),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(t(
+                            "Noch keine Lastspitze in dieser Sitzung.",
+                            "No power spikes recorded in this session yet.",
+                        ))
+                        .font(FontId::proportional(TYPE_XS))
+                        .color(pal.ink_faint),
+                    );
+                }
+            });
 
-                right.add_space(10.0);
+            // Align bottom action bar flush with the bottom edge of the left column (zero dead void).
+            let action_h = 36.0;
+            let align_gap = (left_bottom_y - action_h - right.cursor().top()).max(10.0);
+            right.add_space(align_gap);
 
-                // Bottom Action Row inside Right Column: [🌙 Good night (flex)] [Claude] [⏻ Quit (coral-red)]
-                let row_w = right.available_width();
-                let (act_rect, _) = right.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::hover());
+            // Bottom Action Row inside Right Column: [🌙 Good night (flex)] [Claude] [⏻ Quit (coral-red)]
+            let row_w = right.available_width();
+            let (act_rect, _) = right.allocate_exact_size(Vec2::new(row_w, action_h), Sense::hover());
                 let gap = 6.0;
                 let quit_w = 34.0;
                 let claude_w = 64.0;
@@ -1457,25 +1486,26 @@ impl StromWidgetApp {
         let cur_cls = class_of(self.reading.watts);
         let classes = ["A", "B", "C", "D", "E", "F", "G"];
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
         let gap = 3.0;
         let seg_w = ((w - gap * 6.0) / 7.0).max(16.0);
         for (i, &cls) in classes.iter().enumerate() {
             let active = cls == cur_cls;
-            let r = Rect::from_min_size(
-                Pos2::new(rect.left() + i as f32 * (seg_w + gap), rect.top()),
-                Vec2::new(seg_w, rect.height()),
+            let mut r = Rect::from_min_size(
+                Pos2::new(rect.left() + i as f32 * (seg_w + gap), rect.top() + 1.0),
+                Vec2::new(seg_w, rect.height() - 2.0),
             );
+            if active && i == 0 {
+                r.min.x += 0.5;
+            }
             let bg = class_bg_color(cls);
             let fill = if active { bg } else { bg.gamma_multiply(0.28) };
-            draw_class_arrow(ui.painter(), r, 5.0, fill, cls, pal, TYPE_XS);
-            if active {
-                ui.painter().rect_stroke(
-                    r.expand(0.5),
-                    Rounding::same(2.0),
-                    Stroke::new(1.2_f32, pal.ink),
-                );
-            }
+            let outline = if active {
+                Stroke::new(1.5_f32, pal.ink)
+            } else {
+                Stroke::NONE
+            };
+            draw_class_arrow_outlined(ui.painter(), r, 5.0, fill, cls, pal, TYPE_XS, outline);
         }
     }
 

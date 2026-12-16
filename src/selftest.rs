@@ -524,7 +524,7 @@ impl StromWidgetApp {
 
         // Wait until the viewport has actually resized to the active skin's target logical
         // dimensions (with a bounded 2.5 s fallback for tiny clamped screens) plus >= 3 settled
-        // frames so multi-skin transitions (Instrument 460x720, Rail 490x650, Cockpit 730x520,
+        // frames so multi-skin transitions (Instrument 460x720, Rail 490x650, Cockpit 730x500,
         // Label 460x740, and all 3 strips) never capture a stale pre-resize frame.
         let step_idx = self.self_test_step as usize;
         let cur_sz = ctx.screen_rect().size();

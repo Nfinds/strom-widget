@@ -125,8 +125,8 @@ pub fn skin_subtitle(id: &str) -> &'static str {
             "490 \u{00d7} 650 \u{00b7} Quiet surface, hairlines & keyboard dock 1\u{2013}4",
         ),
         crate::theme::SkinLayout::Cockpit => t(
-            "730 \u{00d7} 520 \u{00b7} 2-Spalten-Ultrawide mit Live-Sparkline",
-            "730 \u{00d7} 520 \u{00b7} 2-column ultrawide with live sparkline",
+            "730 \u{00d7} 500 \u{00b7} 2-Spalten-Ultrawide mit Live-Sparkline",
+            "730 \u{00d7} 500 \u{00b7} 2-column ultrawide with live sparkline",
         ),
         crate::theme::SkinLayout::Label => t(
             "460 \u{00d7} 740 \u{00b7} Klassisches EU-Energielabel A\u{2013}G",

@@ -81,7 +81,7 @@ pub fn expanded_window_size(id: &str) -> (i32, i32) {
     match skin_layout(id) {
         SkinLayout::Instrument => (460, 720),
         SkinLayout::Rail => (490, 650),
-        SkinLayout::Cockpit => (730, 520),
+        SkinLayout::Cockpit => (730, 500),
         SkinLayout::Label => (460, 740),
     }
 }
@@ -106,9 +106,9 @@ pub fn strip_window_width(id: &str, size_m: bool, show_sys: bool) -> i32 {
         SkinLayout::Instrument | SkinLayout::Label => {
             if show_sys {
                 if size_m {
-                    292
+                    264
                 } else {
-                    256
+                    228
                 }
             } else if size_m {
                 220
@@ -401,6 +401,31 @@ pub fn draw_class_arrow(
     pal: &ThemePalette,
     font_size: f32,
 ) {
+    draw_class_arrow_outlined(
+        painter,
+        rect,
+        tip_width,
+        fill,
+        text,
+        pal,
+        font_size,
+        Stroke::NONE,
+    );
+}
+
+/// Draws the signature EU Energy Label pointed arrow with an optional polygon-matched outline
+/// stroke (5-vertex closed chevron contour, never a rectangular bounding box).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_class_arrow_outlined(
+    painter: &egui::Painter,
+    rect: Rect,
+    tip_width: f32,
+    fill: Color32,
+    text: &str,
+    pal: &ThemePalette,
+    font_size: f32,
+    outline: Stroke,
+) {
     if is_brand() {
         let badge = Rect::from_min_size(rect.min, Vec2::new(rect.height() + 7.0, rect.height()));
         let semantic = match text {
@@ -418,7 +443,7 @@ pub fn draw_class_arrow(
             FontId::monospace(font_size),
             semantic,
         );
-        let _ = (tip_width, fill);
+        let _ = (tip_width, fill, outline);
         return;
     }
     let left = rect.left();
@@ -436,7 +461,10 @@ pub fn draw_class_arrow(
         Pos2::new(left, bottom),
     ];
 
-    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+    painter.add(Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+    if outline.width > 0.0 && outline.color != Color32::TRANSPARENT {
+        painter.add(Shape::closed_line(pts, outline));
+    }
 
     // Pick dark or white text based on actual WCAG contrast against `fill`.
     let dark_ink = Color32::from_rgb(0x07, 0x09, 0x0C);
@@ -489,21 +517,13 @@ pub fn draw_top_sheen(painter: &egui::Painter, rect: Rect, rounding: f32, color:
 }
 
 /// Micro-icon kinds rendered inside `draw_status_badge`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusIcon {
     Check,
     Wave,
     WarnTriangle,
-    Bolt,
-    Calendar,
-    Pulse,
-    Cpu,
     Shield,
-    Power,
-    Copy,
     Battery(Option<u8>),
-    None,
 }
 
 fn icon_pt(center: Pos2, size: f32, nx: f32, ny: f32) -> Pos2 {
@@ -693,27 +713,6 @@ pub fn draw_power_icon(painter: &egui::Painter, center: Pos2, size: f32, color: 
     );
 }
 
-/// Crisp vector two-sheet copy icon for clipboard actions.
-pub fn draw_copy_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    if !size.is_finite() || size <= 0.0 {
-        return;
-    }
-    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.8), color);
-    let front = Rect::from_min_max(
-        icon_pt(center, size, -0.14, -0.14),
-        icon_pt(center, size, 0.38, 0.38),
-    );
-    painter.rect_stroke(front, Rounding::same((size * 0.12).clamp(1.0, 2.2)), stroke);
-    let back_l = vec![
-        icon_pt(center, size, -0.14, 0.16),
-        icon_pt(center, size, -0.36, 0.16),
-        icon_pt(center, size, -0.36, -0.36),
-        icon_pt(center, size, 0.16, -0.36),
-        icon_pt(center, size, 0.16, -0.14),
-    ];
-    painter.add(Shape::line(back_l, stroke));
-}
-
 /// Renders a crisp Nativ+ status pill with a vector micro-icon and short label.
 pub fn draw_status_badge(
     ui: &mut egui::Ui,
@@ -728,9 +727,8 @@ pub fn draw_status_badge(
         FontId::proportional(TYPE_SM),
         fg,
     );
-    let has_icon = !matches!(icon_kind, StatusIcon::None);
-    let icon_w = if has_icon { 11.0 } else { 0.0 };
-    let gap = if has_icon && !label.is_empty() { 4.5 } else { 0.0 };
+    let icon_w = 11.0;
+    let gap = if !label.is_empty() { 4.5 } else { 0.0 };
     let pad_x = 7.0;
     let h = (galley.size().y + 5.0).max(20.0);
     let total_w = pad_x * 2.0 + icon_w + gap + galley.size().x;
@@ -740,28 +738,19 @@ pub fn draw_status_badge(
     painter.rect(rect, Rounding::same(6.0), bg, Stroke::new(1.0_f32, border));
 
     let cy = rect.center().y;
-    if has_icon {
-        let ic = Pos2::new(rect.left() + pad_x + icon_w * 0.5, cy);
-        match icon_kind {
-            StatusIcon::Check => draw_check_icon(painter, ic, 10.5, fg),
-            StatusIcon::Wave => draw_wave_icon(painter, ic, 10.5, fg),
-            StatusIcon::WarnTriangle => draw_warn_triangle_icon(painter, ic, 10.5, fg),
-            StatusIcon::Bolt => draw_bolt_icon(painter, ic, 10.5, fg),
-            StatusIcon::Calendar => draw_calendar_icon(painter, ic, 10.5, fg),
-            StatusIcon::Pulse => draw_pulse_icon(painter, ic, 10.5, fg),
-            StatusIcon::Cpu => draw_cpu_icon(painter, ic, 10.5, fg),
-            StatusIcon::Shield => draw_shield_icon(painter, ic, 10.5, fg),
-            StatusIcon::Power => draw_power_icon(painter, ic, 10.5, fg),
-            StatusIcon::Copy => draw_copy_icon(painter, ic, 10.5, fg),
-            StatusIcon::Battery(pct) => {
-                draw_battery_icon(
-                    painter,
-                    Rect::from_center_size(ic, Vec2::new(12.0, 8.0)),
-                    pct,
-                    fg,
-                );
-            }
-            StatusIcon::None => {}
+    let ic = Pos2::new(rect.left() + pad_x + icon_w * 0.5, cy);
+    match icon_kind {
+        StatusIcon::Check => draw_check_icon(painter, ic, 10.5, fg),
+        StatusIcon::Wave => draw_wave_icon(painter, ic, 10.5, fg),
+        StatusIcon::WarnTriangle => draw_warn_triangle_icon(painter, ic, 10.5, fg),
+        StatusIcon::Shield => draw_shield_icon(painter, ic, 10.5, fg),
+        StatusIcon::Battery(pct) => {
+            draw_battery_icon(
+                painter,
+                Rect::from_center_size(ic, Vec2::new(12.0, 8.0)),
+                pct,
+                fg,
+            );
         }
     }
 
@@ -1310,8 +1299,8 @@ mod tests {
         assert_eq!(expanded_window_size("instrument_light"), (460, 720));
         assert_eq!(expanded_window_size("rail"), (490, 650));
         assert_eq!(expanded_window_size("rail_light"), (490, 650));
-        assert_eq!(expanded_window_size("cockpit"), (730, 520));
-        assert_eq!(expanded_window_size("cockpit_light"), (730, 520));
+        assert_eq!(expanded_window_size("cockpit"), (730, 500));
+        assert_eq!(expanded_window_size("cockpit_light"), (730, 500));
         assert_eq!(expanded_window_size("label"), (460, 740));
 
         assert_eq!(strip_window_width("rail", false, false), 180);
@@ -1320,10 +1309,10 @@ mod tests {
         assert_eq!(strip_window_width("cockpit", true, true), 336);
         assert_eq!(strip_window_width("instrument", false, false), 192);
         assert_eq!(strip_window_width("instrument", true, false), 220);
-        assert_eq!(strip_window_width("instrument", false, true), 256);
-        assert_eq!(strip_window_width("instrument", true, true), 292);
+        assert_eq!(strip_window_width("instrument", false, true), 228);
+        assert_eq!(strip_window_width("instrument", true, true), 264);
         assert_eq!(strip_window_width("label", false, false), 192);
-        assert_eq!(strip_window_width("label", true, true), 292);
+        assert_eq!(strip_window_width("label", true, true), 264);
 
         // Light vs dark palette flags
         assert!(!ThemePalette::for_id("instrument").is_light);
@@ -1355,15 +1344,8 @@ mod tests {
                         StatusIcon::Check,
                         StatusIcon::Wave,
                         StatusIcon::WarnTriangle,
-                        StatusIcon::Bolt,
-                        StatusIcon::Calendar,
-                        StatusIcon::Pulse,
-                        StatusIcon::Cpu,
                         StatusIcon::Shield,
-                        StatusIcon::Power,
-                        StatusIcon::Copy,
                         StatusIcon::Battery(Some(74)),
-                        StatusIcon::None,
                     ];
                     for kind in icons {
                         draw_status_badge(
@@ -1375,6 +1357,24 @@ mod tests {
                             pal.ok.gamma_multiply(0.32),
                         );
                     }
+                    // Also exercise standalone tab/toolbar icons and outlined EU chevron polygon
+                    draw_bolt_icon(ui.painter(), Pos2::new(12.0, 12.0), 12.0, pal.ink);
+                    draw_calendar_icon(ui.painter(), Pos2::new(28.0, 12.0), 12.0, pal.ink);
+                    draw_pulse_icon(ui.painter(), Pos2::new(44.0, 12.0), 12.0, pal.ink);
+                    draw_cpu_icon(ui.painter(), Pos2::new(60.0, 12.0), 12.0, pal.ink);
+                    draw_power_icon(ui.painter(), Pos2::new(76.0, 12.0), 12.0, pal.danger);
+                    set_brand(false);
+                    draw_class_arrow_outlined(
+                        ui.painter(),
+                        Rect::from_min_size(Pos2::new(90.0, 4.0), Vec2::new(40.0, 18.0)),
+                        5.0,
+                        class_bg_color("B"),
+                        "B",
+                        &pal,
+                        TYPE_XS,
+                        Stroke::new(1.5_f32, pal.ink),
+                    );
+                    set_brand(true);
                 });
                 // Guard edge-case inputs: zero/NaN sizes never panic
                 draw_check_icon(ui.painter(), Pos2::ZERO, 0.0, pal.ok);

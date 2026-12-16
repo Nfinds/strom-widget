@@ -327,7 +327,7 @@ impl StromWidgetApp {
                     );
                     x += if size_m { 7.0 } else { 5.5 };
 
-                    if self.settings.sys_addon {
+                    if show_sys {
                         draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
                         let down_g = painter.layout_no_wrap(
                             fmt_rate(self.sys_view.down),
@@ -456,8 +456,7 @@ impl StromWidgetApp {
                     );
                     x += if size_m { 8.0 } else { 6.5 };
 
-                    let avail_bar_w =
-                        (content_right - x - 6.0).clamp(32.0, if size_m { 78.0 } else { 66.0 });
+                    let avail_bar_w = (content_right - x - 8.0).max(28.0);
                     let bar_h = 4.5;
                     let bar_gap = 4.5;
                     let top_bar_y = cy - bar_h - bar_gap * 0.5;

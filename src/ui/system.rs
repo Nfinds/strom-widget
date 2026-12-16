@@ -759,15 +759,19 @@ fn render_port_list(
                 open_rect
             };
             let fill = if oresp.hovered() {
-                pal.action
+                if pal.is_light {
+                    pal.action.gamma_multiply(0.86)
+                } else {
+                    Color32::from_rgb(0x45, 0xDF, 0xAA)
+                }
             } else {
-                pal.action_solid
+                pal.action
             };
             ui.painter().rect(
                 odraw,
                 Rounding::same(6.0),
                 fill,
-                Stroke::new(1.0_f32, pal.action.gamma_multiply(0.55)),
+                Stroke::new(1.0_f32, fill),
             );
             let og = ui.painter().layout_no_wrap(
                 open_lbl.to_string(),

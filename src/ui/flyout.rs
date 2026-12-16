@@ -3,8 +3,8 @@
 //!    icon tab bar with emerald underline, calm neutral footer + hover-red Quit.
 //! 2. `SkinLayout::Rail` (490 x 650): Seamless ground topbar, edge-to-edge hairline zones on Now,
 //!    and bottom 4-tab Keyboard Dock (`1 Now · 2 History · 3 Network · 4 System`).
-//! 3. `SkinLayout::Cockpit` (730 x 520): Compact 44 px Command Topbar with inline center tabs,
-//!    quiet `1-5 · Esc` hint pill, and zero-scroll 2-column workspaces in every tab.
+//! 3. `SkinLayout::Cockpit` (730 x 500): Compact 44 px Command Topbar with inline center tabs,
+//!    dynamic shortcut hint (`1-5 · Esc` / `1-3 · Esc`), and zero-scroll 2-column workspaces.
 //! 4. `SkinLayout::Label` (460 x 740): Preserved EU Energy Label A-G polished with Nativ+ surfaces,
 //!    adaptive compact live pill, graphic breakdown bars, and red danger semantics.
 
@@ -426,9 +426,9 @@ impl StromWidgetApp {
             tx += tab_w;
         }
 
-        // Settings gear icon button on the right
+        // Settings gear icon button on the right (single underline indicator matching sibling tabs)
         let gear_on = self.active_tab == ActiveTab::Settings;
-        let gear_resp = icon_button(ui, gear_rect, "inst_gear_btn", pal, gear_on);
+        let gear_resp = icon_button(ui, gear_rect, "inst_gear_btn", pal, false);
         draw_gear_icon(
             ui.painter(),
             gear_rect.center(),
@@ -805,8 +805,13 @@ impl StromWidgetApp {
                 pal.ink_muted
             },
         );
+        let settings_key = if self.settings.sys_addon { "5" } else { "3" };
         if gear_resp
-            .on_hover_text(t("Einstellungen (5)", "Settings (5)"))
+            .on_hover_text(format!(
+                "{} ({})",
+                t("Einstellungen", "Settings"),
+                settings_key
+            ))
             .clicked()
         {
             self.switch_tab(ActiveTab::Settings);
@@ -952,7 +957,7 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // 3. ULTRAWIDE COCKPIT (730 x 520 — 2-Column Zero-Scroll!)
+    // 3. ULTRAWIDE COCKPIT (730 x 500 — 2-Column Zero-Scroll!)
     // =========================================================================
     fn render_flyout_cockpit(
         &mut self,
@@ -1042,49 +1047,159 @@ impl StromWidgetApp {
             pal.ink,
         );
 
-        // Right controls: Quiet `1-5 · Esc` hint pill + Pin + Close
+        // Right controls:
+        // - On Overview (Live), keep the topbar ultra-calm: static shortcut hint (`1-5 · Esc` or
+        //   `1-3 · Esc`) + Pin + Close (Good night / Claude / Quit live in the right column).
+        // - On secondary tabs, expose compact Good night, Claude, and Quit controls directly in the
+        //   topbar so every action stays reachable without returning to Overview.
         let btn = 26.0;
         let close_rect = Rect::from_min_size(
             Pos2::new(bar.right() - pad_x - btn, cy - btn * 0.5),
             Vec2::splat(btn),
         );
-        let pin_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let (pin_rect, right_controls_left) = if self.active_tab == ActiveTab::Live {
+            let pin_r = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+            let tab_range = if self.settings.sys_addon {
+                "1\u{2013}5"
+            } else {
+                "1\u{2013}3"
+            };
+            let hint_txt = format!("{} \u{00b7} Esc", tab_range);
+            let hg = ui.painter().layout_no_wrap(
+                hint_txt,
+                FontId::monospace(TYPE_XS),
+                pal.ink_faint,
+            );
+            let hw = hg.size().x + 12.0;
+            let hint_rect = Rect::from_min_size(
+                Pos2::new(pin_r.left() - 8.0 - hw, cy - 10.5),
+                Vec2::new(hw, 21.0),
+            );
+            ui.painter().rect(
+                hint_rect,
+                Rounding::same(5.0),
+                pal.input_ground,
+                Stroke::new(1.0_f32, pal.rule),
+            );
+            ui.painter()
+                .galley(hint_rect.center() - hg.size() * 0.5, hg, pal.ink_faint);
+            ui.interact(hint_rect, egui::Id::new("cockpit_kbd_hint"), Sense::hover())
+                .on_hover_text(tr!(
+                    "Tasten: {} Tabs \u{00b7} Strg+K Claude \u{00b7} Esc Einklappen",
+                    "Shortcuts: {} tabs \u{00b7} Ctrl+K Claude \u{00b7} Esc collapse",
+                    tab_range
+                ));
+            (pin_r, hint_rect.left())
+        } else {
+            let quit_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+            let pin_r = quit_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+            let moon_rect = pin_r.translate(Vec2::new(-btn - 4.0, 0.0));
 
-        let hint_txt = t("1\u{2013}5 \u{00b7} Esc", "1\u{2013}5 \u{00b7} Esc");
-        let hg = ui.painter().layout_no_wrap(
-            hint_txt.to_string(),
-            FontId::monospace(TYPE_XS),
-            pal.ink_faint,
-        );
-        let hw = hg.size().x + 12.0;
-        let hint_rect = Rect::from_min_size(
-            Pos2::new(pin_rect.left() - 8.0 - hw, cy - 10.5),
-            Vec2::new(hw, 21.0),
-        );
-        let hint_resp = ui
-            .interact(hint_rect, egui::Id::new("cockpit_kbd_hint"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().rect(
-            hint_rect,
-            Rounding::same(5.0),
-            if hint_resp.hovered() {
+            // Compact Quit button (turns coral-red on hover)
+            let quit_resp = ui
+                .interact(quit_rect, egui::Id::new("cockpit_hdr_quit"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if quit_resp.hovered() {
+                ui.painter().rect(
+                    quit_rect,
+                    Rounding::same(7.0),
+                    pal.danger.gamma_multiply(if pal.is_light { 0.11 } else { 0.16 }),
+                    Stroke::new(1.0_f32, pal.danger.gamma_multiply(0.42)),
+                );
+            }
+            draw_power_icon(
+                ui.painter(),
+                quit_rect.center(),
+                12.0,
+                if quit_resp.hovered() {
+                    pal.danger
+                } else {
+                    pal.ink_muted
+                },
+            );
+            if quit_resp
+                .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
+                .clicked()
+            {
+                self.shutdown_cleanly();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+
+            // Compact Good night / Receipt icon button
+            let moon_resp = icon_button(ui, moon_rect, "cockpit_hdr_night", pal, false);
+            let moon_bg = if moon_resp.hovered() {
                 pal.hover
             } else {
-                pal.input_ground
-            },
-            Stroke::new(1.0_f32, pal.rule),
-        );
-        ui.painter()
-            .galley(hint_rect.center() - hg.size() * 0.5, hg, pal.ink_faint);
-        if hint_resp
-            .on_hover_text(t(
-                "Tasten: 1\u{2013}5 Tabs \u{00b7} Strg+K Claude \u{00b7} Esc Einklappen",
-                "Shortcuts: 1\u{2013}5 tabs \u{00b7} Ctrl+K Claude \u{00b7} Esc collapse",
-            ))
-            .clicked()
-        {
-            self.claude_bar_open = !self.claude_bar_open;
-        }
+                pal.card
+            };
+            draw_moon_icon(
+                ui.painter(),
+                moon_rect.center(),
+                if moon_resp.hovered() {
+                    pal.ink
+                } else {
+                    pal.ink_muted
+                },
+                moon_bg,
+            );
+            if moon_resp
+                .on_hover_text(t(
+                    "Gute Nacht: Session abschlie\u{00df}en & Beleg zeigen",
+                    "Good night: end session & show receipt",
+                ))
+                .clicked()
+            {
+                self.trigger_goodnight(ctx);
+            }
+
+            // Explicit Claude toggle pill button
+            let cl_on = self.claude_bar_open;
+            let cg = ui.painter().layout_no_wrap(
+                "Claude".to_string(),
+                FontId::proportional(TYPE_XS),
+                if cl_on { pal.action } else { pal.ink },
+            );
+            let cw = cg.size().x + 14.0;
+            let cl_rect = Rect::from_min_size(
+                Pos2::new(moon_rect.left() - 6.0 - cw, cy - 11.0),
+                Vec2::new(cw, 22.0),
+            );
+            let cl_resp = ui
+                .interact(cl_rect, egui::Id::new("cockpit_hdr_claude"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect(
+                cl_rect,
+                Rounding::same(6.0),
+                if cl_on {
+                    pal.action.gamma_multiply(if pal.is_light { 0.11 } else { 0.16 })
+                } else if cl_resp.hovered() {
+                    pal.hover
+                } else {
+                    pal.input_ground
+                },
+                Stroke::new(
+                    1.0_f32,
+                    if cl_on {
+                        pal.action.gamma_multiply(0.55)
+                    } else {
+                        pal.rule_strong
+                    },
+                ),
+            );
+            ui.painter().galley(
+                cl_rect.center() - cg.size() * 0.5,
+                cg,
+                if cl_on { pal.action } else { pal.ink },
+            );
+            if cl_resp
+                .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
+                .clicked()
+            {
+                self.claude_bar_open = !self.claude_bar_open;
+            }
+
+            (pin_r, cl_rect.left())
+        };
 
         // Center inline tabs (`Overview · History · Network · System [N] · [Receipt] · ⚙`)
         let port_count = self.sys_view.all_ports.len();
@@ -1140,7 +1255,7 @@ impl StromWidgetApp {
         let gear_w = 28.0;
         let total_tabs_w: f32 = tab_specs.iter().map(|s| s.5).sum::<f32>() + 4.0 + gear_w;
         let min_x = bar.left() + 142.0;
-        let max_x = (hint_rect.left() - 10.0 - total_tabs_w).max(min_x);
+        let max_x = (right_controls_left - 10.0 - total_tabs_w).max(min_x);
         let mut tx = (bar.center().x - total_tabs_w * 0.5).clamp(min_x, max_x);
 
         for (tab_id, title, key_hint, tg, bg, tw) in tab_specs {
@@ -1195,10 +1310,10 @@ impl StromWidgetApp {
             tx += tw;
         }
 
-        // Settings gear right beside center tabs
+        // Settings gear right beside center tabs (single underline indicator matching sibling tabs)
         let gear_on = self.active_tab == ActiveTab::Settings;
         let gear_rect = Rect::from_min_size(Pos2::new(tx + 4.0, cy - 14.0), Vec2::splat(28.0));
-        let gear_resp = icon_button(ui, gear_rect, "cockpit_gear_btn", pal, gear_on);
+        let gear_resp = icon_button(ui, gear_rect, "cockpit_gear_btn", pal, false);
         draw_gear_icon(
             ui.painter(),
             gear_rect.center(),

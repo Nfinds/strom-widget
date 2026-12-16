@@ -348,7 +348,7 @@ pub(crate) fn compute_taskbar_rect_pure(
 
 /// Pure desktop-corner coordinate layout (`"tr"`, `"tc"`, `"br"`, `"tl"`, `"bl"`) using the monitor
 /// work area and effective DPI. Clamps BOTH expanded width and height to `work - 16` so wide skins
-/// such as `Cockpit` (`730x520`) never clip on small or 150%-DPI screens.
+/// such as `Cockpit` (`730x500`) never clip on small or 150%-DPI screens.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_desktop_rect_pure(
     work: RECT,
@@ -1136,9 +1136,9 @@ mod tests {
     #[test]
     fn cockpit_dynamic_sizing_clamps_both_width_and_height_within_work_area() {
         let (cw, ch) = crate::theme::expanded_window_size("cockpit");
-        assert_eq!((cw, ch), (730, 520));
+        assert_eq!((cw, ch), (730, 500));
 
-        // 1. Ultrawide 3440x1440 @ 100% DPI -> full 730x520 Cockpit fits unclipped.
+        // 1. Ultrawide 3440x1440 @ 100% DPI -> full 730x500 Cockpit fits unclipped.
         let uw = TaskbarGeometry {
             taskbar_left: 0,
             taskbar_top: 1392,
@@ -1152,12 +1152,12 @@ mod tests {
             scale_factor: 1.0,
         };
         let (x, y, w, h, _) = compute_taskbar_rect_pure(uw, true, 298, cw, ch, 0);
-        assert_eq!((w, h), (730.0, 520.0));
+        assert_eq!((w, h), (730.0, 500.0));
         assert!(x >= 8.0 && x + w <= 3440.0 - 8.0);
         assert!(y >= 8.0 && y + h <= 1392.0 - 8.0);
 
         // 2. Small / high-DPI laptop: 1024x768 @ 150% DPI => 682.67 x 512 logical, work height 472 pt.
-        // Both Cockpit width (730) AND height (520) MUST clamp cleanly to work - 16!
+        // Both Cockpit width (730) AND height (500) MUST clamp cleanly to work - 16!
         let small = TaskbarGeometry {
             taskbar_left: 0,
             taskbar_top: 708,
@@ -1225,20 +1225,20 @@ mod tests {
             bottom: 1020,
         };
 
-        // Cockpit (730x520) MUST fit unclipped inside 1280x680 logical work area across taskbar & corners!
+        // Cockpit (730x500) MUST fit unclipped inside 1280x680 logical work area across taskbar & corners!
         let (cw, ch) = crate::theme::expanded_window_size("cockpit");
         let strip_cw = crate::theme::strip_window_width("cockpit", false, true);
         let (cx, cy, w, h, grows_up) =
             compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0);
         assert!(grows_up);
-        assert_eq!((w, h), (730.0, 520.0));
+        assert_eq!((w, h), (730.0, 500.0));
         assert!(cx >= 8.0 && cx + w <= 1280.0 - 8.0, "cockpit x={cx}, right={}", cx + w);
         assert!(cy >= 8.0 && cy + h <= 680.0 - 8.0, "cockpit y={cy}, bottom={}", cy + h);
 
         for placement in ["tr", "tc", "br"] {
             let (dx, dy, dw, dh, _) =
                 compute_desktop_rect_pure(laptop_work, 1.5, placement, true, strip_cw, 48, cw, ch);
-            assert_eq!((dw, dh), (730.0, 520.0), "placement={placement}");
+            assert_eq!((dw, dh), (730.0, 500.0), "placement={placement}");
             assert!(dx >= 8.0 && dx + dw <= 1280.0 - 8.0, "placement={placement} dx={dx}");
             assert!(dy >= 8.0 && dy + dh <= 680.0 - 8.0, "placement={placement} dy={dy}");
         }

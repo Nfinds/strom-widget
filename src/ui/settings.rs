@@ -189,38 +189,32 @@ impl StromWidgetApp {
                     });
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                let ofs = self.settings.taskbar_offset_x;
+                let small_btn = |s: &str| {
+                    egui::Button::new(
+                        RichText::new(s)
+                            .font(FontId::proportional(TYPE_SM))
+                            .color(pal.ink),
+                    )
+                    .fill(pal.input_ground)
+                    .stroke(Stroke::new(1.0_f32, pal.rule))
+                    .rounding(Rounding::same(5.0))
+                };
+                if compact {
                     ui.label(
                         RichText::new(t("Versatz (oder Streifen ziehen)", "Offset (or drag strip)"))
                             .font(FontId::proportional(TYPE_SM))
                             .color(pal.ink_muted),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ofs = self.settings.taskbar_offset_x;
-                        let small = |s: &str| {
-                            egui::Button::new(
-                                RichText::new(s)
-                                    .font(FontId::proportional(TYPE_SM))
-                                    .color(pal.ink),
-                            )
-                            .fill(pal.input_ground)
-                            .stroke(Stroke::new(1.0_f32, pal.rule))
-                            .rounding(Rounding::same(5.0))
-                        };
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
                         if ui
-                            .add(small(t("Zur\u{00fc}cksetzen", "Reset")))
+                            .add(small_btn("\u{25c0} 10"))
                             .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t("10 px nach links", "10 px to the left"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, 0);
-                        }
-                        if ui
-                            .add(small("10 \u{25b6}"))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(t("10 px nach rechts", "10 px to the right"))
-                            .clicked()
-                        {
-                            self.nudge_taskbar_offset(ctx, ofs + 10);
+                            self.nudge_taskbar_offset(ctx, ofs - 10);
                         }
                         ui.label(
                             RichText::new(format!("{} px", ofs))
@@ -228,15 +222,63 @@ impl StromWidgetApp {
                                 .color(pal.ink),
                         );
                         if ui
-                            .add(small("\u{25c0} 10"))
+                            .add(small_btn("10 \u{25b6}"))
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(t("10 px nach links", "10 px to the left"))
+                            .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, ofs - 10);
+                            self.nudge_taskbar_offset(ctx, ofs + 10);
+                        }
+                        if ui
+                            .add(small_btn(t("Zur\u{00fc}cksetzen", "Reset")))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.nudge_taskbar_offset(ctx, 0);
                         }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t(
+                                "Versatz (oder Streifen ziehen)",
+                                "Offset (or drag strip)",
+                            ))
+                            .font(FontId::proportional(TYPE_SM))
+                            .color(pal.ink_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(small_btn(t("Zur\u{00fc}cksetzen", "Reset")))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.nudge_taskbar_offset(ctx, 0);
+                            }
+                            if ui
+                                .add(small_btn("10 \u{25b6}"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(t("10 px nach rechts", "10 px to the right"))
+                                .clicked()
+                            {
+                                self.nudge_taskbar_offset(ctx, ofs + 10);
+                            }
+                            ui.label(
+                                RichText::new(format!("{} px", ofs))
+                                    .font(FontId::monospace(TYPE_SM))
+                                    .color(pal.ink),
+                            );
+                            if ui
+                                .add(small_btn("\u{25c0} 10"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(t("10 px nach links", "10 px to the left"))
+                                .clicked()
+                            {
+                                self.nudge_taskbar_offset(ctx, ofs - 10);
+                            }
+                        });
+                    });
+                }
             }
 
             ui.add_space(6.0);
@@ -497,16 +539,17 @@ impl StromWidgetApp {
             ui.add_space(6.0);
 
             // Measurement mode
-            ui.horizontal(|ui| {
+            if compact {
                 ui.label(
                     RichText::new(t("Messmodus", "Measurement mode"))
                         .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
                     for (code, lbl) in [
-                        ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
                         ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
+                        ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
                     ] {
                         let on = self.settings.mode == code;
                         if ui
@@ -519,7 +562,31 @@ impl StromWidgetApp {
                         }
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Messmodus", "Measurement mode"))
+                            .font(FontId::proportional(TYPE_SM))
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for (code, lbl) in [
+                            ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
+                            ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
+                        ] {
+                            let on = self.settings.mode == code;
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.mode = code.to_string();
+                                self.save_settings_now();
+                            }
+                        }
+                    });
+                });
+            }
 
             ui.add_space(5.0);
 
@@ -592,10 +659,14 @@ impl StromWidgetApp {
             // Rest of system wattage
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t(
-                        "Rest-System (Mainboard, RAM, NVMe)",
-                        "Rest of system (board, RAM, NVMe)",
-                    ))
+                    RichText::new(if compact {
+                        t("Rest-System (Board, RAM)", "Rest of system")
+                    } else {
+                        t(
+                            "Rest-System (Mainboard, RAM, NVMe)",
+                            "Rest of system (board, RAM, NVMe)",
+                        )
+                    })
                     .font(FontId::proportional(TYPE_SM))
                     .color(pal.ink),
                 );
@@ -746,7 +817,26 @@ impl StromWidgetApp {
         // ---------------------------------------------------------------------
         // SECTION 3: SYSTEM ADD-ON & BEHAVIOR
         // ---------------------------------------------------------------------
-        section_title(ui, pal, t("System & Verhalten", "System & behavior"), "");
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t("System & Verhalten", "System & behavior"))
+                    .font(FontId::proportional(TYPE_MD))
+                    .color(pal.ink_muted),
+            );
+            if self.settings.sys_addon && !self.settings.auto_probe_web_uis {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    draw_status_badge(
+                        ui,
+                        StatusIcon::Shield,
+                        t("OAuth-sicher", "OAuth-safe"),
+                        pal.ok,
+                        pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
+                        pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 }),
+                    );
+                });
+            }
+        });
+        ui.add_space(4.0);
         card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
             if ui
                 .checkbox(
@@ -774,8 +864,28 @@ impl StromWidgetApp {
                 self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);
             }
-            if self.settings.sys_addon
-                && ui
+            if self.settings.sys_addon {
+                if skin_layout(&self.settings.theme) == SkinLayout::Rail {
+                    let mut disabled_val = false;
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut disabled_val,
+                            t(
+                                "CPU, RAM und Netz auch in der Leiste zeigen",
+                                "Also show CPU, RAM and network in the strip",
+                            ),
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(t(
+                            "Minimal-Kapsel im Silent-Rail-Skin zeigt nur Watt & Kosten.",
+                            "Minimal capsule in Silent Rail skin shows watts & cost only.",
+                        ))
+                        .font(FontId::proportional(TYPE_XS))
+                        .color(pal.ink_faint),
+                    );
+                } else if ui
                     .checkbox(
                         &mut self.settings.strip_sys,
                         t(
@@ -784,38 +894,25 @@ impl StromWidgetApp {
                         ),
                     )
                     .changed()
-            {
-                self.save_settings_now();
-                self.sync_window_geometry(ctx, true);
+                {
+                    self.save_settings_now();
+                    self.sync_window_geometry(ctx, true);
+                }
             }
             if self.settings.sys_addon {
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.settings.auto_probe_web_uis,
-                            t(
-                                "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
-                                "Auto-scan local web interfaces (System tab only)",
-                            ),
-                        )
-                        .changed()
-                    {
-                        self.save_settings_now();
-                        self.sync_sensor_flags(false);
-                    }
-                    if !self.settings.auto_probe_web_uis {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            draw_status_badge(
-                                ui,
-                                StatusIcon::Shield,
-                                t("OAuth-sicher", "OAuth-safe"),
-                                pal.ok,
-                                pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-                                pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 }),
-                            );
-                        });
-                    }
-                });
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_probe_web_uis,
+                        t(
+                            "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
+                            "Auto-scan local web interfaces (System tab only)",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.save_settings_now();
+                    self.sync_sensor_flags(false);
+                }
                 ui.label(
                     RichText::new(t(
                         "Aus (Standard) sch\u{00fc}tzt lokale OAuth-Logins (rclone, gh, gcloud usw.) vor ungewollten Port-Anfragen.",
