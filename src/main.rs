@@ -426,7 +426,7 @@ impl StromWidgetApp {
         Self::configure_fonts(&cc.egui_ctx);
         let init_pal = ThemePalette::for_id(&settings.theme);
         theme::set_brand(theme::is_brand_theme(&settings.theme));
-        theme::apply_egui_visuals(&cc.egui_ctx, &init_pal);
+        theme::apply_visuals(&cc.egui_ctx, &init_pal);
         let applied_theme_id = settings.theme.clone();
 
         let in_self_test = self_test_dir.is_some();
@@ -975,13 +975,14 @@ impl StromWidgetApp {
             } else {
                 (232, 48, 18)
             };
+            let w = base_w.max(self.settings.taskbar_strip_width());
             let h = base_h + if self.settings.strip_shows_sys() { sys_h } else { 0 };
-            (base_w, h)
+            (w, h)
         }
     }
 
     fn expanded_dimensions(&self) -> (i32, i32) {
-        (456, 800)
+        theme::expanded_window_size(&self.settings.theme)
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, force: bool) {
@@ -1257,8 +1258,9 @@ impl eframe::App for StromWidgetApp {
         let pal = ThemePalette::for_id(&self.settings.theme);
         theme::set_brand(theme::is_brand_theme(&self.settings.theme));
         if self.applied_theme_id != self.settings.theme {
-            theme::apply_egui_visuals(ctx, &pal);
+            theme::apply_visuals(ctx, &pal);
             self.applied_theme_id = self.settings.theme.clone();
+            self.sync_window_geometry(ctx, true);
         }
         let alpha = if self.expanded {
             1.0
@@ -1364,13 +1366,14 @@ fn main() -> eframe::Result<()> {
     } else {
         (232.0, 64.0)
     };
+    let (ew, eh) = theme::expanded_window_size(&settings.theme);
     let (ix, iy, iw, ih, _) = compute_window_rect(
         &settings.placement,
         false,
         cw as i32,
         ch as i32,
-        456,
-        800,
+        ew,
+        eh,
         settings.taskbar_offset_x,
         1.0,
         settings.taskbar_display == "secondary",

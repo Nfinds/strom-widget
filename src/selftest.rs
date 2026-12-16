@@ -102,7 +102,7 @@ pub(crate) fn demo_settings() -> Settings {
         placement: "taskbar".to_string(),
         autostart: false,
         opacity: 100,
-        theme: "brand".to_string(),
+        theme: "instrument".to_string(),
         sys_addon: true,
         strip_sys: true,
         monthly_budget: 45.0,
@@ -279,19 +279,19 @@ impl StromWidgetApp {
                 4 => self.switch_tab(ActiveTab::System),
                 5 => self.switch_tab(ActiveTab::Settings),
                 6 => {
-                    self.settings.theme = "brand_light".to_string();
-                    let light_pal = theme::ThemePalette::for_id("brand_light");
+                    self.settings.theme = "instrument_light".to_string();
+                    let light_pal = theme::ThemePalette::for_id("instrument_light");
                     theme::set_brand(true);
-                    theme::apply_egui_visuals(ctx, &light_pal);
-                    self.applied_theme_id = "brand_light".to_string();
+                    theme::apply_visuals(ctx, &light_pal);
+                    self.applied_theme_id = "instrument_light".to_string();
                     self.switch_tab(ActiveTab::Live);
                 }
                 7 => {
-                    self.settings.theme = "brand".to_string();
-                    let dark_pal = theme::ThemePalette::for_id("brand");
+                    self.settings.theme = "instrument".to_string();
+                    let dark_pal = theme::ThemePalette::for_id("instrument");
                     theme::set_brand(true);
-                    theme::apply_egui_visuals(ctx, &dark_pal);
-                    self.applied_theme_id = "brand".to_string();
+                    theme::apply_visuals(ctx, &dark_pal);
+                    self.applied_theme_id = "instrument".to_string();
                     self.open_selftest_summary_receipt();
                 }
                 8 => {

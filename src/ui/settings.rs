@@ -1,11 +1,14 @@
-//! Settings page: placement & appearance (`brand` + `brand_light`), tariff & budget,
-//! PSU 80 PLUS profile, high-wattage alert, active monitor auto-detection (`QueryDisplayConfig`),
-//! and OAuth-safe Web-UI probing toggle.
+//! Settings page: placement & appearance (7 Nativ+ skins with live resize & visuals sync),
+//! tariff & budget, PSU 80 PLUS profile, high-wattage alert, active monitor auto-detection
+//! (`QueryDisplayConfig`), and OAuth-safe Web-UI probing toggle.
 
 use crate::format::fmt_dec;
 use crate::i18n::t;
 use crate::power::{parse_budget, parse_price, MonitorConfig, PSU_RATINGS};
-use crate::theme::{card, section_title, ThemePalette, THEMES, TYPE_MD, TYPE_SM, TYPE_XS};
+use crate::theme::{
+    card, draw_status_badge, section_title, StatusIcon, ThemePalette, THEMES, TYPE_MD, TYPE_SM,
+    TYPE_XS,
+};
 use crate::ui::live::psu_rating_label;
 use crate::{autostart, i18n, theme, StromWidgetApp};
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Stroke, Vec2};
@@ -170,28 +173,40 @@ impl StromWidgetApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Design / Farbschema", "Design / color scheme"))
+                    RichText::new(t("Design / Skin", "Design / skin"))
                         .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let current_name = theme::theme_label(&self.settings.theme);
+                    let active_id = theme::normalize_theme_id(&self.settings.theme);
+                    let current_name = theme::theme_label(active_id);
+                    let mut selected_theme: Option<&'static str> = None;
                     egui::ComboBox::from_id_salt("theme_combo")
                         .selected_text(current_name)
                         .show_ui(ui, |ui| {
                             for &id in THEMES {
                                 let name = theme::theme_label(id);
-                                if ui
-                                    .selectable_label(self.settings.theme == id, name)
-                                    .clicked()
-                                {
-                                    self.settings.theme = id.to_string();
-                                    self.save_settings_now();
+                                if ui.selectable_label(active_id == id, name).clicked() {
+                                    selected_theme = Some(id);
                                 }
                             }
                         });
+                    if let Some(id) = selected_theme {
+                        self.settings.theme = id.to_string();
+                        let next_pal = ThemePalette::for_id(id);
+                        theme::set_brand(theme::is_brand_theme(id));
+                        theme::apply_visuals(ctx, &next_pal);
+                        self.applied_theme_id = id.to_string();
+                        self.save_settings_now();
+                        self.sync_window_geometry(ctx, true);
+                    }
                 });
             });
+            ui.label(
+                RichText::new(i18n::skin_subtitle(&self.settings.theme))
+                    .font(FontId::monospace(TYPE_XS))
+                    .color(pal.ink_faint),
+            );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -712,19 +727,33 @@ impl StromWidgetApp {
                 self.sync_window_geometry(ctx, true);
             }
             if self.settings.sys_addon {
-                if ui
-                    .checkbox(
-                        &mut self.settings.auto_probe_web_uis,
-                        t(
-                            "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
-                            "Auto-scan local web interfaces (System tab only)",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.save_settings_now();
-                    self.sync_sensor_flags(false);
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.auto_probe_web_uis,
+                            t(
+                                "Web-Oberfl\u{00e4}chen automatisch pr\u{00fc}fen (nur im System-Tab)",
+                                "Auto-scan local web interfaces (System tab only)",
+                            ),
+                        )
+                        .changed()
+                    {
+                        self.save_settings_now();
+                        self.sync_sensor_flags(false);
+                    }
+                    if !self.settings.auto_probe_web_uis {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_status_badge(
+                                ui,
+                                StatusIcon::Shield,
+                                t("OAuth-sicher", "OAuth-safe"),
+                                pal.ok,
+                                pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
+                                pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 }),
+                            );
+                        });
+                    }
+                });
                 ui.label(
                     RichText::new(t(
                         "Aus (Standard) sch\u{00fc}tzt lokale OAuth-Logins (rclone, gh, gcloud usw.) vor ungewollten Port-Anfragen.",

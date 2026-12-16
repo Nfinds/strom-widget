@@ -249,9 +249,25 @@ impl StromWidgetApp {
                                 RichText::new(btn_txt)
                                     .font(FontId::proportional(TYPE_SM))
                                     .strong()
-                                    .color(pal.action_ink),
+                                    .color(if is_armed {
+                                        pal.danger_ink
+                                    } else {
+                                        pal.danger
+                                    }),
                             )
-                            .fill(if is_armed { pal.danger } else { pal.action })
+                            .fill(if is_armed {
+                                pal.danger_solid
+                            } else {
+                                pal.danger.gamma_multiply(if pal.is_light { 0.10 } else { 0.14 })
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_armed {
+                                    pal.danger_solid
+                                } else {
+                                    pal.danger.gamma_multiply(0.36)
+                                },
+                            ))
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(0.0, 26.0));
                             if ui

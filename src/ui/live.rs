@@ -219,26 +219,14 @@ impl StromWidgetApp {
     fn render_breakdown(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let r = &self.reading;
         let brand = is_brand();
-        // Distinct, theme-aware shades so every component in the stacked bar is distinguishable.
-        let (gpu_col, rest_col, mon_col, psu_col) = if brand {
-            if pal.is_light {
-                (
-                    Color32::from_rgb(0x1E, 0x29, 0x3B),
-                    Color32::from_rgb(0x47, 0x55, 0x69),
-                    Color32::from_rgb(0x63, 0x5B, 0x9E),
-                    Color32::from_rgb(0x94, 0xA3, 0xB8),
-                )
-            } else {
-                (
-                    Color32::from_rgb(0xE2, 0xE5, 0xEA),
-                    Color32::from_rgb(0x7C, 0x93, 0xB0),
-                    Color32::from_rgb(0x9A, 0x8F, 0xBF),
-                    Color32::from_rgb(0x63, 0x66, 0x6F),
-                )
-            }
-        } else {
-            (pal.net_down, pal.ink_muted, pal.net_up, pal.ink_faint)
-        };
+        // Nativ+ Layer 3 harmonized category indicators across CPU, GPU, Rest, Monitors, and PSU.
+        let (cpu_col, gpu_col, rest_col, mon_col, psu_col) = (
+            pal.cat_cpu,
+            pal.cat_gpu,
+            pal.cat_rest,
+            pal.cat_mon,
+            pal.cat_psu,
+        );
 
         let mon_label = if r.monitor_factor <= 0.05 {
             t("Monitore (aus)", "Monitors (off)").to_string()
@@ -263,7 +251,7 @@ impl StromWidgetApp {
                 t("Prozessor", "Processor"),
                 r.parts.cpu.w,
                 r.parts.cpu.src == "gem.",
-                pal.action,
+                cpu_col,
             ),
             (
                 t("Grafikkarte", "Graphics card"),

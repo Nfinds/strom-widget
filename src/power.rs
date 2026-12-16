@@ -58,8 +58,7 @@ pub struct Settings {
     /// Which taskbar the strip docks into: "secondary" (second screen) or "primary".
     #[serde(default = "default_taskbar_display")]
     pub taskbar_display: String,
-    /// Design generation the settings were last saved with; older files on the old default
-    /// theme ("label") move to the brand theme once.
+    /// Design generation the settings were last saved with (retained for JSON backwards compatibility).
     #[serde(default)]
     pub design_v: u32,
     /// Opt-in automatic HTTP probing for local web UIs while the System tab is open.
@@ -98,8 +97,8 @@ fn default_psu_rating() -> String {
     "gold".to_string()
 }
 
-/// Version 3 is the black, emerald and white brand design (2.2).
-pub const DESIGN_V: u32 = 3;
+/// Version 4 is the Nativ+ 7-skin design system (v2.4).
+pub const DESIGN_V: u32 = 4;
 
 fn default_currency() -> String {
     crate::i18n::system_default_currency().to_string()
@@ -137,7 +136,7 @@ impl Default for Settings {
             placement: "taskbar".to_string(),
             autostart: false,
             opacity: 100,
-            theme: "brand".to_string(),
+            theme: "instrument".to_string(),
             design_v: DESIGN_V,
             sys_addon: true,
             strip_sys: false,
@@ -170,15 +169,9 @@ impl Settings {
         self.sys_addon && self.strip_sys
     }
 
-    /// Width of the strip docked in the taskbar (points): watts, session cost and time,
-    /// chevron, plus the CPU/RAM and network columns when they are switched on.
+    /// Width of the strip docked in the taskbar (points), delegated to the active Nativ+ skin.
     pub fn taskbar_strip_width(&self) -> i32 {
-        match (self.strip_shows_sys(), self.size == "m") {
-            (true, true) => 262,
-            (true, false) => 248,
-            (false, true) => 152,
-            (false, false) => 138,
-        }
+        crate::theme::strip_window_width(&self.theme, self.size == "m", self.strip_shows_sys())
     }
 
     pub fn load() -> Self {
@@ -261,11 +254,7 @@ impl Settings {
                     s.opacity = v.clamp(35, 100) as u8;
                 }
                 if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
-                    s.theme = v.to_string();
-                }
-                let saved_v = obj.get("designV").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if saved_v < DESIGN_V && s.theme == "label" {
-                    s.theme = "brand".to_string();
+                    s.theme = crate::theme::normalize_theme_id(v).to_string();
                 }
                 if let Some(v) = obj.get("sysAddon").and_then(|x| x.as_bool()) {
                     s.sys_addon = v;
@@ -320,7 +309,8 @@ impl Settings {
                 }
             }
         }
-        // Always ensure taskbar mode by default if coming from old Electron config "custom"
+        // Always normalize skin ID so legacy or unknown themes map cleanly to a valid Nativ+ skin.
+        s.theme = crate::theme::normalize_theme_id(&s.theme).to_string();
         s
     }
 
@@ -883,6 +873,7 @@ mod tests {
         let loaded = Settings::load_from(&dir);
         assert!((loaded.price_ct - 32.5).abs() < 1e-6);
         assert_eq!(loaded.taskbar_display, "secondary");
+        assert_eq!(loaded.theme, "instrument");
         assert!(!loaded.auto_probe_web_uis);
         // Swapped cpuIdleW/cpuMaxW sanitized cleanly
         assert_eq!(loaded.cpu_idle_w, 30.0);
@@ -1222,6 +1213,70 @@ mod tests {
         let s3 = Settings::load_from(&dir);
         assert_eq!(s3.bounds, Some(SavedBounds { x: 120, y: 240 }));
         assert_eq!(s3.display_id, Some(987654321));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_load_migrates_legacy_themes_and_delegates_strip_width() {
+        let dir = std::env::temp_dir().join(format!("sw-settings-theme-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        assert_eq!(Settings::default().theme, "instrument");
+
+        let cases = [
+            ("brand", "instrument"),
+            ("brand_light", "instrument_light"),
+            ("label", "label"),
+            ("instrument", "instrument"),
+            ("instrument_light", "instrument_light"),
+            ("rail", "rail"),
+            ("rail_light", "rail_light"),
+            ("cockpit", "cockpit"),
+            ("cockpit_light", "cockpit_light"),
+            ("graphite", "instrument"),
+            ("mica", "instrument"),
+            ("pump", "instrument"),
+            ("taxi", "instrument"),
+            ("ferraris", "instrument"),
+            ("datamatics", "instrument"),
+            ("nord", "instrument"),
+            ("paper", "instrument"),
+            ("receipt", "instrument"),
+            ("unknown_legacy", "instrument"),
+        ];
+
+        for (raw_theme, expected) in cases {
+            let payload = format!(r#"{{"priceCt": 35.0, "theme": "{raw_theme}"}}"#);
+            std::fs::write(dir.join("settings.json"), payload).unwrap();
+            let loaded = Settings::load_from(&dir);
+            assert_eq!(
+                loaded.theme, expected,
+                "raw theme '{raw_theme}' should load as '{expected}'"
+            );
+        }
+
+        // Verify taskbar_strip_width delegates to theme::strip_window_width across skins/sizes.
+        let mut s = Settings {
+            sys_addon: true,
+            strip_sys: false,
+            size: "xs".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(s.taskbar_strip_width(), 192);
+        s.strip_sys = true;
+        assert_eq!(s.taskbar_strip_width(), 256);
+        s.size = "m".to_string();
+        assert_eq!(s.taskbar_strip_width(), 292);
+        s.theme = "rail".to_string();
+        assert_eq!(s.taskbar_strip_width(), 214);
+        s.size = "xs".to_string();
+        assert_eq!(s.taskbar_strip_width(), 180);
+        s.theme = "cockpit".to_string();
+        assert_eq!(s.taskbar_strip_width(), 298);
+        s.size = "m".to_string();
+        assert_eq!(s.taskbar_strip_width(), 336);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

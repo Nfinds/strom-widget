@@ -1,20 +1,21 @@
-// Design System & Theme Tokens for Strom-Widget Rust
-// Implements Design-DNA dark ("brand") and light ("brand_light") palettes, the EU Energy Label
-// ("Energielabel") A-G color system, legacy themes, WCAG 2.1 AA contrast verification,
-// disciplined 6-step typography scale, native egui visuals sync, and custom vector icons.
+// Design System & Theme Tokens for Strom-Widget v2.4.0 (Nativ+ 7-Skin Architecture)
+// Implements Nativ+ 3-layer Obsidian Dark & Polished Light palettes across 4 distinct layouts
+// (Instrument, Silent Telemetry Rail, Ultrawide Cockpit, and EU Energy Label A-G), legacy theme
+// migration, dynamic expanded/strip window geometry, WCAG 2.1 AA contrast verification,
+// disciplined 6-step typography scale, native egui visuals sync, and crisp vector micro-icons.
 
 use crate::power::class_of;
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2, Visuals};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Brand emerald accent used for the three-phase mark and subtle area gradients.
+/// Brand emerald accent used for the Blitz-Monolith mark, solid fills, and subtle area gradients.
 pub const EMERALD: Color32 = Color32::from_rgb(0x10, 0x93, 0x6B);
 /// Bright brand emerald verified >= 9.5:1 on obsidian dark surfaces and against dark button ink.
 pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(0x2B, 0xD2, 0x9A);
-/// Deep brand emerald verified >= 6.0:1 on light surfaces and against pure white button ink.
-pub const EMERALD_LIGHT_ACCENT: Color32 = Color32::from_rgb(0x0A, 0x6B, 0x4D);
-/// Primary ink on dark brand theme.
-pub const BRAND_INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
+/// Deep brand emerald verified >= 4.69:1 across all light surfaces (incl. hover) and 5.93:1 with white ink.
+pub const EMERALD_LIGHT_ACCENT: Color32 = Color32::from_rgb(0x09, 0x72, 0x52);
+/// Primary ink on dark obsidian surfaces.
+pub const BRAND_INK: Color32 = Color32::from_rgb(0xF1, 0xF4, 0xF9);
 
 /// Disciplined 6-step typographic scale (limits egui font-atlas glyph rasterization & RAM).
 pub const TYPE_XS: f32 = 10.0;
@@ -24,14 +25,107 @@ pub const TYPE_LG: f32 = 15.0;
 pub const TYPE_XL: f32 = 20.0;
 pub const TYPE_2XL: f32 = 30.0;
 
-static BRAND: AtomicBool = AtomicBool::new(false);
+static BRAND: AtomicBool = AtomicBool::new(true);
 
-/// Returns true for the brand theme pair (`brand` dark and `brand_light`).
-pub fn is_brand_theme(id: &str) -> bool {
-    id == "brand" || id == "brand_light"
+/// High-level layout family selected by the active skin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinLayout {
+    Instrument,
+    Rail,
+    Cockpit,
+    Label,
 }
 
-/// Switches the module-level brand flag once per frame.
+/// All 7 Nativ+ skin IDs in Settings selector order.
+pub const THEMES: &[&str] = &[
+    "instrument",
+    "instrument_light",
+    "rail",
+    "rail_light",
+    "cockpit",
+    "cockpit_light",
+    "label",
+];
+
+/// Normalizes persisted or legacy `settings.json` theme IDs into one of the 7 canonical skins:
+/// - `"brand"` -> `"instrument"` (Obsidian Instrument Dark default)
+/// - `"brand_light"` -> `"instrument_light"`
+/// - `"label"` -> `"label"` (EU Energy Label A-G, kept)
+/// - Removed legacy novelty skins (`graphite`, `mica`, `pump`, `taxi`, `ferraris`, `datamatics`,
+///   `nord`, `paper`, `receipt`, or unknown) fall back cleanly to `"instrument"`.
+pub fn normalize_theme_id(id: &str) -> &'static str {
+    match id {
+        "instrument" | "brand" => "instrument",
+        "instrument_light" | "brand_light" => "instrument_light",
+        "rail" => "rail",
+        "rail_light" => "rail_light",
+        "cockpit" => "cockpit",
+        "cockpit_light" => "cockpit_light",
+        "label" => "label",
+        _ => "instrument",
+    }
+}
+
+/// Resolves the structural layout family (`Instrument`, `Rail`, `Cockpit`, or `Label`) for a skin ID.
+pub fn skin_layout(id: &str) -> SkinLayout {
+    match normalize_theme_id(id) {
+        "rail" | "rail_light" => SkinLayout::Rail,
+        "cockpit" | "cockpit_light" => SkinLayout::Cockpit,
+        "label" => SkinLayout::Label,
+        _ => SkinLayout::Instrument,
+    }
+}
+
+/// Logical `(width, height)` in points for the expanded flyout of the given skin.
+pub fn expanded_window_size(id: &str) -> (i32, i32) {
+    match skin_layout(id) {
+        SkinLayout::Instrument => (460, 720),
+        SkinLayout::Rail => (490, 650),
+        SkinLayout::Cockpit => (730, 520),
+        SkinLayout::Label => (460, 740),
+    }
+}
+
+/// Logical taskbar strip width in points for the given skin, size preset (`m` vs `xs`), and system add-on state.
+pub fn strip_window_width(id: &str, size_m: bool, show_sys: bool) -> i32 {
+    match skin_layout(id) {
+        SkinLayout::Rail => {
+            if size_m {
+                214
+            } else {
+                180
+            }
+        }
+        SkinLayout::Cockpit => {
+            if size_m {
+                336
+            } else {
+                298
+            }
+        }
+        SkinLayout::Instrument | SkinLayout::Label => {
+            if show_sys {
+                if size_m {
+                    292
+                } else {
+                    256
+                }
+            } else if size_m {
+                220
+            } else {
+                192
+            }
+        }
+    }
+}
+
+/// Returns true for the 6 Nativ+ emerald-accent skins (`instrument*`, `rail*`, `cockpit*`),
+/// and false for the classic EU Energy Label (`label`) skin.
+pub fn is_brand_theme(id: &str) -> bool {
+    skin_layout(id) != SkinLayout::Label
+}
+
+/// Switches the module-level Nativ+ brand flag once per frame.
 pub fn set_brand(brand: bool) {
     BRAND.store(brand, Ordering::Relaxed);
 }
@@ -39,22 +133,6 @@ pub fn set_brand(brand: bool) {
 pub fn is_brand() -> bool {
     BRAND.load(Ordering::Relaxed)
 }
-
-/// All available theme IDs in Settings dropdown order.
-pub const THEMES: &[&str] = &[
-    "brand",
-    "brand_light",
-    "label",
-    "graphite",
-    "mica",
-    "pump",
-    "taxi",
-    "ferraris",
-    "datamatics",
-    "nord",
-    "paper",
-    "receipt",
-];
 
 fn srgb_channel_to_linear(c: u8) -> f64 {
     let s = (c as f64) / 255.0;
@@ -80,6 +158,11 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Nativ+ 3-layer color architecture:
+/// - Surface elevation ladder (`ground` -> `card` -> `input_ground` -> `hover`) + `top_sheen`
+/// - Layer 1: Primary emerald brand accent (`action`, `action_ink`, `action_solid`)
+/// - Layer 2: Fixed semantic colors (`ok`, `warn`, `danger`, `danger_solid`, `danger_ink`)
+/// - Layer 3: Subtle 7px category dots (`cat_cpu`, `cat_gpu`, `cat_rest`, `cat_mon`, `cat_psu`)
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_light: bool,
@@ -90,270 +173,107 @@ pub struct ThemePalette {
     pub rule: Color32,
     pub rule_strong: Color32,
     pub frame: Color32,
+    pub top_sheen: Color32,
     pub ink: Color32,
     pub ink_muted: Color32,
     pub ink_faint: Color32,
     pub action: Color32,
     pub action_ink: Color32,
+    pub action_solid: Color32,
     pub warn: Color32,
     pub danger: Color32,
+    pub danger_solid: Color32,
+    pub danger_ink: Color32,
     pub ok: Color32,
+    pub cat_cpu: Color32,
+    pub cat_gpu: Color32,
+    pub cat_rest: Color32,
+    pub cat_mon: Color32,
+    pub cat_psu: Color32,
     pub net_down: Color32,
     pub net_up: Color32,
 }
 
 impl ThemePalette {
+    /// Deep cool Obsidian palette shared by dark Nativ+ skins (`instrument`, `rail`, `cockpit`) and `label`.
+    fn obsidian_dark() -> Self {
+        Self {
+            is_light: false,
+            ground: Color32::from_rgb(0x09, 0x0B, 0x10),
+            card: Color32::from_rgb(0x10, 0x13, 0x1A),
+            input_ground: Color32::from_rgb(0x17, 0x1B, 0x24),
+            hover: Color32::from_rgb(0x20, 0x26, 0x34),
+            rule: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            rule_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            frame: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            ink: BRAND_INK,
+            ink_muted: Color32::from_rgb(0x9A, 0xA3, 0xB2),
+            ink_faint: Color32::from_rgb(0x84, 0x8E, 0x9F),
+            action: EMERALD_BRIGHT,
+            action_ink: Color32::from_rgb(0x04, 0x15, 0x0F),
+            action_solid: EMERALD,
+            ok: Color32::from_rgb(0x34, 0xD3, 0x99),
+            warn: Color32::from_rgb(0xF5, 0xB9, 0x42),
+            danger: Color32::from_rgb(0xF8, 0x71, 0x71),
+            danger_solid: Color32::from_rgb(0xDC, 0x26, 0x26),
+            danger_ink: Color32::WHITE,
+            cat_cpu: EMERALD_BRIGHT,
+            cat_gpu: Color32::from_rgb(0x38, 0xBD, 0xF8),
+            cat_rest: Color32::from_rgb(0x81, 0x8C, 0xF8),
+            cat_mon: Color32::from_rgb(0xC0, 0x84, 0xFC),
+            cat_psu: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            net_down: EMERALD_BRIGHT,
+            net_up: Color32::from_rgb(0x38, 0xBD, 0xF8),
+        }
+    }
+
+    /// Polished Light palette shared by `instrument_light`, `rail_light`, and `cockpit_light`.
+    /// Every foreground & semantic token is WCAG 2.1 AA >= 4.5:1 across `ground`, `card`,
+    /// `input_ground`, and `hover`.
+    fn polished_light() -> Self {
+        Self {
+            is_light: true,
+            ground: Color32::from_rgb(0xF4, 0xF6, 0xF9),
+            card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            input_ground: Color32::from_rgb(0xEE, 0xF1, 0xF6),
+            hover: Color32::from_rgb(0xDF, 0xE5, 0xEF),
+            rule: Color32::from_rgba_unmultiplied(14, 17, 23, 23),
+            rule_strong: Color32::from_rgba_unmultiplied(14, 17, 23, 41),
+            frame: Color32::from_rgba_unmultiplied(14, 17, 23, 36),
+            top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            ink: Color32::from_rgb(0x0E, 0x11, 0x17),
+            ink_muted: Color32::from_rgb(0x4B, 0x55, 0x65),
+            ink_faint: Color32::from_rgb(0x55, 0x60, 0x70),
+            action: EMERALD_LIGHT_ACCENT,
+            action_ink: Color32::WHITE,
+            action_solid: EMERALD_LIGHT_ACCENT,
+            ok: Color32::from_rgb(0x0D, 0x6E, 0x4D),
+            warn: Color32::from_rgb(0x8F, 0x52, 0x00),
+            danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+            danger_solid: Color32::from_rgb(0xC8, 0x1E, 0x1E),
+            danger_ink: Color32::WHITE,
+            cat_cpu: EMERALD_LIGHT_ACCENT,
+            cat_gpu: Color32::from_rgb(0x03, 0x69, 0xA1),
+            cat_rest: Color32::from_rgb(0x4F, 0x46, 0xE5),
+            cat_mon: Color32::from_rgb(0x84, 0x2A, 0xD8),
+            cat_psu: Color32::from_rgb(0xA4, 0x4B, 0x07),
+            net_down: EMERALD_LIGHT_ACCENT,
+            net_up: Color32::from_rgb(0x03, 0x69, 0xA1),
+        }
+    }
+
     pub fn for_id(theme: &str) -> Self {
-        match theme {
-            "brand" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x00, 0x00, 0x00),
-                card: Color32::from_rgb(0x0B, 0x0B, 0x0C),
-                input_ground: Color32::from_rgb(0x14, 0x14, 0x16),
-                hover: Color32::from_rgb(0x1C, 0x1C, 0x1F),
-                // Design-DNA: 1px translucent light edges on pure black / obsidian surfaces.
-                rule: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                rule_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                frame: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                ink: BRAND_INK,
-                ink_muted: Color32::from_rgb(0xA9, 0xAB, 0xB0),
-                ink_faint: Color32::from_rgb(0x88, 0x8B, 0x92),
-                action: EMERALD_BRIGHT,
-                action_ink: Color32::from_rgb(0x05, 0x13, 0x0E),
-                warn: Color32::from_rgb(0xF5, 0xB8, 0x2E),
-                danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-                ok: EMERALD_BRIGHT,
-                net_down: EMERALD_BRIGHT,
-                net_up: Color32::from_rgb(0xB8, 0xBC, 0xC4),
-            },
-            "brand_light" => Self {
-                is_light: true,
-                ground: Color32::from_rgb(0xF6, 0xF7, 0xF8),
-                card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                input_ground: Color32::from_rgb(0xEC, 0xEE, 0xF0),
-                hover: Color32::from_rgb(0xE3, 0xE6, 0xEA),
-                rule: Color32::from_rgba_unmultiplied(17, 18, 20, 24),
-                rule_strong: Color32::from_rgba_unmultiplied(17, 18, 20, 56),
-                frame: Color32::from_rgba_unmultiplied(17, 18, 20, 38),
-                ink: Color32::from_rgb(0x11, 0x12, 0x14),
-                ink_muted: Color32::from_rgb(0x46, 0x4B, 0x53),
-                ink_faint: Color32::from_rgb(0x59, 0x5F, 0x69),
-                action: EMERALD_LIGHT_ACCENT,
-                action_ink: Color32::WHITE,
-                warn: Color32::from_rgb(0x8F, 0x52, 0x00),
-                danger: Color32::from_rgb(0xC2, 0x1F, 0x28),
-                ok: EMERALD_LIGHT_ACCENT,
-                net_down: EMERALD_LIGHT_ACCENT,
-                net_up: Color32::from_rgb(0x4F, 0x56, 0x61),
-            },
-            "graphite" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x0E, 0x10, 0x13),
-                card: Color32::from_rgb(0x18, 0x1B, 0x20),
-                input_ground: Color32::from_rgb(0x09, 0x0A, 0x0C),
-                hover: Color32::from_rgb(0x20, 0x24, 0x2B),
-                rule: Color32::from_rgb(0x25, 0x29, 0x30),
-                rule_strong: Color32::from_rgb(0x38, 0x3E, 0x47),
-                frame: Color32::from_rgb(0x2C, 0x31, 0x3A),
-                ink: Color32::from_rgb(0xF3, 0xF4, 0xF6),
-                ink_muted: Color32::from_rgb(0xA4, 0xAB, 0xB6),
-                ink_faint: Color32::from_rgb(0x8E, 0x95, 0xA2),
-                action: Color32::from_rgb(0x38, 0xBD, 0xF8),
-                action_ink: Color32::from_rgb(0x04, 0x13, 0x1D),
-                warn: Color32::from_rgb(0xF5, 0xB8, 0x2E),
-                danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-                ok: Color32::from_rgb(0x2B, 0xD2, 0x7F),
-                net_down: Color32::from_rgb(0x5A, 0xB4, 0xFF),
-                net_up: Color32::from_rgb(0xB8, 0x96, 0xFF),
-            },
-            "mica" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x1C, 0x1F, 0x26),
-                card: Color32::from_rgb(0x27, 0x2B, 0x35),
-                input_ground: Color32::from_rgb(0x15, 0x17, 0x1D),
-                hover: Color32::from_rgb(0x2F, 0x34, 0x40),
-                rule: Color32::from_rgb(0x34, 0x39, 0x46),
-                rule_strong: Color32::from_rgb(0x49, 0x50, 0x61),
-                frame: Color32::from_rgb(0x3B, 0x41, 0x4F),
-                ink: Color32::from_rgb(0xF5, 0xF7, 0xFA),
-                ink_muted: Color32::from_rgb(0xB0, 0xB8, 0xC6),
-                ink_faint: Color32::from_rgb(0x9C, 0xA4, 0xB4),
-                action: Color32::from_rgb(0x60, 0xCD, 0xFF),
-                action_ink: Color32::from_rgb(0x05, 0x16, 0x22),
-                warn: Color32::from_rgb(0xF7, 0xC0, 0x3A),
-                danger: Color32::from_rgb(0xFF, 0x78, 0x78),
-                ok: Color32::from_rgb(0x40, 0xDA, 0x8D),
-                net_down: Color32::from_rgb(0x6E, 0xC1, 0xFF),
-                net_up: Color32::from_rgb(0xC5, 0xA6, 0xFF),
-            },
-            "nord" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x24, 0x29, 0x33),
-                card: Color32::from_rgb(0x2E, 0x34, 0x40),
-                input_ground: Color32::from_rgb(0x1D, 0x21, 0x2A),
-                hover: Color32::from_rgb(0x3B, 0x42, 0x52),
-                rule: Color32::from_rgb(0x43, 0x4C, 0x5E),
-                rule_strong: Color32::from_rgb(0x55, 0x60, 0x76),
-                frame: Color32::from_rgb(0x43, 0x4C, 0x5E),
-                ink: Color32::from_rgb(0xEC, 0xEF, 0xF4),
-                ink_muted: Color32::from_rgb(0xD8, 0xDE, 0xE9),
-                ink_faint: Color32::from_rgb(0xA6, 0xB1, 0xC2),
-                action: Color32::from_rgb(0x88, 0xC0, 0xD0),
-                action_ink: Color32::from_rgb(0x1D, 0x21, 0x2A),
-                warn: Color32::from_rgb(0xEB, 0xCB, 0x8B),
-                danger: Color32::from_rgb(0xFF, 0x87, 0x87),
-                ok: Color32::from_rgb(0xA3, 0xDE, 0x8C),
-                net_down: Color32::from_rgb(0x88, 0xC0, 0xD0),
-                net_up: Color32::from_rgb(0xCC, 0xB0, 0xFF),
-            },
-            "pump" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x1B, 0x1E, 0x22),
-                card: Color32::from_rgb(0x0B, 0x0C, 0x0D),
-                input_ground: Color32::from_rgb(0x0F, 0x11, 0x13),
-                hover: Color32::from_rgb(0x25, 0x29, 0x30),
-                rule: Color32::from_rgb(0x2F, 0x34, 0x3A),
-                rule_strong: Color32::from_rgb(0x44, 0x4A, 0x52),
-                frame: Color32::from_rgb(0x3A, 0x40, 0x48),
-                ink: Color32::from_rgb(0xF1, 0xF1, 0xF1),
-                ink_muted: Color32::from_rgb(0xAE, 0xB4, 0xBB),
-                ink_faint: Color32::from_rgb(0x94, 0x9B, 0xA4),
-                action: Color32::from_rgb(0xFF, 0xC6, 0x29),
-                action_ink: Color32::from_rgb(0x16, 0x13, 0x0A),
-                warn: Color32::from_rgb(0xFF, 0xC6, 0x29),
-                danger: Color32::from_rgb(0xFF, 0x6E, 0x6E),
-                ok: Color32::from_rgb(0x3A, 0xD8, 0x88),
-                net_down: Color32::from_rgb(0x63, 0xB8, 0xFF),
-                net_up: Color32::from_rgb(0xC0, 0x9E, 0xFF),
-            },
-            "taxi" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                card: Color32::from_rgb(0x13, 0x13, 0x13),
-                input_ground: Color32::from_rgb(0x05, 0x05, 0x05),
-                hover: Color32::from_rgb(0x1C, 0x1C, 0x1C),
-                rule: Color32::from_rgb(0x26, 0x26, 0x26),
-                rule_strong: Color32::from_rgb(0x3A, 0x3A, 0x3A),
-                frame: Color32::from_rgb(0x33, 0x33, 0x33),
-                ink: Color32::from_rgb(0xED, 0xED, 0xED),
-                ink_muted: Color32::from_rgb(0xA6, 0xA6, 0xA6),
-                ink_faint: Color32::from_rgb(0x8D, 0x8D, 0x8D),
-                action: Color32::from_rgb(0xFF, 0x52, 0x47),
-                action_ink: Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                warn: Color32::from_rgb(0xF5, 0xB8, 0x2E),
-                danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-                ok: Color32::from_rgb(0x2B, 0xD2, 0x7F),
-                net_down: Color32::from_rgb(0x5A, 0xB4, 0xFF),
-                net_up: Color32::from_rgb(0xB8, 0x96, 0xFF),
-            },
-            "ferraris" => Self {
-                is_light: true,
-                ground: Color32::from_rgb(0xE8, 0xE5, 0xDE),
-                card: Color32::from_rgb(0xF3, 0xF1, 0xEC),
-                input_ground: Color32::from_rgb(0xF6, 0xF4, 0xEF),
-                hover: Color32::from_rgb(0xDC, 0xD8, 0xCF),
-                rule: Color32::from_rgb(0xC6, 0xC0, 0xB5),
-                rule_strong: Color32::from_rgb(0x9E, 0x98, 0x8C),
-                frame: Color32::from_rgb(0xB4, 0xAE, 0xA2),
-                ink: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-                ink_muted: Color32::from_rgb(0x4B, 0x48, 0x43),
-                ink_faint: Color32::from_rgb(0x55, 0x52, 0x4C),
-                action: Color32::from_rgb(0xB8, 0x0E, 0x2A),
-                action_ink: Color32::WHITE,
-                warn: Color32::from_rgb(0x82, 0x49, 0x00),
-                danger: Color32::from_rgb(0xB8, 0x0E, 0x2A),
-                ok: Color32::from_rgb(0x09, 0x64, 0x3D),
-                net_down: Color32::from_rgb(0x0A, 0x50, 0xAD),
-                net_up: Color32::from_rgb(0x59, 0x31, 0xA8),
-            },
-            "datamatics" => Self {
-                is_light: false,
-                ground: Color32::from_rgb(0x00, 0x00, 0x00),
-                card: Color32::from_rgb(0x08, 0x08, 0x08),
-                input_ground: Color32::from_rgb(0x00, 0x00, 0x00),
-                hover: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-                rule: Color32::from_rgb(0x4A, 0x4A, 0x4A),
-                rule_strong: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                frame: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                ink_muted: Color32::from_rgb(0xC8, 0xC8, 0xC8),
-                ink_faint: Color32::from_rgb(0x96, 0x96, 0x96),
-                action: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                action_ink: Color32::from_rgb(0x00, 0x00, 0x00),
-                warn: Color32::from_rgb(0xFF, 0xCC, 0x33),
-                danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-                ok: Color32::from_rgb(0x36, 0xE0, 0x8A),
-                net_down: Color32::from_rgb(0x63, 0xBC, 0xFF),
-                net_up: Color32::from_rgb(0xC4, 0xA6, 0xFF),
-            },
-            "paper" => Self {
-                is_light: true,
-                ground: Color32::from_rgb(0xF6, 0xF3, 0xEC),
-                card: Color32::from_rgb(0xFF, 0xFD, 0xF9),
-                input_ground: Color32::from_rgb(0xED, 0xE9, 0xE0),
-                hover: Color32::from_rgb(0xE6, 0xE1, 0xD6),
-                rule: Color32::from_rgb(0xD5, 0xCF, 0xC2),
-                rule_strong: Color32::from_rgb(0xA4, 0x9B, 0x8B),
-                frame: Color32::from_rgb(0xC4, 0xBD, 0xAE),
-                ink: Color32::from_rgb(0x18, 0x17, 0x15),
-                ink_muted: Color32::from_rgb(0x4F, 0x4C, 0x45),
-                ink_faint: Color32::from_rgb(0x5C, 0x58, 0x50),
-                action: Color32::from_rgb(0x00, 0x72, 0x37),
-                action_ink: Color32::WHITE,
-                warn: Color32::from_rgb(0x8A, 0x4E, 0x00),
-                danger: Color32::from_rgb(0xBD, 0x1A, 0x24),
-                ok: Color32::from_rgb(0x00, 0x72, 0x37),
-                net_down: Color32::from_rgb(0x0B, 0x58, 0xBD),
-                net_up: Color32::from_rgb(0x5C, 0x33, 0xAD),
-            },
-            "receipt" => Self {
-                is_light: true,
-                ground: Color32::from_rgb(0xFA, 0xFA, 0xF7),
-                card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                input_ground: Color32::from_rgb(0xEF, 0xEF, 0xEA),
-                hover: Color32::from_rgb(0xE6, 0xE6, 0xE0),
-                rule: Color32::from_rgb(0xDA, 0xDA, 0xD4),
-                rule_strong: Color32::from_rgb(0xAC, 0xAC, 0xA6),
-                frame: Color32::from_rgb(0xCF, 0xCF, 0xC9),
-                ink: Color32::from_rgb(0x11, 0x11, 0x11),
-                ink_muted: Color32::from_rgb(0x4E, 0x4E, 0x4E),
-                ink_faint: Color32::from_rgb(0x5E, 0x5E, 0x5E),
-                action: Color32::from_rgb(0x11, 0x11, 0x11),
-                action_ink: Color32::WHITE,
-                warn: Color32::from_rgb(0x8C, 0x50, 0x00),
-                danger: Color32::from_rgb(0xBE, 0x1A, 0x24),
-                ok: Color32::from_rgb(0x0A, 0x6B, 0x42),
-                net_down: Color32::from_rgb(0x0B, 0x58, 0xBD),
-                net_up: Color32::from_rgb(0x5C, 0x33, 0xAD),
-            },
-            _ => Self {
-                // "label" (Obsidian Linear + EU Energy Label A-G)
-                is_light: false,
-                ground: Color32::from_rgb(0x09, 0x0B, 0x0F),
-                card: Color32::from_rgb(0x10, 0x13, 0x1A),
-                input_ground: Color32::from_rgb(0x07, 0x09, 0x0D),
-                hover: Color32::from_rgb(0x16, 0x1B, 0x25),
-                rule: Color32::from_rgb(0x1D, 0x22, 0x2E),
-                rule_strong: Color32::from_rgb(0x2A, 0x32, 0x42),
-                frame: Color32::from_rgb(0x24, 0x2B, 0x38),
-                ink: Color32::from_rgb(0xF2, 0xF5, 0xF9),
-                ink_muted: Color32::from_rgb(0x98, 0xA2, 0xB3),
-                ink_faint: Color32::from_rgb(0x85, 0x90, 0xA3),
-                action: Color32::from_rgb(0x22, 0xC5, 0x5E),
-                action_ink: Color32::from_rgb(0x04, 0x13, 0x09),
-                warn: Color32::from_rgb(0xF5, 0xB8, 0x2E),
-                danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-                ok: Color32::from_rgb(0x22, 0xC5, 0x5E),
-                net_down: Color32::from_rgb(0x5A, 0xA9, 0xFF),
-                net_up: Color32::from_rgb(0xB4, 0x8C, 0xFF),
-            },
+        match normalize_theme_id(theme) {
+            "instrument_light" | "rail_light" | "cockpit_light" => Self::polished_light(),
+            _ => Self::obsidian_dark(),
         }
     }
 }
 
-/// Synchronizes `egui::Visuals` with the active light/dark `ThemePalette` so native controls
+/// Synchronizes `egui::Visuals` with the active Nativ+ `ThemePalette` so native controls
 /// (TextEdit, ComboBox, Checkbox, Slider, scrollbars, selection highlights, tooltips) match.
-pub fn apply_egui_visuals(ctx: &egui::Context, pal: &ThemePalette) {
+pub fn apply_visuals(ctx: &egui::Context, pal: &ThemePalette) {
     let mut v = if pal.is_light {
         Visuals::light()
     } else {
@@ -363,10 +283,12 @@ pub fn apply_egui_visuals(ctx: &egui::Context, pal: &ThemePalette) {
     v.panel_fill = pal.ground;
     v.window_fill = pal.card;
     v.window_stroke = Stroke::new(1.0_f32, pal.frame);
-    v.window_rounding = Rounding::same(8.0);
+    v.window_rounding = Rounding::same(10.0);
     v.extreme_bg_color = pal.input_ground;
     v.faint_bg_color = pal.card;
-    v.selection.bg_fill = pal.action.gamma_multiply(if pal.is_light { 0.22 } else { 0.28 });
+    v.selection.bg_fill = pal
+        .action_solid
+        .gamma_multiply(if pal.is_light { 0.22 } else { 0.30 });
     v.selection.stroke = Stroke::new(1.0_f32, pal.action);
     v.slider_trailing_fill = true;
 
@@ -438,7 +360,7 @@ pub fn class_number_color_for(cls: &str, pal: &ThemePalette, brand: bool) -> Col
             "D" => Color32::from_rgb(0xFF, 0xF2, 0x38),
             "E" => Color32::from_rgb(0xFD, 0xC0, 0x30),
             "F" => Color32::from_rgb(0xFF, 0x94, 0x57),
-            _ => Color32::from_rgb(0xFF, 0x82, 0x82), // G (>= 4.5:1 even on nord card #2E3440)
+            _ => Color32::from_rgb(0xFF, 0x82, 0x82), // G
         }
     }
 }
@@ -469,7 +391,7 @@ pub fn pct_color(pct: f64, pal: &ThemePalette) -> Color32 {
     class_number_color(cls, pal)
 }
 
-/// Draws the signature EU Energy Label pointed arrow (or crisp outline pill in brand themes).
+/// Draws the signature EU Energy Label pointed arrow (or Nativ+ semantic EU badge in Nativ+ skins).
 pub fn draw_class_arrow(
     painter: &egui::Painter,
     rect: Rect,
@@ -480,26 +402,23 @@ pub fn draw_class_arrow(
     font_size: f32,
 ) {
     if is_brand() {
-        let pill = Rect::from_min_size(rect.min, Vec2::new(rect.height() + 6.0, rect.height()));
-        let stroke_col = if pal.is_light {
-            class_number_color_for(text, pal, false)
-        } else {
-            fill
+        let badge = Rect::from_min_size(rect.min, Vec2::new(rect.height() + 7.0, rect.height()));
+        let semantic = match text {
+            "F" | "G" => pal.danger,
+            "D" | "E" => pal.warn,
+            _ => pal.ok,
         };
-        painter.rect(
-            pill,
-            Rounding::same(rect.height() * 0.5),
-            Color32::TRANSPARENT,
-            Stroke::new(1.5_f32, stroke_col),
-        );
+        let bg = semantic.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 });
+        let border = semantic.gamma_multiply(if pal.is_light { 0.30 } else { 0.34 });
+        painter.rect(badge, Rounding::same(6.0), bg, Stroke::new(1.0_f32, border));
         painter.text(
-            pill.center(),
+            badge.center(),
             egui::Align2::CENTER_CENTER,
             text,
             FontId::monospace(font_size),
-            pal.ink,
+            semantic,
         );
-        let _ = tip_width;
+        let _ = (tip_width, fill);
         return;
     }
     let left = rect.left();
@@ -551,11 +470,318 @@ pub fn draw_gradient_bar(painter: &egui::Painter, rect: Rect, top_col: Color32) 
     painter.add(Shape::Mesh(mesh));
 }
 
-/// Draws a crisp status LED dot (brand accent for local, ink/sky for LAN).
+/// Draws a crisp status LED dot (brand accent for local, sky/net_down for LAN).
 pub fn draw_status_led(painter: &egui::Painter, center: Pos2, is_lan: bool, pal: &ThemePalette) {
-    let col = if is_lan { pal.net_down } else { pal.action };
+    let col = if is_lan { pal.net_up } else { pal.action };
     painter.circle_filled(center, 6.0, col.gamma_multiply(0.20));
     painter.circle_filled(center, 3.2, col);
+}
+
+/// Draws a subtle 1 px top light sheen along the upper inner edge of an elevated card.
+pub fn draw_top_sheen(painter: &egui::Painter, rect: Rect, rounding: f32, color: Color32) {
+    if !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 4.0 {
+        return;
+    }
+    let inset = if rounding.is_finite() {
+        rounding.clamp(1.0, rect.width() * 0.25)
+    } else {
+        4.0
+    };
+    let x0 = rect.left() + inset;
+    let x1 = rect.right() - inset;
+    if x1 > x0 {
+        let y = rect.top() + 0.5;
+        painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, color));
+    }
+}
+
+/// Micro-icon kinds rendered inside `draw_status_badge`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusIcon {
+    Check,
+    Wave,
+    WarnTriangle,
+    Bolt,
+    Calendar,
+    Pulse,
+    Cpu,
+    Shield,
+    Power,
+    Copy,
+    Battery(Option<u8>),
+    None,
+}
+
+fn icon_pt(center: Pos2, size: f32, nx: f32, ny: f32) -> Pos2 {
+    Pos2::new(center.x + nx * size, center.y + ny * size)
+}
+
+/// Crisp vector check mark (`✓`) for measured/ok status badges.
+pub fn draw_check_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.16).clamp(1.3, 2.2), color);
+    let pts = vec![
+        icon_pt(center, size, -0.34, 0.02),
+        icon_pt(center, size, -0.10, 0.26),
+        icon_pt(center, size, 0.36, -0.26),
+    ];
+    painter.add(Shape::line(pts, stroke));
+}
+
+/// Crisp vector wave (`~`) icon for estimated values (`~ Estimated`).
+pub fn draw_wave_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.14).clamp(1.2, 2.0), color);
+    let steps = 10usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let nx = -0.40 + t * 0.80;
+        let ny = -(t * std::f32::consts::TAU).sin() * 0.20;
+        pts.push(icon_pt(center, size, nx, ny));
+    }
+    painter.add(Shape::line(pts, stroke));
+}
+
+/// Crisp vector warning triangle (`!`) for watt alerts and load spikes.
+pub fn draw_warn_triangle_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let sw = (size * 0.13).clamp(1.2, 1.9);
+    let stroke = Stroke::new(sw, color);
+    let tri = vec![
+        icon_pt(center, size, 0.0, -0.38),
+        icon_pt(center, size, 0.40, 0.34),
+        icon_pt(center, size, -0.40, 0.34),
+    ];
+    painter.add(Shape::closed_line(tri, stroke));
+    painter.line_segment(
+        [
+            icon_pt(center, size, 0.0, -0.11),
+            icon_pt(center, size, 0.0, 0.09),
+        ],
+        stroke,
+    );
+    painter.circle_filled(icon_pt(center, size, 0.0, 0.22), (sw * 0.55).max(0.8), color);
+}
+
+/// Crisp vector lightning bolt icon for live power / Now tab.
+pub fn draw_bolt_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.9), color);
+    let pts = vec![
+        icon_pt(center, size, 0.05, -0.42),
+        icon_pt(center, size, -0.34, 0.06),
+        icon_pt(center, size, -0.02, 0.06),
+        icon_pt(center, size, -0.08, 0.42),
+        icon_pt(center, size, 0.34, -0.06),
+        icon_pt(center, size, 0.02, -0.06),
+    ];
+    painter.add(Shape::closed_line(pts, stroke));
+}
+
+/// Crisp vector calendar icon for History tab.
+pub fn draw_calendar_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.8), color);
+    let body = Rect::from_min_max(
+        icon_pt(center, size, -0.36, -0.26),
+        icon_pt(center, size, 0.36, 0.38),
+    );
+    painter.rect_stroke(body, Rounding::same((size * 0.14).clamp(1.2, 2.5)), stroke);
+    painter.line_segment(
+        [
+            icon_pt(center, size, -0.18, -0.40),
+            icon_pt(center, size, -0.18, -0.18),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            icon_pt(center, size, 0.18, -0.40),
+            icon_pt(center, size, 0.18, -0.18),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            icon_pt(center, size, -0.36, -0.04),
+            icon_pt(center, size, 0.36, -0.04),
+        ],
+        stroke,
+    );
+}
+
+/// Crisp vector activity pulse icon for Network tab.
+pub fn draw_pulse_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.14).clamp(1.2, 1.9), color);
+    let pts = vec![
+        icon_pt(center, size, -0.42, 0.0),
+        icon_pt(center, size, -0.24, 0.0),
+        icon_pt(center, size, -0.12, -0.36),
+        icon_pt(center, size, 0.12, 0.36),
+        icon_pt(center, size, 0.24, 0.0),
+        icon_pt(center, size, 0.42, 0.0),
+    ];
+    painter.add(Shape::line(pts, stroke));
+}
+
+/// Crisp vector CPU chip icon for System tab.
+pub fn draw_cpu_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.8), color);
+    let outer = Rect::from_center_size(center, Vec2::splat(size * 0.68));
+    let inner = Rect::from_center_size(center, Vec2::splat(size * 0.28));
+    painter.rect_stroke(outer, Rounding::same((size * 0.14).clamp(1.2, 2.5)), stroke);
+    painter.rect_stroke(inner, Rounding::same(0.8), stroke);
+}
+
+/// Crisp vector shield icon for OAuth-safe badges and safe Web-UI scanning.
+pub fn draw_shield_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.9), color);
+    let pts = vec![
+        icon_pt(center, size, 0.0, -0.40),
+        icon_pt(center, size, 0.34, -0.26),
+        icon_pt(center, size, 0.34, 0.04),
+        icon_pt(center, size, 0.19, 0.26),
+        icon_pt(center, size, 0.0, 0.40),
+        icon_pt(center, size, -0.19, 0.26),
+        icon_pt(center, size, -0.34, 0.04),
+        icon_pt(center, size, -0.34, -0.26),
+    ];
+    painter.add(Shape::closed_line(pts, stroke));
+}
+
+/// Crisp vector power icon for Quit / Shut down PC actions.
+pub fn draw_power_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.14).clamp(1.2, 2.0), color);
+    let radius = size * 0.34;
+    // Open circle arc from -42 deg clockwise around the bottom to +222 deg (open gap at 12 o'clock).
+    let start_deg = -42.0_f32;
+    let end_deg = 222.0_f32;
+    let segs = 14usize;
+    let mut arc = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let deg = start_deg + (end_deg - start_deg) * (i as f32 / segs as f32);
+        let rad = deg.to_radians();
+        arc.push(Pos2::new(
+            center.x + rad.cos() * radius,
+            center.y + rad.sin() * radius,
+        ));
+    }
+    painter.add(Shape::line(arc, stroke));
+    painter.line_segment(
+        [
+            icon_pt(center, size, 0.0, -0.42),
+            icon_pt(center, size, 0.0, -0.02),
+        ],
+        stroke,
+    );
+}
+
+/// Crisp vector two-sheet copy icon for clipboard actions.
+pub fn draw_copy_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.8), color);
+    let front = Rect::from_min_max(
+        icon_pt(center, size, -0.14, -0.14),
+        icon_pt(center, size, 0.38, 0.38),
+    );
+    painter.rect_stroke(front, Rounding::same((size * 0.12).clamp(1.0, 2.2)), stroke);
+    let back_l = vec![
+        icon_pt(center, size, -0.14, 0.16),
+        icon_pt(center, size, -0.36, 0.16),
+        icon_pt(center, size, -0.36, -0.36),
+        icon_pt(center, size, 0.16, -0.36),
+        icon_pt(center, size, 0.16, -0.14),
+    ];
+    painter.add(Shape::line(back_l, stroke));
+}
+
+/// Renders a crisp Nativ+ status pill with a vector micro-icon and short label.
+pub fn draw_status_badge(
+    ui: &mut egui::Ui,
+    icon_kind: StatusIcon,
+    label: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(TYPE_SM),
+        fg,
+    );
+    let has_icon = !matches!(icon_kind, StatusIcon::None);
+    let icon_w = if has_icon { 11.0 } else { 0.0 };
+    let gap = if has_icon && !label.is_empty() { 4.5 } else { 0.0 };
+    let pad_x = 7.0;
+    let h = (galley.size().y + 5.0).max(20.0);
+    let total_w = pad_x * 2.0 + icon_w + gap + galley.size().x;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(rect, Rounding::same(6.0), bg, Stroke::new(1.0_f32, border));
+
+    let cy = rect.center().y;
+    if has_icon {
+        let ic = Pos2::new(rect.left() + pad_x + icon_w * 0.5, cy);
+        match icon_kind {
+            StatusIcon::Check => draw_check_icon(painter, ic, 10.5, fg),
+            StatusIcon::Wave => draw_wave_icon(painter, ic, 10.5, fg),
+            StatusIcon::WarnTriangle => draw_warn_triangle_icon(painter, ic, 10.5, fg),
+            StatusIcon::Bolt => draw_bolt_icon(painter, ic, 10.5, fg),
+            StatusIcon::Calendar => draw_calendar_icon(painter, ic, 10.5, fg),
+            StatusIcon::Pulse => draw_pulse_icon(painter, ic, 10.5, fg),
+            StatusIcon::Cpu => draw_cpu_icon(painter, ic, 10.5, fg),
+            StatusIcon::Shield => draw_shield_icon(painter, ic, 10.5, fg),
+            StatusIcon::Power => draw_power_icon(painter, ic, 10.5, fg),
+            StatusIcon::Copy => draw_copy_icon(painter, ic, 10.5, fg),
+            StatusIcon::Battery(pct) => {
+                draw_battery_icon(
+                    painter,
+                    Rect::from_center_size(ic, Vec2::new(12.0, 8.0)),
+                    pct,
+                    fg,
+                );
+            }
+            StatusIcon::None => {}
+        }
+    }
+
+    if !label.is_empty() {
+        let gh = galley.size().y;
+        painter.galley(
+            Pos2::new(rect.left() + pad_x + icon_w + gap, cy - gh * 0.5),
+            galley,
+            fg,
+        );
+    }
+
+    resp
 }
 
 /// Draws a crisp diagonal north-east arrow (↗).
@@ -702,7 +928,7 @@ pub fn draw_net_arrow(painter: &egui::Painter, center: Pos2, down: bool, color: 
     }
 }
 
-/// A flat card: one elevated fill, one fine 1px light edge (`pal.rule`).
+/// Elevated Nativ+ card: cool surface fill, crisp 1px neutral hairline (`pal.rule`), and subtle 1px top light sheen.
 pub fn card<R>(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
@@ -710,16 +936,18 @@ pub fn card<R>(
     inner_padding: Vec2,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::Frame::none()
+    let r = rounding.min(11.0);
+    let resp = egui::Frame::none()
         .fill(pal.card)
         .stroke(Stroke::new(1.0_f32, pal.rule))
-        .rounding(Rounding::same(rounding.min(8.0)))
+        .rounding(Rounding::same(r))
         .inner_margin(egui::Margin::symmetric(inner_padding.x, inner_padding.y))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui)
-        })
-        .inner
+        });
+    draw_top_sheen(ui.painter(), resp.response.rect, r, pal.top_sheen);
+    resp.inner
 }
 
 /// Small muted heading of a section with an optional note/link on the right.
@@ -810,27 +1038,11 @@ pub fn draw_legend_dot(painter: &egui::Painter, center: Pos2, col: Color32, fill
     }
 }
 
-/// Display name of a theme in the current language.
+/// Display name of a skin in the current language (delegates to `i18n::skin_label`).
 pub fn theme_label(id: &str) -> &'static str {
-    use crate::i18n::t;
-    match id {
-        "brand" => t("Strom-Widget (Dunkel)", "Strom-Widget (Dark)"),
-        "brand_light" => t("Strom-Widget (Hell)", "Strom-Widget (Light)"),
-        "label" => t("Energielabel (EU A-G)", "Energy label (EU A-G)"),
-        "graphite" => t("Graphit", "Graphite"),
-        "mica" => "Windows 11 Mica",
-        "pump" => t("Zapfs\u{00e4}ule", "Gas pump"),
-        "taxi" => t("Taxameter", "Taximeter"),
-        "ferraris" => t("Ferraris-Z\u{00e4}hler", "Ferraris meter"),
-        "datamatics" => "Datamatics",
-        "nord" => "Nord",
-        "paper" => t("Papier", "Paper"),
-        "receipt" => t("Kassenbon", "Receipt"),
-        _ => t("Strom-Widget (Dunkel)", "Strom-Widget (Dark)"),
-    }
+    crate::i18n::skin_label(id)
 }
 
-/// Arc as a polyline: `start` and `sweep` in radians, clockwise on screen, 0 = to the right.
 /// Sculptural Blitz-Monolith brand mark (assets/icon.svg): obsidian rounded tile,
 /// faceted white upper/lower lightning halves with charcoal depth facets and an emerald
 /// diamond core in the center. Crisp at 18–256 px on both dark and light themes.
@@ -946,11 +1158,17 @@ mod tests {
     }
 
     #[test]
-    fn all_themes_pass_wcag_aa_contrast_across_all_text_and_semantic_tokens() {
+    fn all_7_skins_pass_wcag_aa_contrast_across_all_text_semantic_and_danger_tokens() {
+        assert_eq!(THEMES.len(), 7);
         for &id in THEMES {
             let pal = ThemePalette::for_id(id);
             let brand = is_brand_theme(id);
-            let surfaces = [("ground", pal.ground), ("card", pal.card)];
+            let surfaces = [
+                ("ground", pal.ground),
+                ("card", pal.card),
+                ("input_ground", pal.input_ground),
+                ("hover", pal.hover),
+            ];
 
             for (sname, bg) in surfaces {
                 let pairs = [
@@ -958,17 +1176,22 @@ mod tests {
                     ("ink_muted", pal.ink_muted),
                     ("ink_faint", pal.ink_faint),
                     ("action", pal.action),
+                    ("ok", pal.ok),
                     ("warn", pal.warn),
                     ("danger", pal.danger),
-                    ("ok", pal.ok),
                     ("net_down", pal.net_down),
                     ("net_up", pal.net_up),
+                    ("cat_cpu", pal.cat_cpu),
+                    ("cat_gpu", pal.cat_gpu),
+                    ("cat_rest", pal.cat_rest),
+                    ("cat_mon", pal.cat_mon),
+                    ("cat_psu", pal.cat_psu),
                 ];
                 for (tname, fg) in pairs {
                     let cr = contrast_ratio(fg, bg);
                     assert!(
                         cr >= 4.5,
-                        "theme '{id}' token '{tname}' on '{sname}' failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
+                        "skin '{id}' token '{tname}' on '{sname}' failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
                     );
                 }
 
@@ -977,37 +1200,148 @@ mod tests {
                     let cr = contrast_ratio(fg, bg);
                     assert!(
                         cr >= 4.5,
-                        "theme '{id}' class '{cls}' on '{sname}' failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
+                        "skin '{id}' class '{cls}' on '{sname}' failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
                     );
                 }
             }
 
-            let btn_cr = contrast_ratio(pal.action_ink, pal.action);
+            // Solid CTA & destructive danger buttons must meet WCAG AA with their inks.
+            let action_btn_cr = contrast_ratio(pal.action_ink, pal.action);
             assert!(
-                btn_cr >= 4.5,
-                "theme '{id}' action_ink on action failed WCAG AA: {btn_cr:.2}:1 (< 4.5:1)"
+                action_btn_cr >= 4.5,
+                "skin '{id}' action_ink on action failed WCAG AA: {action_btn_cr:.2}:1"
             );
-
-            // Interactive surfaces (inputs, segmented switches, hover rows) must also stay WCAG AA.
-            for (sname, bg) in [("input_ground", pal.input_ground), ("hover", pal.hover)] {
-                for (tname, fg) in [("ink", pal.ink), ("ink_muted", pal.ink_muted), ("action", pal.action)] {
-                    let cr = contrast_ratio(fg, bg);
-                    assert!(
-                        cr >= 4.5,
-                        "theme '{id}' token '{tname}' on '{sname}' failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
-                    );
-                }
-            }
+            let solid_btn_cr = contrast_ratio(pal.action_ink, pal.action_solid);
+            assert!(
+                solid_btn_cr >= 4.5,
+                "skin '{id}' action_ink on action_solid failed WCAG AA: {solid_btn_cr:.2}:1"
+            );
+            let danger_btn_cr = contrast_ratio(pal.danger_ink, pal.danger_solid);
+            assert!(
+                danger_btn_cr >= 4.5,
+                "skin '{id}' danger_ink on danger_solid failed WCAG AA: {danger_btn_cr:.2}:1"
+            );
         }
     }
 
     #[test]
-    fn brand_light_is_registered_and_labeled() {
-        assert!(THEMES.contains(&"brand_light"));
-        let pal = ThemePalette::for_id("brand_light");
-        assert!(pal.is_light);
-        assert!(!ThemePalette::for_id("brand").is_light);
-        assert!(is_brand_theme("brand_light"));
-        assert!(!theme_label("brand_light").is_empty());
+    fn legacy_theme_normalization_maps_all_old_and_unknown_ids_cleanly() {
+        assert_eq!(normalize_theme_id("brand"), "instrument");
+        assert_eq!(normalize_theme_id("brand_light"), "instrument_light");
+        assert_eq!(normalize_theme_id("label"), "label");
+
+        for &canonical in THEMES {
+            assert_eq!(normalize_theme_id(canonical), canonical);
+        }
+
+        for removed in [
+            "graphite",
+            "mica",
+            "pump",
+            "taxi",
+            "ferraris",
+            "datamatics",
+            "nord",
+            "paper",
+            "receipt",
+            "",
+            "unknown_skin",
+        ] {
+            assert_eq!(
+                normalize_theme_id(removed),
+                "instrument",
+                "removed legacy skin '{removed}' should fall back to 'instrument'"
+            );
+        }
+    }
+
+    #[test]
+    fn skin_layouts_expanded_sizes_and_strip_widths_match_nativ_plus_spec() {
+        assert_eq!(skin_layout("instrument"), SkinLayout::Instrument);
+        assert_eq!(skin_layout("instrument_light"), SkinLayout::Instrument);
+        assert_eq!(skin_layout("rail"), SkinLayout::Rail);
+        assert_eq!(skin_layout("rail_light"), SkinLayout::Rail);
+        assert_eq!(skin_layout("cockpit"), SkinLayout::Cockpit);
+        assert_eq!(skin_layout("cockpit_light"), SkinLayout::Cockpit);
+        assert_eq!(skin_layout("label"), SkinLayout::Label);
+        assert_eq!(skin_layout("brand"), SkinLayout::Instrument);
+        assert_eq!(skin_layout("graphite"), SkinLayout::Instrument);
+
+        assert_eq!(expanded_window_size("instrument"), (460, 720));
+        assert_eq!(expanded_window_size("instrument_light"), (460, 720));
+        assert_eq!(expanded_window_size("rail"), (490, 650));
+        assert_eq!(expanded_window_size("rail_light"), (490, 650));
+        assert_eq!(expanded_window_size("cockpit"), (730, 520));
+        assert_eq!(expanded_window_size("cockpit_light"), (730, 520));
+        assert_eq!(expanded_window_size("label"), (460, 740));
+
+        assert_eq!(strip_window_width("rail", false, false), 180);
+        assert_eq!(strip_window_width("rail", true, true), 214);
+        assert_eq!(strip_window_width("cockpit", false, false), 298);
+        assert_eq!(strip_window_width("cockpit", true, true), 336);
+        assert_eq!(strip_window_width("instrument", false, false), 192);
+        assert_eq!(strip_window_width("instrument", true, false), 220);
+        assert_eq!(strip_window_width("instrument", false, true), 256);
+        assert_eq!(strip_window_width("instrument", true, true), 292);
+        assert_eq!(strip_window_width("label", false, false), 192);
+        assert_eq!(strip_window_width("label", true, true), 292);
+
+        // Light vs dark palette flags
+        assert!(!ThemePalette::for_id("instrument").is_light);
+        assert!(ThemePalette::for_id("instrument_light").is_light);
+        assert!(!ThemePalette::for_id("rail").is_light);
+        assert!(ThemePalette::for_id("rail_light").is_light);
+        assert!(!ThemePalette::for_id("cockpit").is_light);
+        assert!(ThemePalette::for_id("cockpit_light").is_light);
+        assert!(!ThemePalette::for_id("label").is_light);
+
+        // Brand vs EU Label classification
+        assert!(is_brand_theme("instrument"));
+        assert!(is_brand_theme("instrument_light"));
+        assert!(is_brand_theme("rail"));
+        assert!(is_brand_theme("cockpit_light"));
+        assert!(!is_brand_theme("label"));
+    }
+
+    #[test]
+    fn micro_icons_and_status_badges_render_cleanly_in_headless_egui() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::for_id("instrument");
+        apply_visuals(&ctx, &pal);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                card(ui, &pal, 11.0, Vec2::new(10.0, 8.0), |ui| {
+                    let icons = [
+                        StatusIcon::Check,
+                        StatusIcon::Wave,
+                        StatusIcon::WarnTriangle,
+                        StatusIcon::Bolt,
+                        StatusIcon::Calendar,
+                        StatusIcon::Pulse,
+                        StatusIcon::Cpu,
+                        StatusIcon::Shield,
+                        StatusIcon::Power,
+                        StatusIcon::Copy,
+                        StatusIcon::Battery(Some(74)),
+                        StatusIcon::None,
+                    ];
+                    for kind in icons {
+                        draw_status_badge(
+                            ui,
+                            kind,
+                            "Test",
+                            pal.ok,
+                            pal.ok.gamma_multiply(0.14),
+                            pal.ok.gamma_multiply(0.32),
+                        );
+                    }
+                });
+                // Guard edge-case inputs: zero/NaN sizes never panic
+                draw_check_icon(ui.painter(), Pos2::ZERO, 0.0, pal.ok);
+                draw_wave_icon(ui.painter(), Pos2::ZERO, f32::NAN, pal.ink_muted);
+                draw_top_sheen(ui.painter(), Rect::NOTHING, 8.0, pal.top_sheen);
+            });
+        });
     }
 }

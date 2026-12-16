@@ -99,6 +99,42 @@ pub fn system_default_currency() -> &'static str {
     "EUR"
 }
 
+/// Localized display name for each of the 7 Nativ+ skins (normalizes legacy IDs automatically).
+pub fn skin_label(id: &str) -> &'static str {
+    match crate::theme::normalize_theme_id(id) {
+        "instrument" => t("Obsidian Instrument (Dunkel)", "Obsidian Instrument (Dark)"),
+        "instrument_light" => t("Obsidian Instrument (Hell)", "Obsidian Instrument (Light)"),
+        "rail" => t("Silent Telemetry Rail (Dunkel)", "Silent Telemetry Rail (Dark)"),
+        "rail_light" => t("Silent Telemetry Rail (Hell)", "Silent Telemetry Rail (Light)"),
+        "cockpit" => t("Ultrawide Cockpit (Dunkel)", "Ultrawide Cockpit (Dark)"),
+        "cockpit_light" => t("Ultrawide Cockpit (Hell)", "Ultrawide Cockpit (Light)"),
+        "label" => t("Energielabel (EU A\u{2013}G)", "Energy label (EU A\u{2013}G)"),
+        _ => t("Obsidian Instrument (Dunkel)", "Obsidian Instrument (Dark)"),
+    }
+}
+
+/// Short localized layout & window-size description for the active skin.
+pub fn skin_subtitle(id: &str) -> &'static str {
+    match crate::theme::skin_layout(id) {
+        crate::theme::SkinLayout::Instrument => t(
+            "460 \u{00d7} 720 \u{00b7} Hochkant mit Karten, Balken & Mikro-Icons",
+            "460 \u{00d7} 720 \u{00b7} Vertical cards, bars & micro-icons",
+        ),
+        crate::theme::SkinLayout::Rail => t(
+            "490 \u{00d7} 650 \u{00b7} Ruhige Fl\u{00e4}che, Haarlinien & Tastatur-Dock 1\u{2013}4",
+            "490 \u{00d7} 650 \u{00b7} Quiet surface, hairlines & keyboard dock 1\u{2013}4",
+        ),
+        crate::theme::SkinLayout::Cockpit => t(
+            "730 \u{00d7} 520 \u{00b7} 2-Spalten-Ultrawide mit Live-Sparkline",
+            "730 \u{00d7} 520 \u{00b7} 2-column ultrawide with live sparkline",
+        ),
+        crate::theme::SkinLayout::Label => t(
+            "460 \u{00d7} 740 \u{00b7} Klassisches EU-Energielabel A\u{2013}G",
+            "460 \u{00d7} 740 \u{00b7} Classic EU energy label A\u{2013}G",
+        ),
+    }
+}
+
 #[cfg(test)]
 static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -167,11 +203,25 @@ mod tests {
 
         for en in [false, true] {
             set_en(en);
+            assert_eq!(crate::theme::THEMES.len(), 7);
+            let mut seen = std::collections::HashSet::new();
             for &id in crate::theme::THEMES {
                 let lbl = crate::theme::theme_label(id);
                 assert!(!lbl.trim().is_empty(), "empty theme label for {id} (en={en})");
+                assert_eq!(lbl, skin_label(id));
+                assert!(seen.insert(lbl), "duplicate theme label '{lbl}' (en={en})");
+                assert!(
+                    !skin_subtitle(id).trim().is_empty(),
+                    "empty skin subtitle for {id} (en={en})"
+                );
             }
-            assert!(!crate::theme::theme_label("unknown_theme").is_empty());
+            // Legacy IDs and unknown names normalize cleanly into canonical skin labels.
+            assert_eq!(skin_label("brand"), skin_label("instrument"));
+            assert_eq!(skin_label("brand_light"), skin_label("instrument_light"));
+            assert_eq!(skin_label("label"), crate::theme::theme_label("label"));
+            assert_eq!(skin_label("graphite"), skin_label("instrument"));
+            assert_eq!(skin_label("paper"), skin_label("instrument"));
+            assert_eq!(skin_label("unknown_theme"), skin_label("instrument"));
 
             for r in reasons {
                 let loc = crate::session::localize_reason(r);
