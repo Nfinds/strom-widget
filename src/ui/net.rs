@@ -232,10 +232,10 @@ impl StromWidgetApp {
         // Vertical layout (Instrument, Rail, Label)
         card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
             self.render_live_speeds(ui, pal);
-            ui.add_space(6.0);
-            self.draw_net_lines(ui, pal, 98.0);
+            ui.add_space(5.0);
+            self.draw_net_lines(ui, pal, 90.0);
         });
-        ui.add_space(12.0);
+        ui.add_space(9.0);
 
         // 2. Volume per day (binary base-2 axis)
         card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
@@ -258,7 +258,7 @@ impl StromWidgetApp {
             ) {
                 self.net_month = i == 1;
             }
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.columns(3, |cols| {
                 kpi(
                     &mut cols[0],
@@ -293,22 +293,22 @@ impl StromWidgetApp {
                     vs_col,
                 );
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             bar_chart_binary(
                 ui,
                 pal,
                 &bars,
                 Some(cur_vol / span),
-                104.0,
+                94.0,
                 pal.net_down,
                 &fmt_volume,
             );
         });
-        ui.add_space(12.0);
+        ui.add_space(9.0);
 
         // 3. Records card
         self.render_net_records_card(ui, pal, today, &cur, busiest);
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // 4. Connection and honest note
         if !self.sys_view.net_if.is_empty() {

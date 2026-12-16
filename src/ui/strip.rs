@@ -335,7 +335,7 @@ impl StromWidgetApp {
                             pal.net_down,
                         );
                         painter.galley(
-                            Pos2::new(x + 7.5, row1_y - down_g.size().y * 0.5),
+                            Pos2::new(x + 9.5, row1_y - down_g.size().y * 0.5),
                             down_g,
                             pal.net_down,
                         );
@@ -456,7 +456,8 @@ impl StromWidgetApp {
                     );
                     x += if size_m { 8.0 } else { 6.5 };
 
-                    let avail_bar_w = (content_right - x - 4.0).clamp(32.0, if size_m { 62.0 } else { 48.0 });
+                    let avail_bar_w =
+                        (content_right - x - 6.0).clamp(32.0, if size_m { 78.0 } else { 66.0 });
                     let bar_h = 4.5;
                     let bar_gap = 4.5;
                     let top_bar_y = cy - bar_h - bar_gap * 0.5;
@@ -507,37 +508,36 @@ impl StromWidgetApp {
                 Pos2::new(avail.left() + 10.0, avail.bottom() - sys_h),
                 Pos2::new(avail.right() - 10.0, avail.bottom() - 2.0),
             );
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sys_rect), |ui| {
-                ui.set_clip_rect(sys_rect);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(format!("CPU {:.0}%", self.sys_view.cpu))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pct_color(self.sys_view.cpu, pal)),
-                    );
-                    ui.label(
-                        RichText::new(format!("RAM {:.0}%", self.sys_view.ram))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pct_color(self.sys_view.ram, pal)),
-                    );
-                    let (d_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
-                    draw_net_arrow(ui.painter(), d_rect.center(), true, pal.net_down);
-                    ui.label(
-                        RichText::new(fmt_rate_short(self.sys_view.down))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                    let (u_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
-                    draw_net_arrow(ui.painter(), u_rect.center(), false, pal.ink_muted);
-                    ui.label(
-                        RichText::new(fmt_rate_short(self.sys_view.up))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                });
+            let mut sys_ui = ui.new_child(egui::UiBuilder::new().max_rect(sys_rect));
+            sys_ui.set_clip_rect(sys_rect);
+            sys_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("CPU {:.0}%", self.sys_view.cpu))
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pct_color(self.sys_view.cpu, pal)),
+                );
+                ui.label(
+                    RichText::new(format!("RAM {:.0}%", self.sys_view.ram))
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pct_color(self.sys_view.ram, pal)),
+                );
+                let (d_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
+                draw_net_arrow(ui.painter(), d_rect.center(), true, pal.net_down);
+                ui.label(
+                    RichText::new(fmt_rate_short(self.sys_view.down))
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pal.ink_muted),
+                );
+                let (u_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
+                draw_net_arrow(ui.painter(), u_rect.center(), false, pal.ink_muted);
+                ui.label(
+                    RichText::new(fmt_rate_short(self.sys_view.up))
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pal.ink_muted),
+                );
             });
         }
 

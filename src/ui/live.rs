@@ -615,7 +615,7 @@ impl StromWidgetApp {
 
         // ZONE 2: 3-Column Hairline Metric Strip (Session | Monthly Budget | Spikes)
         let strip_w = ui.available_width();
-        let strip_h = 68.0;
+        let strip_h = 72.0;
         let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, strip_h), Sense::hover());
         let col_w = strip_w / 3.0;
 
@@ -635,22 +635,24 @@ impl StromWidgetApp {
             )
         };
 
-        // Cell 1: Session
+        // Cell 1: Session (use `new_child` so parent cursor stays cleanly at `strip_rect.bottom()`)
         let c0 = cell_rect(0);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(c0.shrink2(Vec2::new(14.0, 10.0))), |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
+        {
+            let mut cui =
+                ui.new_child(egui::UiBuilder::new().max_rect(c0.shrink2(Vec2::new(14.0, 9.0))));
+            cui.spacing_mut().item_spacing.y = 2.0;
+            cui.label(
                 RichText::new(t("Sitzung", "Session"))
                     .font(FontId::proportional(TYPE_SM))
                     .color(pal.ink_muted),
             );
-            ui.label(
+            cui.label(
                 RichText::new(fmt_euro(snap.cost))
                     .font(FontId::monospace(TYPE_LG))
                     .strong()
                     .color(pal.ink),
             );
-            ui.label(
+            cui.label(
                 RichText::new(format!(
                     "{} kWh \u{00b7} {}",
                     fmt_dec(snap.wh / 1000.0, 2),
@@ -659,7 +661,7 @@ impl StromWidgetApp {
                 .font(FontId::monospace(TYPE_XS))
                 .color(pal.ink_faint),
             );
-        });
+        }
 
         // Cell 2: Monthly Budget
         let c1 = cell_rect(1);
@@ -669,9 +671,11 @@ impl StromWidgetApp {
         if budget_resp.hovered() {
             ui.painter().rect_filled(c1, Rounding::ZERO, pal.hover.gamma_multiply(0.35));
         }
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(c1.shrink2(Vec2::new(14.0, 10.0))), |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
+        {
+            let mut cui =
+                ui.new_child(egui::UiBuilder::new().max_rect(c1.shrink2(Vec2::new(14.0, 9.0))));
+            cui.spacing_mut().item_spacing.y = 2.0;
+            cui.label(
                 RichText::new(t("Monatsbudget", "Monthly budget"))
                     .font(FontId::proportional(TYPE_SM))
                     .color(pal.ink_muted),
@@ -684,31 +688,31 @@ impl StromWidgetApp {
                 } else {
                     pal.ok
                 };
-                ui.label(
+                cui.label(
                     RichText::new(format!("{:.0} %", b.share * 100.0))
                         .font(FontId::monospace(TYPE_LG))
                         .strong()
                         .color(pct_col),
                 );
-                ui.label(
+                cui.label(
                     RichText::new(format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)))
                         .font(FontId::monospace(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             } else {
-                ui.label(
+                cui.label(
                     RichText::new("\u{2013}")
                         .font(FontId::monospace(TYPE_LG))
                         .strong()
                         .color(pal.ink_muted),
                 );
-                ui.label(
+                cui.label(
                     RichText::new(t("festlegen", "set limit"))
                         .font(FontId::proportional(TYPE_XS))
                         .color(pal.action),
                 );
             }
-        });
+        }
         if budget_resp.clicked() {
             if budget.is_some() {
                 self.switch_tab(ActiveTab::Sessions);
@@ -725,39 +729,41 @@ impl StromWidgetApp {
         if spike_resp.hovered() {
             ui.painter().rect_filled(c2, Rounding::ZERO, pal.hover.gamma_multiply(0.35));
         }
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(c2.shrink2(Vec2::new(14.0, 10.0))), |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
+        {
+            let mut cui =
+                ui.new_child(egui::UiBuilder::new().max_rect(c2.shrink2(Vec2::new(14.0, 9.0))));
+            cui.spacing_mut().item_spacing.y = 2.0;
+            cui.label(
                 RichText::new(t("Spitzen", "Spikes"))
                     .font(FontId::proportional(TYPE_SM))
                     .color(pal.ink_muted),
             );
             if let Some(ref sp) = snap.latest_spike {
-                ui.label(
+                cui.label(
                     RichText::new(format!("{:.0} W", sp.peak))
                         .font(FontId::monospace(TYPE_LG))
                         .strong()
                         .color(pal.warn),
                 );
-                ui.label(
+                cui.label(
                     RichText::new(format!("{} \u{00b7} {}", fmt_clock(sp.start), sp.label))
                         .font(FontId::monospace(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             } else {
-                ui.label(
+                cui.label(
                     RichText::new(t("Stabil", "Calm"))
                         .font(FontId::monospace(TYPE_LG))
                         .strong()
                         .color(pal.ok),
                 );
-                ui.label(
+                cui.label(
                     RichText::new(t("0 Spikes", "0 spikes"))
                         .font(FontId::monospace(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             }
-        });
+        }
         if spike_resp.clicked() {
             self.open_spike_idx = snap.latest_spike.as_ref().map(|s| s.idx);
             self.switch_tab(ActiveTab::Spikes);

@@ -213,9 +213,8 @@ impl StromWidgetApp {
             Pos2::new(pin_rect.left() - 6.0 - badge_w, cy - 11.0),
             Vec2::new(badge_w, 22.0),
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(badge_rect), |ui| {
-            draw_status_badge(ui, ic, &lbl, fg, bg, border);
-        });
+        let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect));
+        draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
 
         // Adaptive compact live pill (`175 W · 6.1 ct/h`) shown ONLY on non-Live tabs
         // (reclaims ~85 px on History, Network, System, Settings & Summary!)
@@ -730,9 +729,8 @@ impl StromWidgetApp {
             Pos2::new(title_x + title_w + 8.0, cy - 11.0),
             Vec2::new(badge_w, 22.0),
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(badge_rect), |ui| {
-            draw_status_badge(ui, ic, &lbl, fg, bg, border);
-        });
+        let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect));
+        draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
 
         // Right controls: compact `Receipt`/`Beleg` moon button, `⚙` Settings, Pin, Quit, Close
         let btn = 26.0;

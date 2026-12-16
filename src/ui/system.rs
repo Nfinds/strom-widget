@@ -123,6 +123,17 @@ pub(crate) fn port_matches_filter(p: &ListeningPortEntry, filter: PortFilter) ->
     }
 }
 
+/// Returns true whenever either a non-`All` filter chip or a non-empty search query is active.
+pub(crate) fn has_active_port_filter(filter: PortFilter, query: &str) -> bool {
+    filter != PortFilter::All || !query.trim().is_empty()
+}
+
+/// Resets both the active `PortFilter` chip and search query back to their calm default state.
+pub(crate) fn reset_port_filters(filter: &mut PortFilter, query: &mut String) {
+    *filter = PortFilter::All;
+    query.clear();
+}
+
 struct UnifiedPortItem {
     title: String,
     proc_name: String,
@@ -371,7 +382,7 @@ impl StromWidgetApp {
 
         let total_ports = unified.len();
         let query = self.sys_filter.trim().to_ascii_lowercase();
-        let has_active_filter = self.sys_port_filter != PortFilter::All || !query.is_empty();
+        let has_active_filter = has_active_port_filter(self.sys_port_filter, &query);
 
         ui.add_space(7.0);
 
@@ -431,8 +442,7 @@ impl StromWidgetApp {
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if reset.clicked() {
-                        self.sys_port_filter = PortFilter::All;
-                        self.sys_filter.clear();
+                        reset_port_filters(&mut self.sys_port_filter, &mut self.sys_filter);
                     }
                 } else if !self.settings.auto_probe_web_uis {
                     draw_status_badge(
@@ -1010,6 +1020,24 @@ mod tests {
             web_title: Some("Vite".into()),
             web_url: Some("http://localhost:5173/".into()),
         };
+        let py_dev = ListeningPortEntry {
+            port: 8000,
+            pid: 5210,
+            name: "python".into(),
+            addr: "127.0.0.1".into(),
+            is_web: false,
+            web_title: None,
+            web_url: None,
+        };
+        let custom_web = ListeningPortEntry {
+            port: 11434,
+            pid: 6100,
+            name: "ollama".into(),
+            addr: "127.0.0.1".into(),
+            is_web: true,
+            web_title: Some("Ollama".into()),
+            web_url: Some("http://localhost:11434/".into()),
+        };
         let pg = ListeningPortEntry {
             port: 5432,
             pid: 3016,
@@ -1019,14 +1047,91 @@ mod tests {
             web_title: None,
             web_url: None,
         };
+        let redis = ListeningPortEntry {
+            port: 6379,
+            pid: 2984,
+            name: "redis-server".into(),
+            addr: "127.0.0.1".into(),
+            is_web: false,
+            web_title: None,
+            web_url: None,
+        };
+        let mongo = ListeningPortEntry {
+            port: 27017,
+            pid: 3340,
+            name: "mongod".into(),
+            addr: "::1".into(),
+            is_web: false,
+            web_title: None,
+            web_url: None,
+        };
+        // A dev runtime bound to a DB port must classify as DB, never Dev.
+        let node_on_pg = ListeningPortEntry {
+            port: 5432,
+            pid: 7001,
+            name: "node".into(),
+            addr: "127.0.0.1".into(),
+            is_web: false,
+            web_title: None,
+            web_url: None,
+        };
+        let sys_rpc = ListeningPortEntry {
+            port: 135,
+            pid: 880,
+            name: "svchost".into(),
+            addr: "0.0.0.0".into(),
+            is_web: false,
+            web_title: None,
+            web_url: None,
+        };
+
         assert!(port_matches_filter(&vite, PortFilter::All));
         assert!(port_matches_filter(&vite, PortFilter::Web));
         assert!(port_matches_filter(&vite, PortFilter::Dev));
         assert!(!port_matches_filter(&vite, PortFilter::Db));
 
-        assert!(port_matches_filter(&pg, PortFilter::All));
-        assert!(!port_matches_filter(&pg, PortFilter::Web));
-        assert!(!port_matches_filter(&pg, PortFilter::Dev));
-        assert!(port_matches_filter(&pg, PortFilter::Db));
+        assert!(port_matches_filter(&py_dev, PortFilter::All));
+        assert!(!port_matches_filter(&py_dev, PortFilter::Web));
+        assert!(port_matches_filter(&py_dev, PortFilter::Dev));
+        assert!(!port_matches_filter(&py_dev, PortFilter::Db));
+
+        assert!(port_matches_filter(&custom_web, PortFilter::All));
+        assert!(port_matches_filter(&custom_web, PortFilter::Web));
+        assert!(!port_matches_filter(&custom_web, PortFilter::Dev));
+        assert!(!port_matches_filter(&custom_web, PortFilter::Db));
+
+        for db in [&pg, &redis, &mongo, &node_on_pg] {
+            assert!(port_matches_filter(db, PortFilter::All));
+            assert!(!port_matches_filter(db, PortFilter::Web));
+            assert!(!port_matches_filter(db, PortFilter::Dev));
+            assert!(port_matches_filter(db, PortFilter::Db));
+        }
+
+        assert!(port_matches_filter(&sys_rpc, PortFilter::All));
+        assert!(!port_matches_filter(&sys_rpc, PortFilter::Web));
+        assert!(!port_matches_filter(&sys_rpc, PortFilter::Dev));
+        assert!(!port_matches_filter(&sys_rpc, PortFilter::Db));
+    }
+
+    #[test]
+    fn port_filter_reset_clears_active_chip_and_search_query() {
+        let mut filter = PortFilter::All;
+        let mut query = String::from("   ");
+        assert!(!has_active_port_filter(filter, &query));
+
+        filter = PortFilter::Db;
+        assert!(has_active_port_filter(filter, &query));
+
+        filter = PortFilter::All;
+        query = "postgres".to_string();
+        assert!(has_active_port_filter(filter, &query));
+
+        filter = PortFilter::Dev;
+        assert!(has_active_port_filter(filter, &query));
+
+        reset_port_filters(&mut filter, &mut query);
+        assert_eq!(filter, PortFilter::All);
+        assert!(query.is_empty());
+        assert!(!has_active_port_filter(filter, &query));
     }
 }

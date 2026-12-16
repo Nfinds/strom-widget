@@ -1202,4 +1202,64 @@ mod tests {
             assert!(dy >= 7.9 && dy + dh <= work_h_pts - 7.9, "placement={placement} dy={dy}");
         }
     }
+
+    #[test]
+    fn cockpit_and_all_skins_fit_within_1080p_150_dpi_logical_1280x720_work_area() {
+        // 1920x1080 @ 150% DPI => 1280x720 logical screen, 60px (40pt) taskbar, 1280x680 logical work area.
+        let laptop_tb = TaskbarGeometry {
+            taskbar_left: 0,
+            taskbar_top: 1020,
+            taskbar_right: 1920,
+            taskbar_bottom: 1080,
+            tray_left: 1620,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1020,
+            scale_factor: 1.5,
+        };
+        let laptop_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1020,
+        };
+
+        // Cockpit (730x520) MUST fit unclipped inside 1280x680 logical work area across taskbar & corners!
+        let (cw, ch) = crate::theme::expanded_window_size("cockpit");
+        let strip_cw = crate::theme::strip_window_width("cockpit", false, true);
+        let (cx, cy, w, h, grows_up) =
+            compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0);
+        assert!(grows_up);
+        assert_eq!((w, h), (730.0, 520.0));
+        assert!(cx >= 8.0 && cx + w <= 1280.0 - 8.0, "cockpit x={cx}, right={}", cx + w);
+        assert!(cy >= 8.0 && cy + h <= 680.0 - 8.0, "cockpit y={cy}, bottom={}", cy + h);
+
+        for placement in ["tr", "tc", "br"] {
+            let (dx, dy, dw, dh, _) =
+                compute_desktop_rect_pure(laptop_work, 1.5, placement, true, strip_cw, 48, cw, ch);
+            assert_eq!((dw, dh), (730.0, 520.0), "placement={placement}");
+            assert!(dx >= 8.0 && dx + dw <= 1280.0 - 8.0, "placement={placement} dx={dx}");
+            assert!(dy >= 8.0 && dy + dh <= 680.0 - 8.0, "placement={placement} dy={dy}");
+        }
+
+        // All 7 skins (both expanded flyout and collapsed strip) stay strictly inside 1280x720 bounds.
+        for &skin_id in crate::theme::THEMES {
+            let (ew, eh) = crate::theme::expanded_window_size(skin_id);
+            let sw = crate::theme::strip_window_width(skin_id, true, true);
+            let (sx, sy, s_w, s_h, _) =
+                compute_taskbar_rect_pure(laptop_tb, false, sw, ew, eh, 0);
+            assert_eq!(s_w, sw as f32);
+            assert!((36.0..=48.0).contains(&s_h));
+            assert!(sx >= 0.0 && sx + s_w <= 1280.0, "strip '{skin_id}' x={sx} w={s_w}");
+            assert!(sy >= 680.0 && sy + s_h <= 720.0, "strip '{skin_id}' y={sy} h={s_h}");
+
+            let (ex, ey, e_w, e_h, _) =
+                compute_taskbar_rect_pure(laptop_tb, true, sw, ew, eh, 0);
+            assert!(e_w <= 1280.0 - 16.0, "expanded '{skin_id}' width overflow: {e_w}");
+            assert!(e_h <= 680.0 - 16.0, "expanded '{skin_id}' height overflow: {e_h}");
+            assert!(ex >= 8.0 && ex + e_w <= 1280.0 - 8.0, "expanded '{skin_id}' x={ex}");
+            assert!(ey >= 8.0 && ey + e_h <= 680.0 - 8.0, "expanded '{skin_id}' y={ey}");
+        }
+    }
 }

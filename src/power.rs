@@ -1280,4 +1280,70 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_settings_json_with_brand_and_graphite_deserializes_and_migrates_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-settings-legacy-skins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        for (legacy_theme, want_theme) in [
+            ("brand", "instrument"),
+            ("brand_light", "instrument_light"),
+            ("label", "label"),
+            ("graphite", "instrument"),
+        ] {
+            let full_json = format!(
+                r#"{{
+                    "priceCt": 34.9,
+                    "mode": "measured",
+                    "restW": 35.0,
+                    "psuW": 750.0,
+                    "monitors": [{{"name": "Main", "w": 38.0}}],
+                    "monitorsOffAfterIdle": true,
+                    "cpuIdleW": 25.0,
+                    "cpuMaxW": 115.0,
+                    "gpuIdleW": 20.0,
+                    "gpuMaxW": 240.0,
+                    "pinned": true,
+                    "placement": "taskbar",
+                    "autostart": false,
+                    "opacity": 95,
+                    "theme": "{legacy_theme}",
+                    "sysAddon": true,
+                    "stripSys": true,
+                    "monthlyBudget": 45.0,
+                    "size": "xs",
+                    "lang": "de",
+                    "currency": "EUR",
+                    "taskbarOffsetX": 0,
+                    "taskbarDisplay": "primary",
+                    "designV": 3
+                }}"#
+            );
+            // 1. Direct serde deserialization succeeds cleanly without error on every legacy payload.
+            let direct: Settings =
+                serde_json::from_str(&full_json).expect("legacy settings.json must deserialize");
+            assert_eq!(crate::theme::normalize_theme_id(&direct.theme), want_theme);
+
+            // 2. Settings::load_from normalizes theme IDs immediately and preserves all user fields.
+            std::fs::write(dir.join("settings.json"), &full_json).unwrap();
+            let loaded = Settings::load_from(&dir);
+            assert_eq!(loaded.theme, want_theme);
+            assert!((loaded.price_ct - 34.9).abs() < 1e-6);
+            assert_eq!(loaded.opacity, 95);
+            assert_eq!(loaded.lang, "de");
+            assert_eq!(loaded.monthly_budget, 45.0);
+
+            // 3. Re-saving writes the canonical Nativ+ theme ID back to disk.
+            loaded.save_to(&dir);
+            let reloaded = Settings::load_from(&dir);
+            assert_eq!(reloaded.theme, want_theme);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

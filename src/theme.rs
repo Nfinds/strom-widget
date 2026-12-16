@@ -1125,6 +1125,50 @@ mod tests {
         assert!(contrast_ratio(c1, c2) < 4.0);
     }
 
+    fn alpha_blend(fg: Color32, bg: Color32, alpha: f32) -> Color32 {
+        let inv = 1.0 - alpha;
+        Color32::from_rgb(
+            (fg.r() as f32 * alpha + bg.r() as f32 * inv).round().clamp(0.0, 255.0) as u8,
+            (fg.g() as f32 * alpha + bg.g() as f32 * inv).round().clamp(0.0, 255.0) as u8,
+            (fg.b() as f32 * alpha + bg.b() as f32 * inv).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    #[test]
+    fn themes_registry_contains_exact_7_nativ_plus_skins_and_zero_legacy_ids() {
+        assert_eq!(THEMES.len(), 7);
+        assert_eq!(
+            THEMES,
+            &[
+                "instrument",
+                "instrument_light",
+                "rail",
+                "rail_light",
+                "cockpit",
+                "cockpit_light",
+                "label",
+            ]
+        );
+        for legacy in [
+            "brand",
+            "brand_light",
+            "graphite",
+            "mica",
+            "pump",
+            "taxi",
+            "ferraris",
+            "datamatics",
+            "nord",
+            "paper",
+            "receipt",
+        ] {
+            assert!(
+                !THEMES.contains(&legacy),
+                "legacy skin '{legacy}' must not appear in THEMES"
+            );
+        }
+    }
+
     #[test]
     fn all_7_skins_pass_wcag_aa_contrast_across_all_text_semantic_and_danger_tokens() {
         assert_eq!(THEMES.len(), 7);
@@ -1173,6 +1217,22 @@ mod tests {
                 }
             }
 
+            // Soft semantic badge fills (14% dark / 11% light over card) must keep >= 4.5:1 text contrast.
+            let soft_a = if pal.is_light { 0.11 } else { 0.14 };
+            for (bname, col) in [
+                ("ok", pal.ok),
+                ("warn", pal.warn),
+                ("danger", pal.danger),
+                ("action", pal.action),
+            ] {
+                let badge_bg = alpha_blend(col, pal.card, soft_a);
+                let cr = contrast_ratio(col, badge_bg);
+                assert!(
+                    cr >= 4.5,
+                    "skin '{id}' soft badge '{bname}' over card failed WCAG AA: {cr:.2}:1 (< 4.5:1)"
+                );
+            }
+
             // Solid CTA & destructive danger buttons must meet WCAG AA with their inks.
             let action_btn_cr = contrast_ratio(pal.action_ink, pal.action);
             assert!(
@@ -1188,6 +1248,17 @@ mod tests {
             assert!(
                 danger_btn_cr >= 4.5,
                 "skin '{id}' danger_ink on danger_solid failed WCAG AA: {danger_btn_cr:.2}:1"
+            );
+        }
+
+        // EU Energy Label A..G badge arrows auto-pick dark or white text meeting WCAG AA >= 4.5:1.
+        let dark_ink = Color32::from_rgb(0x07, 0x09, 0x0C);
+        for cls in ["A", "B", "C", "D", "E", "F", "G"] {
+            let fill = class_bg_color(cls);
+            let best = contrast_ratio(dark_ink, fill).max(contrast_ratio(Color32::WHITE, fill));
+            assert!(
+                best >= 4.5,
+                "EU class '{cls}' arrow fill failed WCAG AA best text contrast: {best:.2}:1"
             );
         }
     }

@@ -426,6 +426,7 @@ struct StromWidgetApp {
     self_test_step: u32,
     self_test_timer: Instant,
     self_test_waiting: bool,
+    self_test_settled_frames: u8,
     self_test_scroll: Option<f32>,
     // --demo-data: frozen example readings/ports/history instead of this machine's
     demo_data: bool,
@@ -882,6 +883,7 @@ impl StromWidgetApp {
             self_test_step: 0,
             self_test_timer: Instant::now(),
             self_test_waiting: false,
+            self_test_settled_frames: 0,
             self_test_scroll: None,
             demo_data,
         }
@@ -1302,6 +1304,12 @@ impl eframe::App for StromWidgetApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.self_test_dir.is_some() {
+            // Suppress stray desktop mouse-cursor hover tooltips/crosshairs during automated captures.
+            ctx.input_mut(|i| {
+                i.pointer = egui::PointerState::default();
+            });
+        }
         self.poll_sensors();
         self.flush_settings_if_dirty(false);
         if self.settings_dirty_since.is_some() {
@@ -1771,6 +1779,7 @@ mod tests {
             self_test_step: 0,
             self_test_timer: Instant::now(),
             self_test_waiting: false,
+            self_test_settled_frames: 0,
             self_test_scroll: None,
             demo_data: true,
         };

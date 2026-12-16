@@ -32,15 +32,18 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo deny --locked check licenses
 ```
 
-- **Unit tests (`cargo test --locked`):** 85+ deterministic unit tests covering atomic `.bak`
+- **Unit tests (`cargo test --locked`):** 105+ deterministic unit tests covering atomic `.bak`
   storage, all 7 PSU 80 PLUS efficiency curves, GPU `Nvml`/`PdhEstimated`/`IdleOnly` paths,
-  battery discharge mode, DPMS scaling, v2.2.0 `settings.json` backwards compatibility, the 5-layer
-  OAuth port-probing shield (including a live loopback zero-probe test), UTF-8 `<title>` parsing,
-  multi-socket RAPL filtering, IPv6 formatting, WCAG 2.1 AA contrast across all 12 themes, spike
-  detection, hysteresis alerts, RFC 4180 CSV + formula-injection safety, JSON export schema,
-  locale formatting, Claude CLI path safety, and multi-monitor/HiDPI taskbar geometry. Zero tests
-  touch the live HKCU registry or `%APPDATA%\Strom-Widget` (the live HKCU round-trip test is
-  `#[ignore]`).
+  battery discharge mode, DPMS scaling, legacy `settings.json` backwards compatibility (including
+  `"brand"`/`"brand_light"`/`"graphite"` migration), the 7 Nativ+ skins (`THEMES`), WCAG 2.1 AA
+  contrast across all 7 skins (surfaces, semantic/category tokens, soft badges, solid danger/action
+  buttons, and EU A–G arrows), `PortFilter` (`All`/`Web`/`Dev`/`Db`) classification and reset,
+  dynamic expanded/strip sizing with `1080p@150%` work-area clamping, headless `egui` multi-skin
+  smoke rendering, the 5-layer OAuth port-probing shield (including a live loopback zero-probe
+  test), UTF-8 `<title>` parsing, multi-socket RAPL filtering, IPv6 formatting, spike detection,
+  hysteresis alerts, RFC 4180 CSV + formula-injection safety, JSON export schema, locale
+  formatting, Claude CLI path safety, and multi-monitor/HiDPI taskbar geometry. Zero tests touch
+  the live HKCU registry or `%APPDATA%\Strom-Widget` (the live HKCU round-trip test is `#[ignore]`).
 - **Zero-warning hygiene:** Zero crate-level lint suppressions; `cargo clippy --all-targets --locked -- -D warnings` must pass with 0 warnings.
 - **Permissive license policy (`deny.toml` & `THIRD_PARTY_NOTICES.md`):** `deny.toml` enforces a
   strict permissive-only SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `0BSD`, `ISC`,
@@ -60,11 +63,15 @@ cargo deny --locked check licenses
 - **Frozen deterministic demo data:** `--demo-data` disables live hardware polling completely and
   seeds a 72-minute session with a Blender spike, 28 days of history/network data, two archived
   sessions, and IPv4 + IPv6 demo ports.
-- **Shot matrix & validation:** Captures 9 PNGs (`compact-strip.png`, `expanded-live.png`,
-  `history.png`, `network.png`, `system-ports.png`, `settings.png`, `brand-light-live.png`,
-  `summary.png`, and `claude-open.png`), enforces a 60-second watchdog timeout, and verifies every
-  saved PNG on disk (`> 2 KB`, valid PNG decoding, expected minimum dimensions, and non-solid color
-  content) before exiting `0`.
+- **Shot matrix & validation:** Captures 15 PNGs covering all 3 strip variants (`compact-strip.png`,
+  `strip-rail.png`, `strip-cockpit.png`), all 4 skin families + light modes (`expanded-live.png`,
+  `brand-light-live.png`, `skin-rail.png`, `skin-cockpit.png`, `skin-cockpit-light.png`,
+  `skin-label.png`), and key tabs (`history.png`, `network.png`, `system-ports.png`,
+  `settings.png`, `summary.png`, `claude-open.png`). Verifies dynamic window resizing between
+  `Instrument` (`460×720`), `Rail` (`490×650`), `Cockpit` (`730×520`), and `Label` (`460×740`),
+  suppresses stray desktop cursor hover tooltips during capture, enforces a 60-second watchdog
+  timeout, and validates every saved PNG on disk (`> 2 KB`, valid PNG decoding, expected minimum
+  dimensions and orientation, and non-solid color content) before exiting `0`.
 
 ## Background footprint benchmarking
 
@@ -100,15 +107,15 @@ and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
 | `src/daybook.rs` | Per-day and per-hour energy/cost/network totals (`days.json`) and month/year projections |
 | `src/endsession.rs` | Hidden top-level Win32 watcher for `WM_ENDSESSION`, sleep, and `GUID_CONSOLE_DISPLAY_STATE` DPMS notifications |
 | `src/taskbar.rs` | Event-driven z-order guardian, PID-verified HWND lookup, per-monitor HiDPI & work-area clamping, and `QueryDisplayConfig` active display detection |
-| `src/theme.rs` | Design-DNA `brand` & `brand_light` palettes, EU energy label A–G, WCAG 2.1 AA contrast math, `egui::Visuals` sync, and vector icons |
-| `src/ui/mod.rs` | UI module wiring and shared rendering helpers |
-| `src/ui/strip.rs` | Clipped tabular collapsed strip for taskbar or desktop corners |
-| `src/ui/flyout.rs`, `chart.rs`, `bars.rs` | Expanded panel shell, interactive power chart, decimal/binary bar charts, and weekday × hour heatmap |
-| `src/ui/live.rs`, `history.rs`, `net.rs`, `system.rs` | Now, History (CSV/JSON export), Network, and System & Ports tabs |
-| `src/ui/spikes.rs`, `settings.rs`, `summary.rs`, `claude_bar.rs` | Spike details, Settings, Good Night receipt, and Claude prompt bar |
+| `src/theme.rs` | Nativ+ 7-skin registry (`Instrument`, `Silent Rail`, `Ultrawide Cockpit`, `EU Energy Label`), Obsidian Dark & Polished Light palettes, legacy migration, dynamic sizing, WCAG 2.1 AA contrast math, `egui::Visuals` sync, and vector micro-icons |
+| `src/ui/mod.rs` | UI module wiring, shared `two_columns` Cockpit helper, and graphic meter bars |
+| `src/ui/strip.rs` | Three Nativ+ collapsed taskbar strips (Instrument/Label with CPU/RAM mini-bars, Silent Rail capsule, Ultrawide Cockpit with 24-sample mini-sparkline) plus desktop corner mode |
+| `src/ui/flyout.rs`, `chart.rs`, `bars.rs` | Four expanded flyout shells (Instrument, Rail with 1–4 dock, Cockpit 44 px command topbar, Label), filled area power chart, decimal/binary bar charts, and weekday × hour heatmap |
+| `src/ui/live.rs`, `history.rs`, `net.rs`, `system.rs` | Now (vertical, hairline Rail & 2-col Cockpit), History (CSV/JSON export), Network (filled area chart), and System & Ports (Filter Chips, OAuth-safe badge & Copy/Open tool pairs) |
+| `src/ui/spikes.rs`, `settings.rs`, `summary.rs`, `claude_bar.rs` | Spike details, Settings (7-skin selector), Good Night receipt (red shutdown danger semantics), and Claude prompt bar |
 | `src/claude.rs` | Safe local `claude.exe` resolution, 90 s timeout, cancelable background runner |
-| `src/i18n.rs`, `autostart.rs`, `format.rs` | German/English localization, per-user HKCU autostart, and locale-aware formatting |
-| `src/selftest.rs` | Auto-isolated visual self-test harness, 60 s watchdog, PNG validator, and frozen demo data |
+| `src/i18n.rs`, `autostart.rs`, `format.rs` | German/English localization (incl. skin labels & subtitles), per-user HKCU autostart, and locale-aware formatting |
+| `src/selftest.rs` | Auto-isolated 15-shot multi-skin visual self-test harness, resize-settle guard, 60 s watchdog, PNG validator, and frozen demo data |
 | `deny.toml`, `THIRD_PARTY_NOTICES.md` | Strict permissive SPDX license policy and compiled dependency notices |
 | `tools/` | Live CPU, memory, and thread-wakeup measurement scripts (`measure.ps1`, `threads.ps1`) |
 | `assets/`, `docs/` | App icon sources, documentation, and screenshot assets |
@@ -118,8 +125,8 @@ and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
 Raise `version` in `Cargo.toml` (through a pull request), then push a tag with the same number:
 
 ```powershell
-git tag v2.3.0
-git push origin v2.3.0
+git tag v2.4.0
+git push origin v2.4.0
 ```
 
 GitHub Actions checks that the tag matches `Cargo.toml`, runs `cargo test --locked` and `cargo deny --locked check licenses`, builds the exe with `build-release.ps1`,
