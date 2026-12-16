@@ -1,12 +1,12 @@
 //! The interactive power chart: range switcher, X-axis timestamps, dashed average line,
-//! peak marker dot & pill, high-contrast spike overlay, and hover crosshair with CPU/GPU/cost breakdown.
+//! smooth vertical alpha area gradient, peak marker dot & pill, high-contrast spike overlay,
+//! and hover crosshair with CPU/GPU/cost breakdown.
 
 use crate::format::{fmt_clock, fmt_money_ct};
 use crate::i18n::t;
 use crate::session::{now_ms, Spike};
 use crate::theme::{
-    draw_gradient_bar, faint, is_brand, load_color, ThemePalette, EMERALD, TYPE_MD, TYPE_SM,
-    TYPE_XS,
+    draw_gradient_bar, faint, is_brand, load_color, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::{ChartPoint, StromWidgetApp};
 use eframe::egui::{
@@ -35,39 +35,55 @@ pub(crate) fn chart_max_scale(points: &[ChartPoint]) -> f64 {
 }
 
 impl StromWidgetApp {
-    pub(crate) fn render_chart_section(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+    /// Renders the interactive power chart with configurable height and optional left header label.
+    pub(crate) fn render_chart_with_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        chart_h: f32,
+        left_label: Option<&str>,
+        mono_label: bool,
+    ) {
         let hdr_w = ui.available_width();
         let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(hdr_w, 24.0), Sense::hover());
         let cy = hdr_rect.center().y;
 
         let title = if let Some(ref fz) = self.frozen_chart {
             fz.label.clone()
+        } else if let Some(lbl) = left_label {
+            lbl.to_string()
         } else {
-            t("Leistung", "Power").to_string()
+            t("Leistungsverlauf", "Power curve").to_string()
         };
+        let title_font = if mono_label {
+            FontId::monospace(TYPE_SM)
+        } else {
+            FontId::proportional(TYPE_MD)
+        };
+        let title_col = if mono_label { pal.ink_muted } else { pal.ink };
         ui.painter().text(
             Pos2::new(hdr_rect.left(), cy),
             egui::Align2::LEFT_CENTER,
             title,
-            FontId::proportional(TYPE_MD),
-            pal.ink_muted,
+            title_font,
+            title_col,
         );
 
         // A frozen session chart has no range to pick.
         if self.frozen_chart.is_none() {
-            let seg_items: [(u64, &str); 3] = [(900, "15 min"), (3600, "1 h"), (0, "Session")];
+            let seg_items: [(u64, &str); 3] = [(900, "15m"), (3600, "1h"), (0, "Session")];
             let galleys: Vec<_> = seg_items
                 .iter()
                 .map(|(_, l)| {
                     ui.painter().layout_no_wrap(
                         l.to_string(),
-                        FontId::proportional(TYPE_SM),
+                        FontId::monospace(TYPE_XS),
                         Color32::PLACEHOLDER,
                     )
                 })
                 .collect();
             let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 14.0).collect();
-            let seg_h = 24.0;
+            let seg_h = 22.0;
             let total_w: f32 = widths.iter().sum::<f32>() + 4.0;
             let seg_outer = Rect::from_min_size(
                 Pos2::new(hdr_rect.right() - total_w, cy - seg_h * 0.5),
@@ -75,8 +91,8 @@ impl StromWidgetApp {
             );
             ui.painter().rect(
                 seg_outer,
-                Rounding::same(7.0),
-                pal.input_ground,
+                Rounding::same(6.0),
+                pal.ground,
                 Stroke::new(1.0_f32, pal.rule),
             );
 
@@ -92,7 +108,7 @@ impl StromWidgetApp {
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if active {
                     ui.painter()
-                        .rect_filled(btn_rect, Rounding::same(5.0), pal.hover);
+                        .rect_filled(btn_rect, Rounding::same(4.5), pal.hover);
                 }
                 let gs = galley.size();
                 ui.painter().galley(
@@ -111,9 +127,9 @@ impl StromWidgetApp {
             }
         }
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), chart_h), Sense::hover());
         self.draw_history_chart(ui.painter(), rect, resp.hover_pos(), pal);
     }
 
@@ -174,10 +190,30 @@ impl StromWidgetApp {
                 }
             };
 
-        let gutter = 34.0;
+        if pts.is_empty() {
+            painter.rect(
+                rect.shrink(1.0),
+                Rounding::same(7.0),
+                pal.input_ground.gamma_multiply(0.45),
+                Stroke::new(1.0_f32, pal.rule),
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                t(
+                    "Warte auf erste Messpunkte ...",
+                    "Waiting for first power samples ...",
+                ),
+                FontId::proportional(TYPE_SM),
+                pal.ink_faint,
+            );
+            return;
+        }
+
+        let gutter = 32.0;
         let x_axis_h = 15.0;
         let plot_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + gutter, rect.top() + 6.0),
+            Pos2::new(rect.left() + gutter, rect.top() + 8.0),
             Pos2::new(rect.right(), rect.bottom() - x_axis_h),
         );
 
@@ -263,7 +299,7 @@ impl StromWidgetApp {
                     Pos2::new(x1, plot_rect.bottom()),
                 ),
                 0.0,
-                spike_base.gamma_multiply(if pal.is_light { 0.20 } else { 0.22 }),
+                spike_base.gamma_multiply(if pal.is_light { 0.16 } else { 0.18 }),
             );
             painter.rect_filled(
                 Rect::from_min_max(
@@ -307,6 +343,19 @@ impl StromWidgetApp {
             }
         }
 
+        // Semantic curve tint in Nativ+ skins: coral-red on live high-watt alert, amber on battery, emerald normal.
+        let live_alert = self.frozen_chart.is_none()
+            && self.high_watt_alert_active
+            && self.settings.high_watt_alert_w > 0.0;
+        let live_battery = self.frozen_chart.is_none() && self.reading.battery.on_battery;
+        let curve_col = if live_alert {
+            pal.danger
+        } else if live_battery {
+            pal.warn
+        } else {
+            pal.action
+        };
+
         if is_brand() {
             let mut runs: Vec<Vec<Pos2>> = Vec::new();
             let mut last_i: Option<usize> = None;
@@ -328,27 +377,29 @@ impl StromWidgetApp {
                 }
                 last_i = Some(i);
             }
-            let fill = if pal.is_light {
-                pal.action.gamma_multiply(0.14)
-            } else {
-                Color32::from_rgba_unmultiplied(EMERALD.r(), EMERALD.g(), EMERALD.b(), 28)
-            };
+            // Razor-sharp vertical alpha gradient (curve -> transparent baseline).
+            let top_fill = curve_col.gamma_multiply(if pal.is_light { 0.22 } else { 0.28 });
+            let bot_fill = Color32::TRANSPARENT;
             for run in &runs {
-                let mut mesh = egui::epaint::Mesh::default();
-                for pair in run.windows(2) {
-                    let i0 = mesh.vertices.len() as u32;
-                    mesh.colored_vertex(pair[0], fill);
-                    mesh.colored_vertex(pair[1], fill);
-                    mesh.colored_vertex(Pos2::new(pair[1].x, plot_rect.bottom()), fill);
-                    mesh.colored_vertex(Pos2::new(pair[0].x, plot_rect.bottom()), fill);
-                    mesh.add_triangle(i0, i0 + 1, i0 + 2);
-                    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                if run.len() >= 2 {
+                    let mut mesh = egui::epaint::Mesh::default();
+                    for pair in run.windows(2) {
+                        let i0 = mesh.vertices.len() as u32;
+                        mesh.colored_vertex(pair[0], top_fill);
+                        mesh.colored_vertex(pair[1], top_fill);
+                        mesh.colored_vertex(Pos2::new(pair[1].x, plot_rect.bottom()), bot_fill);
+                        mesh.colored_vertex(Pos2::new(pair[0].x, plot_rect.bottom()), bot_fill);
+                        mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                        mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                    }
+                    painter.add(Shape::Mesh(mesh));
+                    painter.add(Shape::line(run.clone(), Stroke::new(2.0_f32, curve_col)));
+                } else if let Some(&only) = run.first() {
+                    painter.circle_filled(only, 2.5, curve_col);
                 }
-                painter.add(Shape::Mesh(mesh));
-                painter.add(Shape::line(run.clone(), Stroke::new(1.8_f32, pal.action)));
             }
             if let Some(p) = runs.last().and_then(|r| r.last()) {
-                painter.circle_filled(*p, 3.0, pal.ink);
+                painter.circle(*p, 3.0, pal.ground, Stroke::new(1.8_f32, curve_col));
             }
         } else {
             for (i, val) in buckets.iter().enumerate() {
@@ -376,7 +427,7 @@ impl StromWidgetApp {
                     Pos2::new(plot_rect.left(), avg_y),
                     Pos2::new(plot_rect.right(), avg_y),
                 ],
-                Stroke::new(1.0_f32, pal.ink_muted.gamma_multiply(0.7)),
+                Stroke::new(1.0_f32, pal.ink_muted.gamma_multiply(0.65)),
                 3.0,
                 3.0,
             ));
@@ -410,7 +461,7 @@ impl StromWidgetApp {
                 } else {
                     load_color(pbk.w, pal)
                 };
-                painter.circle(Pos2::new(px, py), 3.0, pal.ground, Stroke::new(1.6_f32, peak_col));
+                painter.circle(Pos2::new(px, py), 3.2, pal.ground, Stroke::new(1.8_f32, peak_col));
 
                 if hovered_bucket.is_none() {
                     let pill_g = painter.layout_no_wrap(
@@ -430,7 +481,7 @@ impl StromWidgetApp {
                     painter.rect(
                         pill_rect,
                         Rounding::same(4.0),
-                        pal.card,
+                        pal.input_ground,
                         Stroke::new(1.0_f32, pal.rule_strong),
                     );
                     painter.galley(pill_rect.min + Vec2::new(4.0, 1.5), pill_g, pal.ink);
@@ -454,7 +505,7 @@ impl StromWidgetApp {
             Pos2::new(x, y),
             3.5,
             pal.ground,
-            Stroke::new(1.8_f32, load_color(bk.w, pal)),
+            Stroke::new(1.8_f32, if is_brand() { curve_col } else { load_color(bk.w, pal) }),
         );
 
         let ct_h = (bk.w / 1000.0) * self.settings.price_ct;

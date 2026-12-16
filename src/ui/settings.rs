@@ -6,10 +6,11 @@ use crate::format::fmt_dec;
 use crate::i18n::t;
 use crate::power::{parse_budget, parse_price, MonitorConfig, PSU_RATINGS};
 use crate::theme::{
-    card, draw_status_badge, section_title, StatusIcon, ThemePalette, THEMES, TYPE_MD, TYPE_SM,
-    TYPE_XS,
+    card, draw_status_badge, section_title, skin_layout, SkinLayout, StatusIcon, ThemePalette,
+    THEMES, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::live::psu_rating_label;
+use crate::ui::two_columns;
 use crate::{autostart, i18n, theme, StromWidgetApp};
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Stroke, Vec2};
 
@@ -35,23 +36,90 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
+        if skin_layout(&self.settings.theme) == SkinLayout::Cockpit {
+            // Cockpit 2-column form layout: Left = Appearance + System, Right = Tariff, Alerts & Hardware.
+            two_columns(ui, 0.50, 12.0, |left, right| {
+                self.render_settings_appearance(left, ctx, pal, true);
+                left.add_space(10.0);
+                self.render_settings_system(left, ctx, pal);
+                self.render_settings_tariff_hw(right, pal, true);
+            });
+        } else {
+            self.render_settings_appearance(ui, ctx, pal, false);
+            ui.add_space(12.0);
+            self.render_settings_tariff_hw(ui, pal, false);
+            ui.add_space(12.0);
+            self.render_settings_system(ui, ctx, pal);
+        }
+    }
+
+    fn render_settings_appearance(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        compact: bool,
+    ) {
         // ---------------------------------------------------------------------
         // SECTION 1: PLACEMENT & APPEARANCE
         // ---------------------------------------------------------------------
         section_title(ui, pal, t("Position & Darstellung", "Placement & appearance"), "");
-        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            // Skin selector right at top for instant visual discovery
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Position", "Placement"))
-                        .font(FontId::proportional(TYPE_MD))
+                    RichText::new(t("Design / Skin", "Design / skin"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .strong()
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let active_id = theme::normalize_theme_id(&self.settings.theme);
+                    let current_name = theme::theme_label(active_id);
+                    let mut selected_theme: Option<&'static str> = None;
+                    egui::ComboBox::from_id_salt("theme_combo")
+                        .selected_text(current_name)
+                        .show_ui(ui, |ui| {
+                            for &id in THEMES {
+                                let name = theme::theme_label(id);
+                                if ui.selectable_label(active_id == id, name).clicked() {
+                                    selected_theme = Some(id);
+                                }
+                            }
+                        });
+                    if let Some(id) = selected_theme {
+                        self.settings.theme = id.to_string();
+                        let next_pal = ThemePalette::for_id(id);
+                        theme::set_brand(theme::is_brand_theme(id));
+                        theme::apply_visuals(ctx, &next_pal);
+                        self.applied_theme_id = id.to_string();
+                        self.save_settings_now();
+                        self.sync_window_geometry(ctx, true);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(i18n::skin_subtitle(&self.settings.theme))
+                    .font(FontId::monospace(TYPE_XS))
+                    .color(pal.ink_faint),
+            );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if compact {
+                ui.label(
+                    RichText::new(t("Position", "Placement"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
                     for (code, lbl) in [
-                        ("br", t("Unten re.", "Bottom right")),
-                        ("tc", t("Oben Mitte", "Top center")),
-                        ("tr", t("Oben re.", "Top right")),
                         ("taskbar", t("Taskleiste", "Taskbar")),
+                        ("tr", t("Oben re.", "Top right")),
+                        ("tc", t("Oben Mitte", "Top center")),
+                        ("br", t("Unten re.", "Bottom right")),
                     ] {
                         let on = self.settings.placement == code;
                         if ui
@@ -65,7 +133,34 @@ impl StromWidgetApp {
                         }
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Position", "Placement"))
+                            .font(FontId::proportional(TYPE_MD))
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for (code, lbl) in [
+                            ("br", t("Unten re.", "Bottom right")),
+                            ("tc", t("Oben Mitte", "Top center")),
+                            ("tr", t("Oben re.", "Top right")),
+                            ("taskbar", t("Taskleiste", "Taskbar")),
+                        ] {
+                            let on = self.settings.placement == code;
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.placement = code.to_string();
+                                self.save_settings_now();
+                                self.sync_window_geometry(ctx, true);
+                            }
+                        }
+                    });
+                });
+            }
 
             if self.settings.placement == "taskbar" {
                 ui.add_space(6.0);
@@ -173,44 +268,6 @@ impl StromWidgetApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Design / Skin", "Design / skin"))
-                        .font(FontId::proportional(TYPE_SM))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let active_id = theme::normalize_theme_id(&self.settings.theme);
-                    let current_name = theme::theme_label(active_id);
-                    let mut selected_theme: Option<&'static str> = None;
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(current_name)
-                        .show_ui(ui, |ui| {
-                            for &id in THEMES {
-                                let name = theme::theme_label(id);
-                                if ui.selectable_label(active_id == id, name).clicked() {
-                                    selected_theme = Some(id);
-                                }
-                            }
-                        });
-                    if let Some(id) = selected_theme {
-                        self.settings.theme = id.to_string();
-                        let next_pal = ThemePalette::for_id(id);
-                        theme::set_brand(theme::is_brand_theme(id));
-                        theme::apply_visuals(ctx, &next_pal);
-                        self.applied_theme_id = id.to_string();
-                        self.save_settings_now();
-                        self.sync_window_geometry(ctx, true);
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(i18n::skin_subtitle(&self.settings.theme))
-                    .font(FontId::monospace(TYPE_XS))
-                    .color(pal.ink_faint),
-            );
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
                     RichText::new(t("Sprache", "Language"))
                         .font(FontId::proportional(TYPE_SM))
                         .color(pal.ink),
@@ -285,9 +342,9 @@ impl StromWidgetApp {
                 });
             });
         });
+    }
 
-        ui.add_space(12.0);
-
+    fn render_settings_tariff_hw(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
         // ---------------------------------------------------------------------
         // SECTION 2: TARIFF, ALERTS & HARDWARE MODEL
         // ---------------------------------------------------------------------
@@ -297,10 +354,10 @@ impl StromWidgetApp {
             t("Stromtarif, Limits & Hardware", "Tariff, alerts & hardware"),
             "",
         );
-        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
             // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
-            let note_w = 88.0;
-            let input_w = 72.0;
+            let note_w = if compact { 68.0 } else { 88.0 };
+            let input_w = if compact { 58.0 } else { 72.0 };
 
             // Electricity price
             ui.horizontal(|ui| {
@@ -678,14 +735,19 @@ impl StromWidgetApp {
                 });
             }
         });
+    }
 
-        ui.add_space(12.0);
-
+    fn render_settings_system(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
         // ---------------------------------------------------------------------
         // SECTION 3: SYSTEM ADD-ON & BEHAVIOR
         // ---------------------------------------------------------------------
         section_title(ui, pal, t("System & Verhalten", "System & behavior"), "");
-        card(ui, pal, 8.0, Vec2::new(12.0, 10.0), |ui| {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
             if ui
                 .checkbox(
                     &mut self.settings.monitors_off_after_idle,

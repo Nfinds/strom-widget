@@ -470,13 +470,6 @@ pub fn draw_gradient_bar(painter: &egui::Painter, rect: Rect, top_col: Color32) 
     painter.add(Shape::Mesh(mesh));
 }
 
-/// Draws a crisp status LED dot (brand accent for local, sky/net_down for LAN).
-pub fn draw_status_led(painter: &egui::Painter, center: Pos2, is_lan: bool, pal: &ThemePalette) {
-    let col = if is_lan { pal.net_up } else { pal.action };
-    painter.circle_filled(center, 6.0, col.gamma_multiply(0.20));
-    painter.circle_filled(center, 3.2, col);
-}
-
 /// Draws a subtle 1 px top light sheen along the upper inner edge of an elevated card.
 pub fn draw_top_sheen(painter: &egui::Painter, rect: Rect, rounding: f32, color: Color32) {
     if !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 4.0 {
@@ -1029,15 +1022,6 @@ pub fn faint(pal: &ThemePalette) -> Color32 {
     pal.ink_faint
 }
 
-/// Legend dot: filled for a measured value, a ring for an estimate.
-pub fn draw_legend_dot(painter: &egui::Painter, center: Pos2, col: Color32, filled: bool) {
-    if filled {
-        painter.circle_filled(center, 3.6, col);
-    } else {
-        painter.circle_stroke(center, 3.0, Stroke::new(1.6_f32, col));
-    }
-}
-
 /// Display name of a skin in the current language (delegates to `i18n::skin_label`).
 pub fn theme_label(id: &str) -> &'static str {
     crate::i18n::skin_label(id)
@@ -1123,22 +1107,6 @@ pub fn draw_brand_mark(painter: &egui::Painter, center: Pos2, size: f32, pal: &T
         emerald,
         Stroke::NONE,
     ));
-}
-
-/// A rounded bar segment with diagonal hatching: shows an estimated component cleanly.
-pub fn draw_hatched(painter: &egui::Painter, rect: Rect, base: Color32, line: Color32) {
-    painter.rect_filled(rect, Rounding::same(2.5), base);
-    let clip = painter.with_clip_rect(rect.shrink(0.5));
-    let stroke = Stroke::new(1.6_f32, line);
-    let h = rect.height();
-    let mut x = rect.left() - h;
-    while x < rect.right() + h {
-        clip.line_segment(
-            [Pos2::new(x, rect.bottom()), Pos2::new(x + h, rect.top())],
-            stroke,
-        );
-        x += 4.5;
-    }
 }
 
 #[cfg(test)]

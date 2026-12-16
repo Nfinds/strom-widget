@@ -11,9 +11,6 @@ use crate::theme::{
 use crate::{ActiveTab, StromWidgetApp};
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Sense, Stroke, Vec2};
 
-/// How many spikes the "Now" tab shows before "see all".
-pub(crate) const OVERVIEW_SPIKES: usize = 3;
-
 impl StromWidgetApp {
     pub(crate) fn render_tab_spikes(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let back = ui.add(
