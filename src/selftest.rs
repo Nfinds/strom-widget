@@ -28,17 +28,173 @@ const SHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Minimum file size (bytes) for a valid rendered UI screenshot.
 const MIN_PNG_BYTES: u64 = 2048;
 
-/// Shot matrix: `(filename_stem, min_width_px, min_height_px)`.
-const SHOTS: [(&str, u32, u32); 9] = [
-    ("compact-strip", 120, 32),
-    ("expanded-live", 300, 400),
-    ("history", 300, 400),
-    ("network", 300, 400),
-    ("system-ports", 300, 400),
-    ("settings", 300, 400),
-    ("brand-light-live", 300, 400),
-    ("summary", 300, 400),
-    ("claude-open", 300, 400),
+/// Declarative specification for one automated self-test screenshot step.
+#[derive(Debug, Clone, Copy)]
+struct ShotSpec {
+    name: &'static str,
+    skin: &'static str,
+    expanded: bool,
+    tab: ActiveTab,
+    open_claude: bool,
+    min_w: u32,
+    min_h: u32,
+    /// Expected natural orientation (`true` for strips & Ultrawide Cockpit, `false` for vertical flyouts).
+    landscape: bool,
+}
+
+/// Complete v2.4 Nativ+ shot matrix covering all 3 strip variants, all 4 skin families, light
+/// variants, and every key expanded tab (15 verified PNGs).
+const SHOTS: [ShotSpec; 15] = [
+    ShotSpec {
+        name: "compact-strip",
+        skin: "instrument",
+        expanded: false,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 180,
+        min_h: 32,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "strip-rail",
+        skin: "rail",
+        expanded: false,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 140,
+        min_h: 32,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "strip-cockpit",
+        skin: "cockpit",
+        expanded: false,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 240,
+        min_h: 32,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "expanded-live",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "brand-light-live",
+        skin: "instrument_light",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "skin-rail",
+        skin: "rail",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 400,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "skin-cockpit",
+        skin: "cockpit",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 580,
+        min_h: 400,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "skin-cockpit-light",
+        skin: "cockpit_light",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 580,
+        min_h: 400,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "skin-label",
+        skin: "label",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "history",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Sessions,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "network",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Net,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "system-ports",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::System,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "settings",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Settings,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "summary",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Summary,
+        open_claude: false,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
+    ShotSpec {
+        name: "claude-open",
+        skin: "instrument",
+        expanded: true,
+        tab: ActiveTab::Live,
+        open_claude: true,
+        min_w: 360,
+        min_h: 480,
+        landscape: false,
+    },
 ];
 
 /// Creates a clean, unique temporary directory to isolate `%APPDATA%` during `--self-test-screenshots`.
@@ -102,9 +258,13 @@ pub(crate) fn demo_settings() -> Settings {
         placement: "taskbar".to_string(),
         autostart: false,
         opacity: 100,
-        theme: "brand".to_string(),
+        theme: "instrument".to_string(),
         sys_addon: true,
         strip_sys: true,
+        strip_cost: true,
+        strip_cpu_ram: true,
+        strip_net: true,
+        strip_sparkline: false,
         monthly_budget: 45.0,
         size: "xs".to_string(),
         lang: "en".to_string(),
@@ -173,11 +333,14 @@ pub(crate) fn demo_reading() -> ComputedReading {
 /// Validates a saved screenshot PNG on disk:
 /// - File exists and is strictly larger than 2 KB (`MIN_PNG_BYTES`).
 /// - Decodes cleanly as a valid PNG with `width >= min_w` and `height >= min_h`.
+/// - Optionally verifies orientation (`Some(true)` = landscape `w > h` for strips and Ultrawide
+///   Cockpit, `Some(false)` = portrait `h > w` for Instrument/Rail/Label).
 /// - Not blank or single solid color (>= 8 distinct non-transparent RGB colors).
 pub(crate) fn validate_saved_png(
     path: &Path,
     min_w: u32,
     min_h: u32,
+    expected_landscape: Option<bool>,
 ) -> Result<(u32, u32, u64), String> {
     let meta = fs::metadata(path).map_err(|e| format!("missing file: {e}"))?;
     let size = meta.len();
@@ -189,10 +352,22 @@ pub(crate) fn validate_saved_png(
     let dyn_img = image::open(path).map_err(|e| format!("invalid PNG: {e}"))?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    if w < min_w || h < min_h {
+    if w == 0 || h == 0 || w < min_w || h < min_h {
         return Err(format!(
             "dimensions {w}x{h} below minimum {min_w}x{min_h}"
         ));
+    }
+    if let Some(want_landscape) = expected_landscape {
+        if want_landscape && w <= h {
+            return Err(format!(
+                "expected landscape dimensions (w > h), got {w}x{h}"
+            ));
+        }
+        if !want_landscape && h <= w {
+            return Err(format!(
+                "expected portrait dimensions (h > w), got {w}x{h}"
+            ));
+        }
     }
 
     let mut distinct_rgb: HashSet<(u8, u8, u8)> = HashSet::with_capacity(16);
@@ -219,6 +394,80 @@ pub(crate) fn validate_saved_png(
 }
 
 impl StromWidgetApp {
+    fn apply_selftest_step(&mut self, ctx: &egui::Context, spec: ShotSpec) {
+        self.claude_bar_open = false;
+        {
+            let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+            *st = ClaudeStatus::Idle;
+        }
+        if spec.tab != ActiveTab::Summary {
+            self.active_summary = None;
+            self.frozen_chart = None;
+            self.summary_fresh = false;
+        }
+
+        let skin_changed = self.settings.theme != spec.skin;
+        if skin_changed {
+            self.settings.theme = spec.skin.to_string();
+            let pal = theme::ThemePalette::for_id(spec.skin);
+            theme::set_brand(theme::is_brand_theme(spec.skin));
+            theme::apply_visuals(ctx, &pal);
+            self.applied_theme_id = spec.skin.to_string();
+        }
+
+        // Showcase modular strip presets cleanly across the 3 strip captures:
+        // - compact-strip: default modular strip (Watts + Cost + CPU/RAM + Net, no sparkline)
+        // - strip-rail: compact Rail (Watts + Cost only) proving live modular shrinking
+        // - strip-cockpit: full Cockpit with optional 45 s Watt-Kurve enabled
+        let prev_mods = self.settings.strip_modules();
+        match spec.name {
+            "strip-rail" => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = false;
+                self.settings.strip_net = false;
+                self.settings.strip_sparkline = false;
+            }
+            "strip-cockpit" => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = true;
+                self.settings.strip_net = true;
+                self.settings.strip_sparkline = true;
+            }
+            _ => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = true;
+                self.settings.strip_net = true;
+                self.settings.strip_sparkline = false;
+            }
+        }
+        let mods_changed = self.settings.strip_modules() != prev_mods;
+
+        if spec.tab == ActiveTab::Summary {
+            self.open_selftest_summary_receipt();
+        } else {
+            self.switch_tab(spec.tab);
+        }
+
+        if spec.open_claude {
+            self.claude_bar_open = true;
+            let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
+            *st = ClaudeStatus::Done {
+                label: crate::i18n::t("Zusammenfassung", "Summary").to_string(),
+                answer: crate::i18n::t(
+                    "Diese Session liegt bei 155 W im Schnitt (0,07 \u{20ac} in 1:12 h). Einziger Spike war Blender mit 214 W (+0,7 ct).",
+                    "This session averages 155 W (0.07 \u{20ac} over 1:12 h). The only spike was Blender at 214 W (+0.7 ct).",
+                )
+                .to_string(),
+            };
+        }
+
+        if self.expanded != spec.expanded {
+            self.toggle_expand(ctx, Some(spec.expanded));
+        } else if skin_changed || mods_changed {
+            self.sync_window_geometry(ctx, true);
+        }
+    }
+
     pub(crate) fn handle_self_test(&mut self, ctx: &egui::Context) {
         let Some(out_dir) = self.self_test_dir.clone() else {
             return;
@@ -233,11 +482,23 @@ impl StromWidgetApp {
             }
         });
 
+        let exp_w = self.last_applied_rect.2 as f32 / 10.0;
+        let exp_h = self.last_applied_rect.3 as f32 / 10.0;
+
         if let Some(img) = captured_img {
             let step = self.self_test_step as usize;
-            let (name, min_w, min_h) = SHOTS.get(step).copied().unwrap_or(("extra", 64, 32));
+            let spec = SHOTS.get(step).copied().unwrap_or(ShotSpec {
+                name: "extra",
+                skin: "instrument",
+                expanded: true,
+                tab: ActiveTab::Live,
+                open_claude: false,
+                min_w: 64,
+                min_h: 32,
+                landscape: false,
+            });
             let _ = fs::create_dir_all(&out_dir);
-            let full_path = Path::new(&out_dir).join(format!("{}.png", name));
+            let full_path = Path::new(&out_dir).join(format!("{}.png", spec.name));
             let raw_rgba: Vec<u8> = img
                 .pixels
                 .iter()
@@ -255,10 +516,20 @@ impl StromWidgetApp {
                 std::process::exit(1);
             }
 
-            if let Err(reason) = validate_saved_png(&full_path, min_w, min_h) {
+            let expected_landscape = if exp_w > 0.0 && exp_h > 0.0 {
+                exp_w > exp_h
+            } else {
+                spec.landscape
+            };
+            if let Err(reason) = validate_saved_png(
+                &full_path,
+                spec.min_w,
+                spec.min_h,
+                Some(expected_landscape),
+            ) {
                 eprintln!(
                     "Self-test PNG validation failed for {}.png: {}",
-                    name, reason
+                    spec.name, reason
                 );
                 cleanup_isolated_appdata(&self.self_test_isolated_appdata);
                 std::process::exit(1);
@@ -267,49 +538,14 @@ impl StromWidgetApp {
             self.self_test_step += 1;
             self.self_test_timer = Instant::now();
             self.self_test_waiting = false;
+            self.self_test_settled_frames = 0;
             self.self_test_scroll = None;
 
-            match self.self_test_step {
-                1 => {
-                    self.switch_tab(ActiveTab::Live);
-                    self.toggle_expand(ctx, Some(true));
-                }
-                2 => self.switch_tab(ActiveTab::Sessions),
-                3 => self.switch_tab(ActiveTab::Net),
-                4 => self.switch_tab(ActiveTab::System),
-                5 => self.switch_tab(ActiveTab::Settings),
-                6 => {
-                    self.settings.theme = "brand_light".to_string();
-                    let light_pal = theme::ThemePalette::for_id("brand_light");
-                    theme::set_brand(true);
-                    theme::apply_egui_visuals(ctx, &light_pal);
-                    self.applied_theme_id = "brand_light".to_string();
-                    self.switch_tab(ActiveTab::Live);
-                }
-                7 => {
-                    self.settings.theme = "brand".to_string();
-                    let dark_pal = theme::ThemePalette::for_id("brand");
-                    theme::set_brand(true);
-                    theme::apply_egui_visuals(ctx, &dark_pal);
-                    self.applied_theme_id = "brand".to_string();
-                    self.open_selftest_summary_receipt();
-                }
-                8 => {
-                    self.switch_tab(ActiveTab::Live);
-                    self.claude_bar_open = true;
-                    let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
-                    *st = ClaudeStatus::Done {
-                        label: crate::i18n::t("Zusammenfassung", "Summary").to_string(),
-                        answer: crate::i18n::t(
-                            "Diese Session liegt bei 155 W im Schnitt (0,07 \u{20ac} in 1:12 h). Einziger Spike war Blender mit 214 W (+0,7 ct).",
-                            "This session averages 155 W (0.07 \u{20ac} over 1:12 h). The only spike was Blender at 214 W (+0.7 ct).",
-                        )
-                        .to_string(),
-                    };
-                }
-                _ => {}
+            if let Some(&next_spec) = SHOTS.get(self.self_test_step as usize) {
+                self.apply_selftest_step(ctx, next_spec);
             }
             ctx.request_repaint();
+            return;
         }
 
         if self.self_test_step as usize >= SHOTS.len() {
@@ -317,20 +553,50 @@ impl StromWidgetApp {
             std::process::exit(0);
         }
 
-        // Wait briefly for layout/resize to settle before triggering capture.
-        let wait_ms = if self.demo_data {
-            match self.self_test_step {
-                0 | 1 => 650,
-                _ => 350,
-            }
-        } else if self.self_test_step == 0 {
-            2600
+        // Wait until the viewport has actually resized to the active skin's target logical
+        // dimensions (with a bounded 2.5 s fallback for tiny clamped screens) plus >= 3 settled
+        // frames so multi-skin transitions (Instrument 460x720, Rail 490x650, Cockpit 730x500,
+        // Label 460x740, and all 3 strips) never capture a stale pre-resize frame.
+        let step_idx = self.self_test_step as usize;
+        let cur_sz = ctx.screen_rect().size();
+        let size_matches = exp_w > 0.0
+            && exp_h > 0.0
+            && (cur_sz.x - exp_w).abs() <= 4.0
+            && (cur_sz.y - exp_h).abs() <= 4.0;
+        let elapsed = self.self_test_timer.elapsed();
+        if size_matches || elapsed >= Duration::from_millis(2500) {
+            self.self_test_settled_frames = self.self_test_settled_frames.saturating_add(1);
         } else {
-            800
+            self.self_test_settled_frames = 0;
+        }
+
+        let is_resize_step = if step_idx == 0 {
+            true
+        } else if let (Some(prev), Some(cur)) = (SHOTS.get(step_idx - 1), SHOTS.get(step_idx)) {
+            prev.expanded != cur.expanded
+                || theme::skin_layout(prev.skin) != theme::skin_layout(cur.skin)
+        } else {
+            false
+        };
+        let wait_ms = if self.demo_data {
+            if step_idx == 0 {
+                600
+            } else if is_resize_step {
+                450
+            } else {
+                260
+            }
+        } else if step_idx == 0 {
+            2400
+        } else if is_resize_step {
+            700
+        } else {
+            500
         };
 
         if !self.self_test_waiting
-            && self.self_test_timer.elapsed() >= Duration::from_millis(wait_ms)
+            && self.self_test_settled_frames >= 3
+            && elapsed >= Duration::from_millis(wait_ms)
         {
             self.self_test_waiting = true;
             self.self_test_timer = Instant::now();
@@ -341,8 +607,8 @@ impl StromWidgetApp {
 
         if self.self_test_waiting && self.self_test_timer.elapsed() >= SHOT_WAIT_TIMEOUT {
             let name = SHOTS
-                .get(self.self_test_step as usize)
-                .map(|s| s.0)
+                .get(step_idx)
+                .map(|s| s.name)
                 .unwrap_or("unknown");
             eprintln!(
                 "Self-test timed out waiting for screenshot event on {}.png",
@@ -352,7 +618,11 @@ impl StromWidgetApp {
             std::process::exit(2);
         }
 
-        ctx.request_repaint_after(Duration::from_millis(50));
+        if !self.self_test_waiting && size_matches && self.self_test_settled_frames < 3 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
     }
 
     fn open_selftest_summary_receipt(&mut self) {
@@ -650,7 +920,7 @@ mod tests {
         let solid_path = dir.join("solid.png");
         let solid_rgba = vec![0x14u8; 400 * 400 * 4];
         image::save_buffer(&solid_path, &solid_rgba, 400, 400, image::ColorType::Rgba8).unwrap();
-        let err = validate_saved_png(&solid_path, 300, 300).unwrap_err();
+        let err = validate_saved_png(&solid_path, 300, 300, None).unwrap_err();
         assert!(
             err.contains("solid") || err.contains("too small"),
             "unexpected solid error: {err}"
@@ -665,7 +935,7 @@ mod tests {
             }
         }
         image::save_buffer(&small_path, &small_rgba, 40, 40, image::ColorType::Rgba8).unwrap();
-        assert!(validate_saved_png(&small_path, 120, 32).is_err());
+        assert!(validate_saved_png(&small_path, 120, 32, None).is_err());
 
         // 3. Rich multi-color PNG meeting size & dimension floors passes cleanly.
         let good_path = dir.join("good.png");
@@ -680,11 +950,67 @@ mod tests {
             }
         }
         image::save_buffer(&good_path, &good_rgba, w, h, image::ColorType::Rgba8).unwrap();
-        let (got_w, got_h, bytes) = validate_saved_png(&good_path, 300, 400).expect("valid PNG");
+        let (got_w, got_h, bytes) = validate_saved_png(&good_path, 300, 400, None).expect("valid PNG");
         assert_eq!((got_w, got_h), (w, h));
         assert!(bytes > MIN_PNG_BYTES);
 
+        // 4. Orientation check rejects a portrait capture when landscape is required (and vice versa).
+        assert!(validate_saved_png(&good_path, 300, 400, Some(false)).is_ok());
+        assert!(validate_saved_png(&good_path, 300, 400, Some(true)).is_err());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selftest_shot_matrix_covers_all_15_required_skins_strips_and_tabs() {
+        assert_eq!(SHOTS.len(), 15);
+        let expected_names = [
+            "compact-strip",
+            "strip-rail",
+            "strip-cockpit",
+            "expanded-live",
+            "brand-light-live",
+            "skin-rail",
+            "skin-cockpit",
+            "skin-cockpit-light",
+            "skin-label",
+            "history",
+            "network",
+            "system-ports",
+            "settings",
+            "summary",
+            "claude-open",
+        ];
+        let got_names: Vec<&str> = SHOTS.iter().map(|s| s.name).collect();
+        assert_eq!(got_names, expected_names);
+
+        // Every shot references a canonical skin in THEMES and matches expected orientation.
+        let mut covered_layouts = HashSet::new();
+        for spec in SHOTS {
+            assert!(
+                theme::THEMES.contains(&spec.skin),
+                "shot '{}' uses non-canonical skin '{}'",
+                spec.name,
+                spec.skin
+            );
+            let layout = theme::skin_layout(spec.skin);
+            covered_layouts.insert(layout as u8);
+            if spec.expanded {
+                let (ew, eh) = theme::expanded_window_size(spec.skin);
+                assert_eq!(
+                    spec.landscape,
+                    ew > eh,
+                    "shot '{}' orientation mismatch for {}x{}",
+                    spec.name,
+                    ew,
+                    eh
+                );
+            } else {
+                assert!(spec.landscape, "collapsed strip '{}' must be landscape", spec.name);
+            }
+        }
+        // All 4 skin layout families (Instrument, Rail, Cockpit, Label) are captured.
+        assert_eq!(covered_layouts.len(), 4);
     }
 
     #[test]

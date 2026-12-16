@@ -7,10 +7,11 @@ use crate::i18n::{self, t};
 use crate::power::class_of;
 use crate::session::{localize_reason, SessionSummary};
 use crate::theme::{
-    card, class_bg_color, draw_class_arrow, kpi, section_title, ThemePalette, TYPE_MD, TYPE_SM,
-    TYPE_XS,
+    card, class_bg_color, draw_class_arrow, draw_status_badge, kpi, section_title, skin_layout,
+    SkinLayout, StatusIcon, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::bars::{bar_chart, heatmap, segmented, Bar};
+use crate::ui::two_columns;
 use crate::{ActiveTab, HistCacheKey, HistPeriod, StromWidgetApp};
 use chrono::{Datelike, Duration as Days, Local, NaiveDate, Timelike};
 use eframe::egui::{
@@ -256,36 +257,34 @@ impl StromWidgetApp {
         let now = Local::now();
         let today = now.date_naive();
         let now_h = now.hour();
+        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
 
-        // Period switch with the period's name on the left.
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-        let periods = [
-            HistPeriod::Day,
-            HistPeriod::Week,
-            HistPeriod::Month,
-            HistPeriod::Year,
-        ];
-        let sel = periods
-            .iter()
-            .position(|p| *p == self.hist_period)
-            .unwrap_or(2);
-        if let Some(i) = segmented(
-            ui,
-            pal,
-            row,
-            "hist_period",
-            &[
-                t("Tag", "Day"),
-                t("Woche", "Week"),
-                t("Monat", "Month"),
-                t("Jahr", "Year"),
-            ],
-            sel,
-        ) {
-            self.hist_period = periods[i];
+        // Ensure cached PeriodView is up-to-date before rendering either layout.
+        self.ensure_period_cache(today, now_h, pal);
+
+        if wide {
+            // Cockpit 2-column History: Left = Period summary + chart + 4-week heatmap,
+            // Right = Monthly budget + Sessions list with CSV/JSON exports.
+            two_columns(ui, 0.54, 12.0, |left, right| {
+                self.render_period_card(left, pal, today, now_h, 96.0);
+                left.add_space(10.0);
+                self.render_heatmap_card(left, pal, today);
+                self.render_budget_card(right, pal, today);
+                right.add_space(10.0);
+                self.render_sessions_card(right, pal);
+            });
+        } else {
+            self.render_period_card(ui, pal, today, now_h, 114.0);
+            ui.add_space(12.0);
+            self.render_budget_card(ui, pal, today);
+            ui.add_space(12.0);
+            self.render_heatmap_card(ui, pal, today);
+            ui.add_space(12.0);
+            self.render_sessions_card(ui, pal);
         }
+    }
 
-        // Rebuild cached PeriodView only when inputs actually changed.
+    fn ensure_period_cache(&mut self, today: NaiveDate, now_h: u32, pal: &ThemePalette) {
         let daybook_gen = {
             let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.days.generation()
@@ -308,32 +307,87 @@ impl StromWidgetApp {
             self.hist_period_cache = Some(self.build_period_view(today, now_h as usize, pal));
             self.hist_cache_key = Some(cache_key);
         }
+    }
 
-        if let Some(ref view) = self.hist_period_cache {
-            ui.painter().text(
-                Pos2::new(row.left(), row.center().y),
-                egui::Align2::LEFT_CENTER,
-                &view.label,
-                FontId::proportional(TYPE_MD),
-                pal.ink,
-            );
-            ui.add_space(12.0);
+    fn render_period_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        today: NaiveDate,
+        now_h: u32,
+        bar_h: f32,
+    ) {
+        let mut switched_period: Option<HistPeriod> = None;
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            let (row, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            let periods = [
+                HistPeriod::Day,
+                HistPeriod::Week,
+                HistPeriod::Month,
+                HistPeriod::Year,
+            ];
+            let sel = periods
+                .iter()
+                .position(|p| *p == self.hist_period)
+                .unwrap_or(2);
+            if let Some(i) = segmented(
+                ui,
+                pal,
+                row,
+                "hist_period",
+                &[
+                    t("Tag", "Day"),
+                    t("Woche", "Week"),
+                    t("Monat", "Month"),
+                    t("Jahr", "Year"),
+                ],
+                sel,
+            ) {
+                switched_period = Some(periods[i]);
+            }
 
-            ui.columns(3, |cols| {
-                for (i, (l, v, s, c)) in view.kpis.iter().enumerate() {
-                    kpi(&mut cols[i], pal, l, v, s, *c);
-                }
-            });
-            ui.add_space(12.0);
-            bar_chart(ui, pal, &view.bars, view.avg, 124.0, pal.action, &short_money);
+            if let Some(ref view) = self.hist_period_cache {
+                ui.painter().text(
+                    Pos2::new(row.left(), row.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &view.label,
+                    FontId::proportional(TYPE_MD),
+                    pal.ink,
+                );
+                ui.add_space(10.0);
+
+                ui.columns(3, |cols| {
+                    for (i, (l, v, s, c)) in view.kpis.iter().enumerate() {
+                        kpi(&mut cols[i], pal, l, v, s, *c);
+                    }
+                });
+                ui.add_space(10.0);
+                bar_chart(ui, pal, &view.bars, view.avg, bar_h, pal.action, &short_money);
+            }
+        });
+        if let Some(next_p) = switched_period {
+            self.hist_period = next_p;
+            self.ensure_period_cache(today, now_h, pal);
         }
+    }
 
-        ui.add_space(18.0);
-        self.render_budget(ui, pal, today);
-        ui.add_space(18.0);
-        self.render_heatmap(ui, pal, today);
-        ui.add_space(18.0);
-        self.render_session_list(ui, pal);
+    fn render_budget_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, today: NaiveDate) {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            self.render_budget(ui, pal, today);
+        });
+    }
+
+    fn render_heatmap_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, today: NaiveDate) {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            self.render_heatmap(ui, pal, today);
+        });
+    }
+
+    fn render_sessions_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            self.render_session_list(ui, pal);
+        });
     }
 
     fn build_period_view(&self, today: NaiveDate, now_h: usize, pal: &ThemePalette) -> PeriodView {
@@ -596,57 +650,49 @@ impl StromWidgetApp {
         let proj_share = (projection / budget_ct) as f32;
         let peak_share = share.max(proj_share);
 
+        let (badge_col, badge_ic) = if peak_share >= 1.0 {
+            (pal.danger, StatusIcon::WarnTriangle)
+        } else if peak_share >= 0.80 {
+            (pal.warn, StatusIcon::WarnTriangle)
+        } else {
+            (pal.ok, StatusIcon::Check)
+        };
+        let soft = if pal.is_light { 0.11 } else { 0.14 };
+        let line = if pal.is_light { 0.30 } else { 0.34 };
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr!(
-                    "Monatsbudget {}",
-                    "Monthly budget {}",
+                    "Monatsbudget \u{00b7} {}",
+                    "Monthly budget \u{00b7} {}",
                     fmt_euro(budget_ct)
                 ))
                 .font(FontId::proportional(TYPE_MD))
-                .color(pal.ink_muted),
+                .strong()
+                .color(pal.ink),
             );
-            if peak_share >= 0.80 {
-                let is_over = peak_share >= 1.0;
-                let pill_col = if is_over { pal.danger } else { pal.warn };
-                let pill_txt = if is_over {
-                    t("\u{2265} 100 % Limit", ">= 100% limit")
-                } else {
-                    t("\u{2265} 80 % Budget", ">= 80% budget")
-                };
-                egui::Frame::none()
-                    .fill(pill_col.gamma_multiply(if pal.is_light { 0.14 } else { 0.18 }))
-                    .stroke(Stroke::new(1.0_f32, pill_col))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(egui::Margin::symmetric(6.0, 1.5))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(pill_txt)
-                                .font(FontId::monospace(TYPE_XS))
-                                .strong()
-                                .color(pill_col),
-                        );
-                    });
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} \u{00b7} {:.0} %", fmt_euro(spent), share * 100.0))
-                        .font(FontId::monospace(TYPE_SM))
-                        .color(pal.ink_faint),
+                draw_status_badge(
+                    ui,
+                    badge_ic,
+                    &format!("{} \u{00b7} {:.0} %", fmt_euro(spent), share * 100.0),
+                    badge_col,
+                    badge_col.gamma_multiply(soft),
+                    badge_col.gamma_multiply(line),
                 );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         let col = if peak_share >= 1.0 {
             pal.danger
         } else if peak_share >= 0.80 {
             pal.warn
         } else {
-            pal.action
+            pal.action_solid
         };
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-        crate::ui::draw_meter_bar(ui.painter(), bar, share.min(1.0), col, pal.rule);
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
+        crate::ui::draw_meter_bar(ui.painter(), bar, share.min(1.0), col, pal.input_ground);
         ui.add_space(4.0);
         let msg = if spent >= budget_ct {
             tr!(
@@ -871,76 +917,81 @@ impl StromWidgetApp {
 
         let mut clicked_summary: Option<SessionSummary> = None;
         for s in &self.sessions_cache {
-            card(ui, pal, 8.0, Vec2::new(10.0, 7.0), |ui| {
-                let r = ui
-                    .vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let cls = class_of(s.avg_w);
-                            let (b_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(22.0, 15.0), Sense::hover());
-                            draw_class_arrow(
-                                ui.painter(),
-                                b_rect,
-                                5.5,
-                                class_bg_color(cls),
-                                cls,
-                                pal,
-                                TYPE_XS,
-                            );
-                            ui.label(
-                                RichText::new(fmt_day(s.start))
-                                    .font(FontId::proportional(TYPE_SM))
-                                    .strong()
-                                    .color(pal.ink),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}\u{2013}{} \u{00b7} {} \u{00b7} {}",
-                                    fmt_clock(s.start),
-                                    fmt_clock(s.end),
-                                    fmt_dur(s.dur_s),
-                                    fmt_kwh(s.wh)
-                                ))
-                                .font(FontId::monospace(TYPE_XS))
-                                .color(pal.ink_muted),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::Frame::none()
+                .fill(pal.input_ground)
+                .stroke(Stroke::new(1.0_f32, pal.rule))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(9.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let r = ui
+                        .vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let cls = class_of(s.avg_w);
+                                let (b_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(22.0, 15.0), Sense::hover());
+                                draw_class_arrow(
+                                    ui.painter(),
+                                    b_rect,
+                                    5.5,
+                                    class_bg_color(cls),
+                                    cls,
+                                    pal,
+                                    TYPE_XS,
+                                );
                                 ui.label(
-                                    RichText::new(fmt_euro(s.cost))
-                                        .font(FontId::monospace(TYPE_MD))
+                                    RichText::new(fmt_day(s.start))
+                                        .font(FontId::proportional(TYPE_SM))
                                         .strong()
                                         .color(pal.ink),
                                 );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}\u{2013}{} \u{00b7} {}",
+                                        fmt_clock(s.start),
+                                        fmt_clock(s.end),
+                                        fmt_dur(s.dur_s)
+                                    ))
+                                    .font(FontId::monospace(TYPE_XS))
+                                    .color(pal.ink_muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(fmt_euro(s.cost))
+                                            .font(FontId::monospace(TYPE_MD))
+                                            .strong()
+                                            .color(pal.ink),
+                                    );
+                                });
                             });
-                        });
-                        let reason_loc = localize_reason(&s.reason);
-                        ui.label(
-                            RichText::new(tr!(
-                                "{} \u{00b7} \u{00d8} {:.0} W \u{00b7} {} {}",
-                                "{} \u{00b7} avg {:.0} W \u{00b7} {} {}",
-                                reason_loc,
-                                s.avg_w,
-                                s.spikes,
-                                if s.spikes == 1 {
-                                    "Spike"
-                                } else if i18n::is_en() {
-                                    "spikes"
-                                } else {
-                                    "Spikes"
-                                }
-                            ))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_muted),
-                        );
-                    })
-                    .response
-                    .interact(Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if r.clicked() {
-                    clicked_summary = Some(s.clone());
-                }
-            });
-            ui.add_space(4.0);
+                            let reason_loc = localize_reason(&s.reason);
+                            ui.label(
+                                RichText::new(tr!(
+                                    "{} \u{00b7} \u{00d8} {:.0} W \u{00b7} {} {}",
+                                    "{} \u{00b7} avg {:.0} W \u{00b7} {} {}",
+                                    reason_loc,
+                                    s.avg_w,
+                                    s.spikes,
+                                    if s.spikes == 1 {
+                                        "Spike"
+                                    } else if i18n::is_en() {
+                                        "spikes"
+                                    } else {
+                                        "Spikes"
+                                    }
+                                ))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if r.clicked() {
+                        clicked_summary = Some(s.clone());
+                    }
+                });
+            ui.add_space(5.0);
         }
 
         if total > self.sessions_cache.len() {

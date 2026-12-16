@@ -1,12 +1,17 @@
-//! Network tab: download/upload now with interactive 15-minute gap-aware sparkline,
-//! binary-scaled data volume bars per day, records, and active connection.
+//! Network tab: download/upload now with filled emerald area gradient + sky-blue upload curve,
+//! gap-aware segmentation (`dt > 10 s`), binary-scaled daily volume bars, records, and adaptive
+//! 2-column Cockpit layout.
 
 use crate::daybook::{self, days_in_month, month_before, month_start, DayStats};
 use crate::format::{fmt_clock, fmt_rate, fmt_short_date, fmt_volume};
 use crate::i18n::t;
 use crate::session::now_ms;
-use crate::theme::{faint, kpi, section_title, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS};
+use crate::theme::{
+    card, faint, kpi, section_title, skin_layout, SkinLayout, ThemePalette, TYPE_MD, TYPE_SM,
+    TYPE_XL, TYPE_XS,
+};
 use crate::ui::bars::{bar_chart_binary, nice_binary_ceiling, segmented, Bar};
+use crate::ui::two_columns;
 use crate::StromWidgetApp;
 use chrono::{Datelike, Duration as Days};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2};
@@ -34,64 +39,10 @@ pub(crate) fn split_net_segments(pts: &[(u64, f64, f64)]) -> Vec<&[(u64, f64, f6
 
 impl StromWidgetApp {
     pub(crate) fn render_tab_net(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        // 1. Now: two big tabular figures and the interactive 15-minute speed chart.
-        ui.columns(2, |cols| {
-            for (i, (lbl, v, col)) in [
-                (
-                    t("\u{2193} Download jetzt", "\u{2193} Download now"),
-                    self.sys_view.down,
-                    pal.net_down,
-                ),
-                (
-                    t("\u{2191} Upload jetzt", "\u{2191} Upload now"),
-                    self.sys_view.up,
-                    pal.net_up,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let ui = &mut cols[i];
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new(lbl)
-                        .font(FontId::proportional(TYPE_SM))
-                        .color(col),
-                );
-                ui.label(
-                    RichText::new(fmt_rate(v))
-                        .font(FontId::monospace(TYPE_XL))
-                        .strong()
-                        .color(pal.ink),
-                );
-            }
-        });
-        ui.add_space(6.0);
-        self.draw_net_lines(ui, pal);
-        ui.add_space(18.0);
+        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
 
-        // 2. Volume per day (binary base-2 axis).
+        // Gather daily volume stats once for both vertical and 2-column Cockpit layouts.
         let today = daybook::today();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-        ui.painter().text(
-            Pos2::new(row.left(), row.center().y),
-            egui::Align2::LEFT_CENTER,
-            t("Datenmenge", "Data volume"),
-            FontId::proportional(TYPE_MD),
-            pal.ink_muted,
-        );
-        if let Some(i) = segmented(
-            ui,
-            pal,
-            row,
-            "net_period",
-            &[t("Woche", "Week"), t("Monat", "Month")],
-            self.net_month as usize,
-        ) {
-            self.net_month = i == 1;
-        }
-        ui.add_space(8.0);
-
         let (from, prev_from, prev_to) = if self.net_month {
             let first = month_start(today);
             let pf = month_start(month_before(today));
@@ -167,119 +118,302 @@ impl StromWidgetApp {
         } else {
             (String::new(), None)
         };
-        ui.columns(3, |cols| {
-            kpi(
-                &mut cols[0],
-                pal,
-                t("Heute", "Today"),
-                &fmt_volume(t_day.rx + t_day.tx),
-                &format!(
-                    "\u{2193} {} \u{00b7} \u{2191} {}",
-                    fmt_volume(t_day.rx),
-                    fmt_volume(t_day.tx)
-                ),
-                None,
+
+        if wide {
+            // Cockpit 2-column layout: Left = Live speeds + filled area chart + connection note,
+            // Right = Today/Avg/Month + daily bars + records.
+            let mut next_net_month = self.net_month;
+            two_columns(ui, 0.50, 12.0, |left, right| {
+                card(left, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+                        self.render_live_speeds(ui, pal);
+                        ui.add_space(6.0);
+                        self.draw_net_lines(ui, pal, 118.0);
+                    });
+                    left.add_space(10.0);
+                    card(left, pal, 10.0, Vec2::new(12.0, 9.0), |ui| {
+                        if !self.sys_view.net_if.is_empty() {
+                            ui.label(
+                                RichText::new(tr!(
+                                    "Adapter: {}",
+                                    "Adapter: {}",
+                                    self.sys_view.net_if
+                                ))
+                                .font(FontId::proportional(TYPE_SM))
+                                .strong()
+                                .color(pal.ink),
+                            );
+                            ui.add_space(3.0);
+                        }
+                        ui.label(
+                            RichText::new(t(
+                                "Ohne Admin-Rechte: Adapter-Durchsatz \u{00fc}ber native Windows-Counter (kein ETW-Kernel-Treiber n\u{00f6}tig).",
+                                "No admin rights needed: adapter throughput via native Windows counters (no ETW kernel driver).",
+                            ))
+                            .font(FontId::proportional(TYPE_XS))
+                            .color(pal.ink_muted),
+                        );
+                    });
+                    left.add_space(10.0);
+                    self.render_net_records_card(left, pal, today, &cur, busiest);
+
+                    card(right, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 24.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().text(
+                            Pos2::new(row.left(), row.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            t("Datenmenge", "Data volume"),
+                            FontId::proportional(TYPE_MD),
+                            pal.ink,
+                        );
+                        if let Some(i) = segmented(
+                            ui,
+                            pal,
+                            row,
+                            "net_period",
+                            &[t("Woche", "Week"), t("Monat", "Month")],
+                            next_net_month as usize,
+                        ) {
+                            next_net_month = i == 1;
+                        }
+                        ui.add_space(8.0);
+                        ui.columns(3, |cols| {
+                            kpi(
+                                &mut cols[0],
+                                pal,
+                                t("Heute", "Today"),
+                                &fmt_volume(t_day.rx + t_day.tx),
+                                &format!(
+                                    "\u{2193} {} \u{00b7} \u{2191} {}",
+                                    fmt_volume(t_day.rx),
+                                    fmt_volume(t_day.tx)
+                                ),
+                                None,
+                            );
+                            kpi(
+                                &mut cols[1],
+                                pal,
+                                t("\u{00d8} / Tag", "Avg / day"),
+                                &fmt_volume(cur_vol / span),
+                                "",
+                                None,
+                            );
+                            kpi(
+                                &mut cols[2],
+                                pal,
+                                if next_net_month {
+                                    t("Monat", "Month")
+                                } else {
+                                    t("7 Tage", "7 days")
+                                },
+                                &fmt_volume(cur_vol),
+                                &vs_txt,
+                                vs_col,
+                            );
+                        });
+                        ui.add_space(10.0);
+                        bar_chart_binary(
+                            ui,
+                            pal,
+                            &bars,
+                            Some(cur_vol / span),
+                            132.0,
+                            pal.net_down,
+                            &fmt_volume,
+                        );
+                    });
+            });
+            self.net_month = next_net_month;
+            return;
+        }
+
+        // Vertical layout (Instrument, Rail, Label)
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            self.render_live_speeds(ui, pal);
+            ui.add_space(5.0);
+            self.draw_net_lines(ui, pal, 90.0);
+        });
+        ui.add_space(9.0);
+
+        // 2. Volume per day (binary base-2 axis)
+        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+            let (row, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(row.left(), row.center().y),
+                egui::Align2::LEFT_CENTER,
+                t("Datenmenge", "Data volume"),
+                FontId::proportional(TYPE_MD),
+                pal.ink,
             );
-            kpi(
-                &mut cols[1],
+            if let Some(i) = segmented(
+                ui,
                 pal,
-                t("\u{00d8} pro Tag", "Avg per day"),
-                &fmt_volume(cur_vol / span),
-                "",
-                None,
-            );
-            kpi(
-                &mut cols[2],
+                row,
+                "net_period",
+                &[t("Woche", "Week"), t("Monat", "Month")],
+                self.net_month as usize,
+            ) {
+                self.net_month = i == 1;
+            }
+            ui.add_space(6.0);
+            ui.columns(3, |cols| {
+                kpi(
+                    &mut cols[0],
+                    pal,
+                    t("Heute", "Today"),
+                    &fmt_volume(t_day.rx + t_day.tx),
+                    &format!(
+                        "\u{2193} {} \u{00b7} \u{2191} {}",
+                        fmt_volume(t_day.rx),
+                        fmt_volume(t_day.tx)
+                    ),
+                    None,
+                );
+                kpi(
+                    &mut cols[1],
+                    pal,
+                    t("\u{00d8} pro Tag", "Avg per day"),
+                    &fmt_volume(cur_vol / span),
+                    "",
+                    None,
+                );
+                kpi(
+                    &mut cols[2],
+                    pal,
+                    if self.net_month {
+                        t("Monat bisher", "Month so far")
+                    } else {
+                        t("7 Tage", "7 days")
+                    },
+                    &fmt_volume(cur_vol),
+                    &vs_txt,
+                    vs_col,
+                );
+            });
+            ui.add_space(8.0);
+            bar_chart_binary(
+                ui,
                 pal,
-                if self.net_month {
-                    t("Monat bisher", "Month so far")
-                } else {
-                    t("7 Tage", "7 days")
-                },
-                &fmt_volume(cur_vol),
-                &vs_txt,
-                vs_col,
+                &bars,
+                Some(cur_vol / span),
+                94.0,
+                pal.net_down,
+                &fmt_volume,
             );
         });
-        ui.add_space(12.0);
-        bar_chart_binary(
-            ui,
-            pal,
-            &bars,
-            Some(cur_vol / span),
-            110.0,
-            pal.net_down,
-            &fmt_volume,
-        );
-        ui.add_space(18.0);
+        ui.add_space(9.0);
 
-        // 3. Records within the shown period.
-        section_title(
-            ui,
-            pal,
-            t("Rekorde", "Records"),
-            if self.net_month {
-                t("diesen Monat", "this month")
-            } else {
-                t("7 Tage", "7 days")
-            },
-        );
-        let mut any = false;
-        if cur.peak_rx > 0.0 {
-            any = true;
-            let peak_date = chrono::DateTime::from_timestamp_millis(cur.peak_rx_t as i64)
-                .map(|d| d.with_timezone(&chrono::Local).date_naive())
-                .unwrap_or(today);
-            self.record_row(
-                ui,
-                pal,
-                pal.net_down,
-                t("Schnellster Download", "Fastest download"),
-                &format!("{} \u{00b7} {}", fmt_short_date(peak_date), fmt_clock(cur.peak_rx_t)),
-                &fmt_rate(cur.peak_rx),
-            );
-        }
-        if let Some((day, vol)) = busiest {
-            any = true;
-            self.record_row(
-                ui,
-                pal,
-                pal.net_up,
-                t("Meiste Daten an einem Tag", "Most data in one day"),
-                &fmt_short_date(day),
-                &fmt_volume(vol),
-            );
-        }
-        if !any {
-            ui.label(
-                RichText::new(t(
-                    "Noch keine Netzdaten. Sie werden ab jetzt jede Minute mitgeschrieben.",
-                    "No network data yet. It is recorded every minute from now on.",
-                ))
-                .font(FontId::proportional(TYPE_SM))
-                .color(pal.ink_muted),
-            );
-        }
-        ui.add_space(16.0);
+        // 3. Records card
+        self.render_net_records_card(ui, pal, today, &cur, busiest);
+        ui.add_space(6.0);
 
-        // 4. Connection and a note on what is not measured.
+        // 4. Connection and honest note
         if !self.sys_view.net_if.is_empty() {
-            section_title(ui, pal, t("Verbindung", "Connection"), "");
-            ui.label(
-                RichText::new(&self.sys_view.net_if)
-                    .font(FontId::proportional(TYPE_MD))
-                    .color(pal.ink),
-            );
-            ui.add_space(12.0);
+            section_title(ui, pal, t("Verbindung", "Connection"), &self.sys_view.net_if);
         }
         ui.label(
             RichText::new(t(
                 "Verbrauch pro Programm br\u{00e4}uchte Admin-Rechte (Ereignisprotokoll des Kernels); das Widget l\u{00e4}uft bewusst ohne.",
                 "Usage per program would need admin rights (kernel event tracing); the widget deliberately runs without.",
             ))
-            .font(FontId::proportional(TYPE_SM))
+            .font(FontId::proportional(TYPE_XS))
             .color(faint(pal)),
         );
+    }
+
+    fn render_live_speeds(&self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        ui.columns(2, |cols| {
+            for (i, (lbl, v, col)) in [
+                (
+                    t("\u{2193} Download jetzt", "\u{2193} Download now"),
+                    self.sys_view.down,
+                    pal.net_down,
+                ),
+                (
+                    t("\u{2191} Upload jetzt", "\u{2191} Upload now"),
+                    self.sys_view.up,
+                    pal.net_up,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ui = &mut cols[i];
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new(lbl)
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(col),
+                );
+                ui.label(
+                    RichText::new(fmt_rate(v))
+                        .font(FontId::monospace(TYPE_XL))
+                        .strong()
+                        .color(pal.ink),
+                );
+            }
+        });
+    }
+
+    fn render_net_records_card(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        today: chrono::NaiveDate,
+        cur: &DayStats,
+        busiest: Option<(chrono::NaiveDate, f64)>,
+    ) {
+        card(ui, pal, 10.0, Vec2::new(11.0, 8.0), |ui| {
+            section_title(
+                ui,
+                pal,
+                t("Rekorde", "Records"),
+                if self.net_month {
+                    t("diesen Monat", "this month")
+                } else {
+                    t("7 Tage", "7 days")
+                },
+            );
+            let mut any = false;
+            if cur.peak_rx > 0.0 {
+                any = true;
+                let peak_date = chrono::DateTime::from_timestamp_millis(cur.peak_rx_t as i64)
+                    .map(|d| d.with_timezone(&chrono::Local).date_naive())
+                    .unwrap_or(today);
+                self.record_row(
+                    ui,
+                    pal,
+                    pal.net_down,
+                    t("Schnellster Download", "Fastest download"),
+                    &format!("{} \u{00b7} {}", fmt_short_date(peak_date), fmt_clock(cur.peak_rx_t)),
+                    &fmt_rate(cur.peak_rx),
+                );
+            }
+            if let Some((day, vol)) = busiest {
+                any = true;
+                self.record_row(
+                    ui,
+                    pal,
+                    pal.net_up,
+                    t("Meiste Daten an einem Tag", "Most data in one day"),
+                    &fmt_short_date(day),
+                    &fmt_volume(vol),
+                );
+            }
+            if !any {
+                ui.label(
+                    RichText::new(t(
+                        "Noch keine Netzdaten. Sie werden ab jetzt jede Minute mitgeschrieben.",
+                        "No network data yet. It is recorded every minute from now on.",
+                    ))
+                    .font(FontId::proportional(TYPE_SM))
+                    .color(pal.ink_muted),
+                );
+            }
+        });
     }
 
     fn record_row(
@@ -292,18 +426,18 @@ impl StromWidgetApp {
         value: &str,
     ) {
         let (row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
         ui.painter()
             .circle_filled(Pos2::new(row.left() + 4.0, row.center().y), 3.5, dot);
         ui.painter().text(
-            Pos2::new(row.left() + 16.0, row.center().y - 7.5),
+            Pos2::new(row.left() + 15.0, row.center().y - 7.0),
             egui::Align2::LEFT_CENTER,
             title,
-            FontId::proportional(TYPE_MD),
+            FontId::proportional(TYPE_SM),
             pal.ink,
         );
         ui.painter().text(
-            Pos2::new(row.left() + 16.0, row.center().y + 8.0),
+            Pos2::new(row.left() + 15.0, row.center().y + 7.5),
             egui::Align2::LEFT_CENTER,
             sub,
             FontId::monospace(TYPE_XS),
@@ -318,14 +452,15 @@ impl StromWidgetApp {
         );
     }
 
-    /// Download and upload of the last 15 minutes with binary axis ticks, gap breaking (`dt > 10 s`),
-    /// and interactive hover crosshair showing timestamp + Down/Up speed.
-    fn draw_net_lines(&self, ui: &mut egui::Ui, pal: &ThemePalette) {
+    /// Download and upload of the last 15 minutes with a filled emerald download area gradient
+    /// (`Mesh` alpha gradient under the curve, matching `chart.rs`) + crisp sky-blue upload line,
+    /// binary axis ticks, gap breaking (`dt > 10 s`), and interactive hover crosshair.
+    fn draw_net_lines(&self, ui: &mut egui::Ui, pal: &ThemePalette, height: f32) {
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         let painter = ui.painter();
         let plot = Rect::from_min_max(
-            Pos2::new(rect.left() + 58.0, rect.top() + 8.0),
+            Pos2::new(rect.left() + 56.0, rect.top() + 8.0),
             Pos2::new(rect.right(), rect.bottom() - 15.0),
         );
         let now = now_ms();
@@ -388,23 +523,54 @@ impl StromWidgetApp {
         let span = 15.0 * 60.0 * 1000.0;
         let to_pos = |t: u64, v: f64| {
             Pos2::new(
-                plot.left() + ((t.saturating_sub(from)) as f64 / span).clamp(0.0, 1.0) as f32 * plot.width(),
+                plot.left()
+                    + ((t.saturating_sub(from)) as f64 / span).clamp(0.0, 1.0) as f32 * plot.width(),
                 plot.bottom() - (v / max).clamp(0.0, 1.0) as f32 * plot.height(),
             )
         };
 
+        // Vertical alpha gradient under the emerald download curve (matching chart.rs!)
+        let area_top = pal
+            .net_down
+            .gamma_multiply(if pal.is_light { 0.22 } else { 0.30 });
+        let area_bot = Color32::TRANSPARENT;
+
         // Draw contiguous segments so sleep/restart gaps > 10 s break cleanly.
+        let mut last_down_pt: Option<Pos2> = None;
         for seg in split_net_segments(&pts) {
             if seg.len() < 2 {
                 let p = seg[0];
+                let dp = to_pos(p.0, p.1);
                 painter.circle_filled(to_pos(p.0, p.2), 1.8, pal.net_up);
-                painter.circle_filled(to_pos(p.0, p.1), 2.0, pal.net_down);
+                painter.circle_filled(dp, 2.2, pal.net_down);
+                last_down_pt = Some(dp);
                 continue;
             }
             let up: Vec<Pos2> = seg.iter().map(|p| to_pos(p.0, p.2)).collect();
             let down: Vec<Pos2> = seg.iter().map(|p| to_pos(p.0, p.1)).collect();
-            painter.add(Shape::line(up, Stroke::new(1.4_f32, pal.net_up)));
-            painter.add(Shape::line(down, Stroke::new(1.7_f32, pal.net_down)));
+            if let Some(&lp) = down.last() {
+                last_down_pt = Some(lp);
+            }
+
+            // Filled emerald gradient mesh under Download curve
+            let mut mesh = egui::epaint::Mesh::default();
+            for pair in down.windows(2) {
+                let i0 = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pair[0], area_top);
+                mesh.colored_vertex(pair[1], area_top);
+                mesh.colored_vertex(Pos2::new(pair[1].x, plot.bottom()), area_bot);
+                mesh.colored_vertex(Pos2::new(pair[0].x, plot.bottom()), area_bot);
+                mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                mesh.add_triangle(i0, i0 + 2, i0 + 3);
+            }
+            painter.add(Shape::Mesh(mesh));
+            // Upload sky-blue line + Download emerald line on top
+            painter.add(Shape::line(up, Stroke::new(1.5_f32, pal.net_up)));
+            painter.add(Shape::line(down, Stroke::new(2.0_f32, pal.net_down)));
+        }
+
+        if let Some(lp) = last_down_pt {
+            painter.circle(lp, 2.8, pal.ground, Stroke::new(1.6_f32, pal.net_down));
         }
 
         // Interactive hover crosshair + timestamp & Down/Up speed tooltip.

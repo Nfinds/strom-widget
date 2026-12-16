@@ -210,7 +210,7 @@ fn bar_chart_with_ceiling(
             Pos2::new(plot.right() - 2.0 - gsize.x, y - 4.0 - gsize.y)
         };
         let pill = Rect::from_min_size(top_left, gsize).expand2(Vec2::new(3.0, 1.0));
-        painter.rect_filled(pill, Rounding::same(2.0), pal.ground);
+        painter.rect_filled(pill, Rounding::same(3.0), pal.card);
         painter.galley(top_left, galley, pal.ink);
     }
 

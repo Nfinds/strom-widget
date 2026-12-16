@@ -331,15 +331,73 @@ pub(crate) fn compute_taskbar_rect_pure(
         } else {
             tb_right_pts
         };
-        let max_w = ((span_right - span_left) - 16.0).max(320.0);
+        let work_w_pts = (span_right - span_left).max(176.0);
+        let max_w = (work_w_pts - 16.0).max(160.0);
+        let max_h = (work_h_pts - 16.0).max(200.0);
         let w = (expanded_w as f32).min(max_w);
-        let h = (expanded_h as f32).min((work_h_pts - 16.0).max(240.0));
+        let h = (expanded_h as f32).min(max_h);
         let x_min = span_left + 8.0;
         let x_max = (span_right - w - 8.0).max(x_min);
         let x = (flyout_anchor_pts - w).clamp(x_min, x_max);
-        let y = (tb_top_pts - h - 8.0).max(work_top_pts + 8.0);
+        let y_min = work_top_pts + 8.0;
+        let y_max = (work_bottom_pts - h - 8.0).max(y_min);
+        let y = (tb_top_pts - h - 8.0).clamp(y_min, y_max);
         (x, y, w, h, true)
     }
+}
+
+/// Pure desktop-corner coordinate layout (`"tr"`, `"tc"`, `"br"`, `"tl"`, `"bl"`) using the monitor
+/// work area and effective DPI. Clamps BOTH expanded width and height to `work - 16` so wide skins
+/// such as `Cockpit` (`730x500`) never clip on small or 150%-DPI screens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_desktop_rect_pure(
+    work: RECT,
+    mon_sf: f32,
+    placement: &str,
+    expanded: bool,
+    compact_w: i32,
+    compact_h: i32,
+    expanded_w: i32,
+    expanded_h: i32,
+) -> (f32, f32, f32, f32, bool) {
+    let sf = mon_sf.clamp(1.0, 4.0);
+    let work_left_pts = work.left as f32 / sf;
+    let work_top_pts = work.top as f32 / sf;
+    let work_w_pts = ((work.right - work.left) as f32 / sf).max(176.0);
+    let work_h_pts = ((work.bottom - work.top) as f32 / sf).max(216.0);
+    let margin = 16.0;
+    let max_w = (work_w_pts - 16.0).max(160.0);
+    let max_h = (work_h_pts - 16.0).max(200.0);
+    let w = if expanded {
+        (expanded_w as f32).min(max_w)
+    } else {
+        (compact_w as f32).min(max_w)
+    };
+    let h = if expanded {
+        (expanded_h as f32).min(max_h)
+    } else {
+        (compact_h as f32).min(max_h)
+    };
+
+    let grows_up = placement.starts_with('b');
+    let x_min = work_left_pts + 8.0;
+    let x_max = (work_left_pts + work_w_pts - w - 8.0).max(x_min);
+    let raw_x = match placement {
+        "tc" => work_left_pts + ((work_w_pts - w) / 2.0).round(),
+        "bl" | "tl" => work_left_pts + margin,
+        _ => work_left_pts + work_w_pts - w - margin,
+    };
+    let x = raw_x.clamp(x_min, x_max);
+
+    let y_min = work_top_pts + 8.0;
+    let y_max = (work_top_pts + work_h_pts - h - 8.0).max(y_min);
+    let raw_y = if grows_up {
+        work_top_pts + work_h_pts - h - margin
+    } else {
+        work_top_pts + margin
+    };
+    let y = raw_y.clamp(y_min, y_max);
+    (x, y, w, h, grows_up)
 }
 
 /// Converts a target monitor's logical position `(x_target_pts, y_target_pts)` at `target_sf`
@@ -415,33 +473,16 @@ pub fn compute_window_rect(
         }
     };
     let sf = mon_sf.max(1.0);
-    let work_left_pts = work.left as f32 / sf;
-    let work_top_pts = work.top as f32 / sf;
-    let work_w_pts = ((work.right - work.left) as f32 / sf).max(320.0);
-    let work_h_pts = ((work.bottom - work.top) as f32 / sf).max(260.0);
-    let margin = 16.0;
-    let w = if expanded {
-        (expanded_w as f32).min((work_w_pts - 16.0).max(320.0))
-    } else {
-        compact_w as f32
-    };
-    let h = if expanded {
-        (expanded_h as f32).min((work_h_pts - 16.0).max(240.0))
-    } else {
-        compact_h as f32
-    };
-
-    let grows_up = placement.starts_with('b');
-    let x = match placement {
-        "tc" => work_left_pts + ((work_w_pts - w) / 2.0).round(),
-        "bl" | "tl" => work_left_pts + margin,
-        _ => work_left_pts + (work_w_pts - w - margin).max(margin),
-    };
-    let y = if grows_up {
-        work_top_pts + (work_h_pts - h - margin).max(margin)
-    } else {
-        work_top_pts + margin
-    };
+    let (x, y, w, h, grows_up) = compute_desktop_rect_pure(
+        work,
+        sf,
+        placement,
+        expanded,
+        compact_w,
+        compact_h,
+        expanded_w,
+        expanded_h,
+    );
     let (wx, wy) = target_pos_for_winit_outer_position(x, y, sf, scale_factor);
     (wx, wy, w, h, grows_up)
 }
@@ -1090,5 +1131,141 @@ mod tests {
         let (wx2, wy2) = target_pos_for_winit_outer_position(800.0, 680.0, 1.5, 1.0);
         assert!((wx2 * 1.0 - 1200.0).abs() < 0.01);
         assert!((wy2 * 1.0 - 1020.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cockpit_dynamic_sizing_clamps_both_width_and_height_within_work_area() {
+        let (cw, ch) = crate::theme::expanded_window_size("cockpit");
+        assert_eq!((cw, ch), (730, 500));
+
+        // 1. Ultrawide 3440x1440 @ 100% DPI -> full 730x500 Cockpit fits unclipped.
+        let uw = TaskbarGeometry {
+            taskbar_left: 0,
+            taskbar_top: 1392,
+            taskbar_right: 3440,
+            taskbar_bottom: 1440,
+            tray_left: 3220,
+            work_left: 0,
+            work_top: 0,
+            work_right: 3440,
+            work_bottom: 1392,
+            scale_factor: 1.0,
+        };
+        let (x, y, w, h, _) = compute_taskbar_rect_pure(uw, true, 298, cw, ch, 0);
+        assert_eq!((w, h), (730.0, 500.0));
+        assert!(x >= 8.0 && x + w <= 3440.0 - 8.0);
+        assert!(y >= 8.0 && y + h <= 1392.0 - 8.0);
+
+        // 2. Small / high-DPI laptop: 1024x768 @ 150% DPI => 682.67 x 512 logical, work height 472 pt.
+        // Both Cockpit width (730) AND height (500) MUST clamp cleanly to work - 16!
+        let small = TaskbarGeometry {
+            taskbar_left: 0,
+            taskbar_top: 708,
+            taskbar_right: 1024,
+            taskbar_bottom: 768,
+            tray_left: 840,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1024,
+            work_bottom: 708,
+            scale_factor: 1.5,
+        };
+        let work_w_pts = 1024.0 / 1.5;
+        let work_h_pts = 708.0 / 1.5;
+        let (sx, sy, sw, sh, _) = compute_taskbar_rect_pure(small, true, 298, cw, ch, 0);
+        assert!(
+            (sw - (work_w_pts - 16.0)).abs() < 0.5,
+            "expected clamped width {}, got {sw}",
+            work_w_pts - 16.0
+        );
+        assert!(
+            (sh - (work_h_pts - 16.0)).abs() < 0.5,
+            "expected clamped height {}, got {sh}",
+            work_h_pts - 16.0
+        );
+        assert!(sx >= 7.9 && sx + sw <= work_w_pts - 7.9, "sx={sx}, right={}", sx + sw);
+        assert!(sy >= 7.9 && sy + sh <= work_h_pts - 7.9, "sy={sy}, bottom={}", sy + sh);
+
+        // 3. Desktop corner placements ("tr", "tc", "br") also clamp both axes cleanly.
+        let small_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 708,
+        };
+        for placement in ["tr", "tc", "br"] {
+            let (dx, dy, dw, dh, _) =
+                compute_desktop_rect_pure(small_work, 1.5, placement, true, 298, 48, cw, ch);
+            assert!(dw <= work_w_pts - 16.0 + 0.01, "placement={placement} dw={dw}");
+            assert!(dh <= work_h_pts - 16.0 + 0.01, "placement={placement} dh={dh}");
+            assert!(dx >= 7.9 && dx + dw <= work_w_pts - 7.9, "placement={placement} dx={dx}");
+            assert!(dy >= 7.9 && dy + dh <= work_h_pts - 7.9, "placement={placement} dy={dy}");
+        }
+    }
+
+    #[test]
+    fn cockpit_and_all_skins_fit_within_1080p_150_dpi_logical_1280x720_work_area() {
+        // 1920x1080 @ 150% DPI => 1280x720 logical screen, 60px (40pt) taskbar, 1280x680 logical work area.
+        let laptop_tb = TaskbarGeometry {
+            taskbar_left: 0,
+            taskbar_top: 1020,
+            taskbar_right: 1920,
+            taskbar_bottom: 1080,
+            tray_left: 1620,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1020,
+            scale_factor: 1.5,
+        };
+        let laptop_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1020,
+        };
+
+        // Cockpit (730x500) MUST fit unclipped inside 1280x680 logical work area across taskbar & corners!
+        let (cw, ch) = crate::theme::expanded_window_size("cockpit");
+        let all_mods = crate::theme::StripModules {
+            sparkline: true,
+            cost: true,
+            cpu_ram: true,
+            net: true,
+        };
+        let strip_cw = crate::theme::strip_window_width("cockpit", false, all_mods);
+        let (cx, cy, w, h, grows_up) =
+            compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0);
+        assert!(grows_up);
+        assert_eq!((w, h), (730.0, 500.0));
+        assert!(cx >= 8.0 && cx + w <= 1280.0 - 8.0, "cockpit x={cx}, right={}", cx + w);
+        assert!(cy >= 8.0 && cy + h <= 680.0 - 8.0, "cockpit y={cy}, bottom={}", cy + h);
+
+        for placement in ["tr", "tc", "br"] {
+            let (dx, dy, dw, dh, _) =
+                compute_desktop_rect_pure(laptop_work, 1.5, placement, true, strip_cw, 48, cw, ch);
+            assert_eq!((dw, dh), (730.0, 500.0), "placement={placement}");
+            assert!(dx >= 8.0 && dx + dw <= 1280.0 - 8.0, "placement={placement} dx={dx}");
+            assert!(dy >= 8.0 && dy + dh <= 680.0 - 8.0, "placement={placement} dy={dy}");
+        }
+
+        // All 7 skins (both expanded flyout and collapsed strip) stay strictly inside 1280x720 bounds.
+        for &skin_id in crate::theme::THEMES {
+            let (ew, eh) = crate::theme::expanded_window_size(skin_id);
+            let sw = crate::theme::strip_window_width(skin_id, true, all_mods);
+            let (sx, sy, s_w, s_h, _) =
+                compute_taskbar_rect_pure(laptop_tb, false, sw, ew, eh, 0);
+            assert_eq!(s_w, sw as f32);
+            assert!((36.0..=48.0).contains(&s_h));
+            assert!(sx >= 0.0 && sx + s_w <= 1280.0, "strip '{skin_id}' x={sx} w={s_w}");
+            assert!(sy >= 680.0 && sy + s_h <= 720.0, "strip '{skin_id}' y={sy} h={s_h}");
+
+            let (ex, ey, e_w, e_h, _) =
+                compute_taskbar_rect_pure(laptop_tb, true, sw, ew, eh, 0);
+            assert!(e_w <= 1280.0 - 16.0, "expanded '{skin_id}' width overflow: {e_w}");
+            assert!(e_h <= 680.0 - 16.0, "expanded '{skin_id}' height overflow: {e_h}");
+            assert!(ex >= 8.0 && ex + e_w <= 1280.0 - 8.0, "expanded '{skin_id}' x={ex}");
+            assert!(ey >= 8.0 && ey + e_h <= 680.0 - 8.0, "expanded '{skin_id}' y={ey}");
+        }
     }
 }

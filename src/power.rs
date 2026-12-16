@@ -38,9 +38,22 @@ pub struct Settings {
     pub opacity: u8,
     pub theme: String,
     pub sys_addon: bool,
-    /// CPU, RAM and network also in the collapsed strip (makes it about 110 px wider).
-    #[serde(default)]
+    /// Legacy combined system-in-strip flag (retained for JSON backwards compatibility;
+    /// kept in sync with `strip_cpu_ram || strip_net`).
+    #[serde(default = "default_true")]
     pub strip_sys: bool,
+    /// Show running cost (`ct/h`) + session total in the collapsed taskbar strip.
+    #[serde(default = "default_true")]
+    pub strip_cost: bool,
+    /// Show stacked `CPU %` and `RAM %` in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_cpu_ram: bool,
+    /// Show stacked Download (`↓`) and Upload (`↑`) in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_net: bool,
+    /// Show optional 45-second mini watt curve next to the wattage in the collapsed taskbar strip.
+    #[serde(default)]
+    pub strip_sparkline: bool,
     /// Monthly budget in euros/dollars; 0 = no budget.
     #[serde(default)]
     pub monthly_budget: f64,
@@ -58,8 +71,7 @@ pub struct Settings {
     /// Which taskbar the strip docks into: "secondary" (second screen) or "primary".
     #[serde(default = "default_taskbar_display")]
     pub taskbar_display: String,
-    /// Design generation the settings were last saved with; older files on the old default
-    /// theme ("label") move to the brand theme once.
+    /// Design generation the settings were last saved with (retained for JSON backwards compatibility).
     #[serde(default)]
     pub design_v: u32,
     /// Opt-in automatic HTTP probing for local web UIs while the System tab is open.
@@ -94,12 +106,16 @@ pub fn normalize_psu_rating(rating: &str) -> &'static str {
     "gold"
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_psu_rating() -> String {
     "gold".to_string()
 }
 
-/// Version 3 is the black, emerald and white brand design (2.2).
-pub const DESIGN_V: u32 = 3;
+/// Version 4 is the Nativ+ 7-skin design system (v2.4).
+pub const DESIGN_V: u32 = 4;
 
 fn default_currency() -> String {
     crate::i18n::system_default_currency().to_string()
@@ -137,10 +153,14 @@ impl Default for Settings {
             placement: "taskbar".to_string(),
             autostart: false,
             opacity: 100,
-            theme: "brand".to_string(),
+            theme: "instrument".to_string(),
             design_v: DESIGN_V,
             sys_addon: true,
-            strip_sys: false,
+            strip_sys: true,
+            strip_cost: true,
+            strip_cpu_ram: true,
+            strip_net: true,
+            strip_sparkline: false,
             monthly_budget: 0.0,
             size: "xs".to_string(),
             lang: default_lang(),
@@ -165,20 +185,24 @@ impl Settings {
         }
     }
 
-    /// Whether the collapsed strip shows the CPU/RAM/network columns.
-    pub fn strip_shows_sys(&self) -> bool {
-        self.sys_addon && self.strip_sys
+    /// Resolved modular elements for the collapsed taskbar strip (respecting `sys_addon`).
+    pub fn strip_modules(&self) -> crate::theme::StripModules {
+        crate::theme::StripModules {
+            sparkline: self.strip_sparkline,
+            cost: self.strip_cost,
+            cpu_ram: self.sys_addon && self.strip_cpu_ram,
+            net: self.sys_addon && self.strip_net,
+        }
     }
 
-    /// Width of the strip docked in the taskbar (points): watts, session cost and time,
-    /// chevron, plus the CPU/RAM and network columns when they are switched on.
+    /// Whether the collapsed strip needs background CPU/RAM/network telemetry polling.
+    pub fn strip_shows_sys(&self) -> bool {
+        self.sys_addon && (self.strip_cpu_ram || self.strip_net)
+    }
+
+    /// Width of the strip docked in the taskbar (points), computed dynamically from active modules.
     pub fn taskbar_strip_width(&self) -> i32 {
-        match (self.strip_shows_sys(), self.size == "m") {
-            (true, true) => 262,
-            (true, false) => 248,
-            (false, true) => 152,
-            (false, false) => 138,
-        }
+        crate::theme::strip_window_width(&self.theme, self.size == "m", self.strip_modules())
     }
 
     pub fn load() -> Self {
@@ -261,11 +285,7 @@ impl Settings {
                     s.opacity = v.clamp(35, 100) as u8;
                 }
                 if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
-                    s.theme = v.to_string();
-                }
-                let saved_v = obj.get("designV").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if saved_v < DESIGN_V && s.theme == "label" {
-                    s.theme = "brand".to_string();
+                    s.theme = crate::theme::normalize_theme_id(v).to_string();
                 }
                 if let Some(v) = obj.get("sysAddon").and_then(|x| x.as_bool()) {
                     s.sys_addon = v;
@@ -273,6 +293,19 @@ impl Settings {
                 if let Some(v) = obj.get("stripSys").and_then(|x| x.as_bool()) {
                     s.strip_sys = v;
                 }
+                if let Some(v) = obj.get("stripCost").and_then(|x| x.as_bool()) {
+                    s.strip_cost = v;
+                }
+                if let Some(v) = obj.get("stripCpuRam").and_then(|x| x.as_bool()) {
+                    s.strip_cpu_ram = v;
+                }
+                if let Some(v) = obj.get("stripNet").and_then(|x| x.as_bool()) {
+                    s.strip_net = v;
+                }
+                if let Some(v) = obj.get("stripSparkline").and_then(|x| x.as_bool()) {
+                    s.strip_sparkline = v;
+                }
+                s.strip_sys = s.strip_cpu_ram || s.strip_net;
                 if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
                     s.monthly_budget = v.clamp(0.0, 100_000.0);
                 }
@@ -320,7 +353,8 @@ impl Settings {
                 }
             }
         }
-        // Always ensure taskbar mode by default if coming from old Electron config "custom"
+        // Always normalize skin ID so legacy or unknown themes map cleanly to a valid Nativ+ skin.
+        s.theme = crate::theme::normalize_theme_id(&s.theme).to_string();
         s
     }
 
@@ -883,6 +917,7 @@ mod tests {
         let loaded = Settings::load_from(&dir);
         assert!((loaded.price_ct - 32.5).abs() < 1e-6);
         assert_eq!(loaded.taskbar_display, "secondary");
+        assert_eq!(loaded.theme, "instrument");
         assert!(!loaded.auto_probe_web_uis);
         // Swapped cpuIdleW/cpuMaxW sanitized cleanly
         assert_eq!(loaded.cpu_idle_w, 30.0);
@@ -1222,6 +1257,158 @@ mod tests {
         let s3 = Settings::load_from(&dir);
         assert_eq!(s3.bounds, Some(SavedBounds { x: 120, y: 240 }));
         assert_eq!(s3.display_id, Some(987654321));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_load_migrates_legacy_themes_and_delegates_strip_width() {
+        let dir = std::env::temp_dir().join(format!("sw-settings-theme-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        assert_eq!(Settings::default().theme, "instrument");
+
+        let cases = [
+            ("brand", "instrument"),
+            ("brand_light", "instrument_light"),
+            ("label", "label"),
+            ("instrument", "instrument"),
+            ("instrument_light", "instrument_light"),
+            ("rail", "rail"),
+            ("rail_light", "rail_light"),
+            ("cockpit", "cockpit"),
+            ("cockpit_light", "cockpit_light"),
+            ("graphite", "instrument"),
+            ("mica", "instrument"),
+            ("pump", "instrument"),
+            ("taxi", "instrument"),
+            ("ferraris", "instrument"),
+            ("datamatics", "instrument"),
+            ("nord", "instrument"),
+            ("paper", "instrument"),
+            ("receipt", "instrument"),
+            ("unknown_legacy", "instrument"),
+        ];
+
+        for (raw_theme, expected) in cases {
+            let payload = format!(r#"{{"priceCt": 35.0, "theme": "{raw_theme}"}}"#);
+            std::fs::write(dir.join("settings.json"), payload).unwrap();
+            let loaded = Settings::load_from(&dir);
+            assert_eq!(
+                loaded.theme, expected,
+                "raw theme '{raw_theme}' should load as '{expected}'"
+            );
+        }
+
+        // Verify taskbar_strip_width dynamically adapts to active modular strip toggles & skins.
+        let mut s = Settings {
+            sys_addon: true,
+            strip_cost: false,
+            strip_cpu_ram: false,
+            strip_net: false,
+            strip_sparkline: false,
+            size: "xs".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(s.taskbar_strip_width(), 78);
+        assert!(!s.strip_shows_sys());
+        s.strip_cost = true;
+        assert_eq!(s.taskbar_strip_width(), 146);
+        s.strip_cpu_ram = true;
+        s.strip_net = true;
+        assert!(s.strip_shows_sys());
+        assert_eq!(s.taskbar_strip_width(), 280);
+        s.size = "m".to_string();
+        assert_eq!(s.taskbar_strip_width(), 318);
+        s.theme = "rail".to_string();
+        assert_eq!(s.taskbar_strip_width(), 328);
+        s.size = "xs".to_string();
+        assert_eq!(s.taskbar_strip_width(), 290);
+        s.theme = "cockpit".to_string();
+        s.strip_sparkline = true;
+        assert_eq!(s.taskbar_strip_width(), 330);
+        s.size = "m".to_string();
+        assert_eq!(s.taskbar_strip_width(), 378);
+        // Disabling sys_addon hides CPU/RAM & Net modules from strip width automatically.
+        s.sys_addon = false;
+        assert!(!s.strip_shows_sys());
+        assert_eq!(s.taskbar_strip_width(), 226);
+
+        // Verify round-trip of modular strip toggles through settings.json.
+        s.save_to(&dir);
+        let reloaded = Settings::load_from(&dir);
+        assert!(reloaded.strip_cost);
+        assert!(reloaded.strip_cpu_ram);
+        assert!(reloaded.strip_net);
+        assert!(reloaded.strip_sparkline);
+        assert!(!reloaded.sys_addon);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_json_with_brand_and_graphite_deserializes_and_migrates_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-settings-legacy-skins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        for (legacy_theme, want_theme) in [
+            ("brand", "instrument"),
+            ("brand_light", "instrument_light"),
+            ("label", "label"),
+            ("graphite", "instrument"),
+        ] {
+            let full_json = format!(
+                r#"{{
+                    "priceCt": 34.9,
+                    "mode": "measured",
+                    "restW": 35.0,
+                    "psuW": 750.0,
+                    "monitors": [{{"name": "Main", "w": 38.0}}],
+                    "monitorsOffAfterIdle": true,
+                    "cpuIdleW": 25.0,
+                    "cpuMaxW": 115.0,
+                    "gpuIdleW": 20.0,
+                    "gpuMaxW": 240.0,
+                    "pinned": true,
+                    "placement": "taskbar",
+                    "autostart": false,
+                    "opacity": 95,
+                    "theme": "{legacy_theme}",
+                    "sysAddon": true,
+                    "stripSys": true,
+                    "monthlyBudget": 45.0,
+                    "size": "xs",
+                    "lang": "de",
+                    "currency": "EUR",
+                    "taskbarOffsetX": 0,
+                    "taskbarDisplay": "primary",
+                    "designV": 3
+                }}"#
+            );
+            // 1. Direct serde deserialization succeeds cleanly without error on every legacy payload.
+            let direct: Settings =
+                serde_json::from_str(&full_json).expect("legacy settings.json must deserialize");
+            assert_eq!(crate::theme::normalize_theme_id(&direct.theme), want_theme);
+
+            // 2. Settings::load_from normalizes theme IDs immediately and preserves all user fields.
+            std::fs::write(dir.join("settings.json"), &full_json).unwrap();
+            let loaded = Settings::load_from(&dir);
+            assert_eq!(loaded.theme, want_theme);
+            assert!((loaded.price_ct - 34.9).abs() < 1e-6);
+            assert_eq!(loaded.opacity, 95);
+            assert_eq!(loaded.lang, "de");
+            assert_eq!(loaded.monthly_budget, 45.0);
+
+            // 3. Re-saving writes the canonical Nativ+ theme ID back to disk.
+            loaded.save_to(&dir);
+            let reloaded = Settings::load_from(&dir);
+            assert_eq!(reloaded.theme, want_theme);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

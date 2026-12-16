@@ -5,9 +5,16 @@
 <p align="center"><img src="img/compact-strip.png" width="496" alt="The collapsed strip in the taskbar: watts, session cost and time, CPU, RAM and network"></p>
 
 The collapsed strip docks into the Windows taskbar (primary or secondary screen) or a screen
-corner, displaying live watts, session cost and running time, plus optional CPU, RAM and network
-columns in jitter-free tabular monospace numerals. Click it to open the panel; drag it sideways
-along the taskbar to reposition it.
+corner, rendering tabular monospace numerals tailored to your active skin:
+
+- **Obsidian Instrument & EU Energy Label:** Blitz-Monolith mark, live watts, stacked session cost
+  and running time, optional stacked CPU & RAM mini-bars, and chevron.
+- **Silent Telemetry Rail:** minimal capsule with a 3 px semantic status edge (green / amber /
+  red), live watts, and running `ct/h`.
+- **Ultrawide Cockpit:** wider instrument pill with a live filled 24-sample mini-sparkline, live
+  watts, running `ct/h` & session cost, and live download rate / CPU %.
+
+Click the strip to open the panel; drag it sideways along the taskbar to reposition it.
 
 ## Now
 
@@ -16,15 +23,21 @@ along the taskbar to reposition it.
 The primary figures show wall-socket watts and live cost per hour side by side, accompanied by the
 EU energy class badge (`A` below 150 W, +100 W per class up to `G` at 650 W+).
 
-- **Interactive power chart.** Switch between **15 min**, **1 h**, and **Session**. Hover anywhere
-  to scrub with a vertical crosshair and see exact timestamp, total watts, CPU W, GPU W, and
-  cost/h. Includes X-axis time ticks, a dashed average line, a peak marker pill, and high-contrast
-  amber spike highlights.
+- **Interactive filled area power chart.** Switch between **15 min**, **1 h**, and **Session**.
+  Hover anywhere to scrub with a vertical crosshair and see exact timestamp, total watts, CPU W,
+  GPU W, and cost/h. Includes X-axis time ticks, a dashed average line, a peak marker pill, and
+  high-contrast amber spike highlights.
 - **Honest component breakdown.** Splits total draw into processor, graphics card, rest of system,
-  monitors (showing DPMS dimmed/off or active monitor count), and PSU loss. Filled dots mark
-  measured values, open rings and hatched segments mark estimates, GPU temperature tints amber at
-  `>= 80 °C` and red at `>= 90 °C`, and the footer lists the exact active sensor sources (`RAPL`,
-  `NVML`, `PDH Est.`, `Battery`, PSU tier & efficiency).
+  monitors (showing DPMS dimmed/off or active monitor count), and PSU loss with a segmented
+  overview bar, harmonized 7 px category dots, horizontal meter bars, and crisp vector micro-icon
+  badges (`✓ Measured` vs. `~ Estimated`). GPU temperature tints amber at `>= 80 °C` and red at
+  `>= 90 °C`, and the footer lists the exact active sensor sources (`RAPL`, `NVML`, `PDH Est.`,
+  `Battery`, PSU tier & efficiency).
+- **Adaptive live header & 2-column Cockpit.** On vertical skins (`Instrument` / `Label`), switching
+  to secondary tabs collapses live readings into a clickable `175 W · 6.1 ct/h` topbar pill so
+  History, Network, System, and Settings keep maximum vertical space. In **Ultrawide Cockpit**, Now
+  shows chart, breakdown, active session, monthly budget, latest spike, and action buttons side by
+  side without scrolling.
 - **Session totals & Min / Avg / Max.** Shows session cost, kWh, average, peak, plus session
   `Min · Avg · Max` total watts and `CPU avg · GPU avg`.
 - **High-wattage alert.** Configure an optional watt limit in Settings; sustained draw above the
@@ -90,9 +103,12 @@ callbacks (`rclone`, `gh`, `gcloud`, `wrangler`, etc.).
   4. 15-second continuous `LISTEN` dwell gate for automatic probing.
   5. `HEAD /` first (500 ms timeout), capped 8 KB `GET /` only for `200..=399` `text/html`, and
      socket-lifetime negative caching on bounded worker threads.
-- **Search, copy & sort.** Filter across web interfaces, ports, and programs in real time; copy a
-  service URL or PID with one click; sort biggest programs by **RAM**, **CPU**, or **Name**
-  (grouped by program so multi-process browsers appear as one row).
+- **Filter Chips, search, copy & sort.** Filter listening ports instantly with interactive category
+  chips (**All**, **Web-UIs**, **Dev**, **DBs**) plus a one-click **Reset** link alongside the
+  `✓ OAuth-safe` indicator, or search across titles, ports, and processes in real time. Each row
+  pairs **Copy** with a direct **Open ↗** button (or calm **DB** tag for databases), while biggest
+  processes sort by **RAM**, **CPU**, or **Name** with harmonized category bars (side by side in
+  Ultrawide Cockpit).
 
 <br clear="right">
 
@@ -106,8 +122,10 @@ callbacks (`rclone`, `gh`, `gcloud`, `wrangler`, etc.).
 - **Clean session boundaries.** Sleep, shutdown, restart, and sign-out end sessions cleanly;
   sessions survive hard power-offs with at most ~30 s lost.
 - **Good night.** Closes the running session and displays a receipt with frozen session chart,
-  kWh, cost, 4 h/day monthly projection, peak, spikes, top CPU programs, and a two-click Windows
-  shutdown timer (`%SystemRoot%\System32\shutdown.exe`).
+  kWh, cost, 4 h/day monthly projection, peak, spikes, top CPU programs, a clear red one-way
+  consequence banner, and a solid coral-red **Shut down PC (60 s)** danger button
+  (`%SystemRoot%\System32\shutdown.exe`, two-click confirm + instant cancel). Destructive actions
+  stay strictly red while routine footer actions remain calm neutral.
 
 ## Settings, themes & shortcuts
 
@@ -120,9 +138,23 @@ Configure your setup directly in the Settings tab:
 - **Hardware model:** measurement mode (Measured vs. Estimated), 80 PLUS PSU efficiency tier
   (`Standard` through `Titanium` + `Laptop / DC Adapter`), PSU rated wattage, rest-of-system watts,
   and detected active displays with one-click **Use detected** sync.
-- **Themes (WCAG 2.1 AA verified):** obsidian **`Strom-Widget (Dark)`** by default, matching
-  **`Strom-Widget (Light)` (`brand_light`)**, EU Energy Label, and 9 classic dark/light themes —
-  all verified `>= 4.5:1` contrast with synced native light/dark controls.
+- **7 Nativ+ skins across 4 layouts (WCAG 2.1 AA verified `>= 4.5:1`):**
+  - **Obsidian Instrument (`instrument` / `instrument_light`)** — `460 × 720` default vertical
+    panel in deep cool obsidian (`#090B10` → `#10131A` → `#171B24`) or polished light
+    (`#F4F6F9` / `#FFFFFF`), adaptive topbar live pill, graphic breakdown bars, and CPU/RAM
+    mini-bar taskbar strip.
+  - **Silent Telemetry Rail (`rail` / `rail_light`)** — `490 × 650` calm continuous surface with
+    1 px hairlines (zero card cages), edge-to-edge area chart, bottom 4-tab keyboard dock
+    (`1`–`4`), and minimal status-edge capsule strip.
+  - **Ultrawide Cockpit (`cockpit` / `cockpit_light`)** — `730 × 520` zero-scroll 2-column
+    workspace across every tab, centered inline command topbar, live mini-sparkline taskbar strip,
+    and automatic work-area clamping on `1080p@150%` (`1280 × 720` logical) and smaller displays.
+  - **Energy label EU A–G (`label`)** — `460 × 740` classic EU efficiency scale (`A`–`G`) and
+    pointed class arrows refined with Nativ+ obsidian surfaces, graphic breakdown bars, and red
+    danger semantics.
+  - Existing `settings.json` files migrate automatically (`"brand"` → `"instrument"`,
+    `"brand_light"` → `"instrument_light"`, `"label"` → `"label"`, and retired legacy skins fall
+    back cleanly to `"instrument"`).
 - **Placement & behavior:** main or secondary taskbar (with drag or 10 px offset controls), desktop
   corners (`tr`, `tc`, `br`), compact `XS`/`M` size, collapsed opacity, English/German, Euro/USD,
   DPMS monitor standby, OAuth-safe auto-probe toggle (default OFF), always on top, and per-user

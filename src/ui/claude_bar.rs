@@ -104,7 +104,8 @@ impl StromWidgetApp {
 
     pub(crate) fn render_claude_prompt_bar(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = Vec2::new(9.0, 3.0);
             let chips = [
                 (
                     t("Zusammenfassung", "Summary"),

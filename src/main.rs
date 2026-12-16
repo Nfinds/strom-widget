@@ -75,6 +75,15 @@ pub(crate) enum ProcSort {
     Name,
 }
 
+/// Interactive category filter chips for listening ports and web UIs in the System tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortFilter {
+    All,
+    Web,
+    Dev,
+    Db,
+}
+
 /// Single sample point used by `chart.rs` (both live and archived sessions).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChartPoint {
@@ -115,12 +124,34 @@ pub(crate) fn step_high_watt_alert(
 /// Repaints are skipped while collapsed whenever this signature is unchanged or the display is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StripRepaintSig {
+    pub layout_id: u8,
+    pub modules_bits: u8,
     pub watts_round: i64,
+    pub ct_per_h_tenths: i64,
     pub cost_cents: i64,
-    pub dur_min: u64,
     pub sys_sig: (u8, u8, u32, u32),
     pub alert_bits: u8,
     pub battery_pct: u8,
+    pub sparkline_sig: u64,
+}
+
+/// Quantized FNV-1a signature over the last 24 watt samples (5 W buckets) so the collapsed
+/// Cockpit mini-sparkline repaints when its visible shape shifts without waking on 1 W flutter.
+pub(crate) fn sparkline_sig_from_deque(live: &std::collections::VecDeque<session::LiveSample>) -> u64 {
+    let skip = live.len().saturating_sub(24);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut count: u64 = 0;
+    for s in live.iter().skip(skip) {
+        let bucket = if s.w.is_finite() && s.w >= 0.0 {
+            (s.w / 5.0).round().clamp(0.0, 4000.0) as u64
+        } else {
+            0
+        };
+        h ^= bucket;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        count += 1;
+    }
+    h ^ count
 }
 
 fn rate_display_bucket(bytes_per_s: f64) -> u32 {
@@ -134,40 +165,63 @@ fn rate_display_bucket(bytes_per_s: f64) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_strip_sig(
     reading: &ComputedReading,
     sys: &SysMonView,
     settings: &Settings,
     session_cost_ct: f64,
-    dur_s: f64,
+    _dur_s: f64,
     unseen_spikes: usize,
     high_watt_alert_active: bool,
+    sparkline_sig: u64,
 ) -> StripRepaintSig {
+    let layout = theme::skin_layout(&settings.theme);
+    let layout_id = match layout {
+        theme::SkinLayout::Instrument => 0,
+        theme::SkinLayout::Rail => 1,
+        theme::SkinLayout::Cockpit => 2,
+        theme::SkinLayout::Label => 3,
+    };
+    let mods = settings.strip_modules();
     let watts_round = if reading.watts.is_finite() {
         reading.watts.round() as i64
     } else {
         0
     };
-    let cost_cents = if session_cost_ct.is_finite() {
+    let ct_per_h_tenths = if mods.cost && reading.watts.is_finite() && settings.price_ct.is_finite()
+    {
+        (((reading.watts / 1000.0) * settings.price_ct) * 10.0).round() as i64
+    } else {
+        0
+    };
+    let cost_cents = if mods.cost && session_cost_ct.is_finite() {
         session_cost_ct.round() as i64
     } else {
         0
     };
-    let dur_min = if dur_s.is_finite() && dur_s > 0.0 {
-        (dur_s / 60.0).floor() as u64
-    } else {
-        0
-    };
-    let sys_sig = if settings.strip_shows_sys() {
-        (
-            sys.cpu.round().clamp(0.0, 100.0) as u8,
-            sys.ram.round().clamp(0.0, 100.0) as u8,
-            rate_display_bucket(sys.down),
-            rate_display_bucket(sys.up),
-        )
-    } else {
-        (0, 0, 0, 0)
-    };
+    let sys_sig = (
+        if mods.cpu_ram {
+            sys.cpu.round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        },
+        if mods.cpu_ram {
+            sys.ram.round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        },
+        if mods.net {
+            rate_display_bucket(sys.down)
+        } else {
+            0
+        },
+        if mods.net {
+            rate_display_bucket(sys.up)
+        } else {
+            0
+        },
+    );
     let mut alert_bits = 0u8;
     if high_watt_alert_active && settings.high_watt_alert_w > 0.0 {
         alert_bits |= 1;
@@ -186,22 +240,25 @@ pub(crate) fn compute_strip_sig(
     } else {
         255
     };
+    let spark_sig = if mods.sparkline { sparkline_sig } else { 0 };
     StripRepaintSig {
+        layout_id,
+        modules_bits: mods.bits(),
         watts_round,
+        ct_per_h_tenths,
         cost_cents,
-        dur_min,
         sys_sig,
         alert_bits,
         battery_pct,
+        sparkline_sig: spark_sig,
     }
 }
 
 /// Decides whether the collapsed strip should wake OpenGL (`request_repaint()`) now:
-/// - Always repaints immediately on first frame, alert/battery/spike change, cost or minute
-///   increment, >= 30 W load step, >= 25% CPU step, or >= 1 MB/s network jump.
-/// - On calm desktop noise (small watt/CPU/network flutter), batches repaints to
-///   `COLLAPSED_CALM_REPAINT_INTERVAL` (or skips completely if within noise), keeping OpenGL
-///   and NVIDIA driver wakeups minimal while session/daybook persistence stays continuous.
+/// - Always repaints immediately on first frame, skin/module switch, alert/battery/spike change,
+///   session cost increment, >= 30 W load step, >= 25% CPU step, or >= 1 MB/s network jump.
+/// - On calm desktop noise (small watt/cost/CPU/RAM/network/sparkline flutter), batches repaints
+///   to `COLLAPSED_CALM_REPAINT_INTERVAL`, keeping OpenGL and NVIDIA driver wakeups minimal.
 pub(crate) fn should_repaint_collapsed(
     last: Option<(StripRepaintSig, Instant)>,
     cur: StripRepaintSig,
@@ -213,25 +270,33 @@ pub(crate) fn should_repaint_collapsed(
     if cur == prev {
         return false;
     }
-    if cur.alert_bits != prev.alert_bits
+    if cur.layout_id != prev.layout_id
+        || cur.modules_bits != prev.modules_bits
+        || cur.alert_bits != prev.alert_bits
         || cur.battery_pct != prev.battery_pct
         || cur.cost_cents != prev.cost_cents
-        || cur.dur_min != prev.dur_min
     {
         return true;
     }
     let w_diff = (cur.watts_round - prev.watts_round).abs();
+    let ct_diff = (cur.ct_per_h_tenths - prev.ct_per_h_tenths).abs();
     let cpu_diff = cur.sys_sig.0.abs_diff(prev.sys_sig.0);
     let ram_diff = cur.sys_sig.1.abs_diff(prev.sys_sig.1);
     let down_diff = cur.sys_sig.2.abs_diff(prev.sys_sig.2);
     let up_diff = cur.sys_sig.3.abs_diff(prev.sys_sig.3);
 
-    if w_diff >= 30 || cpu_diff >= 25 || down_diff >= 1024 || up_diff >= 1024 {
+    if w_diff >= 30 || ct_diff >= 5 || cpu_diff >= 25 || down_diff >= 1024 || up_diff >= 1024 {
         return true;
     }
     let elapsed = now.saturating_duration_since(last_at);
     elapsed >= COLLAPSED_CALM_REPAINT_INTERVAL
-        && (w_diff >= 4 || cpu_diff >= 5 || ram_diff >= 2 || down_diff >= 32 || up_diff >= 32)
+        && (w_diff >= 4
+            || ct_diff >= 1
+            || cpu_diff >= 5
+            || ram_diff >= 2
+            || down_diff >= 32
+            || up_diff >= 32
+            || cur.sparkline_sig != prev.sparkline_sig)
 }
 
 struct SharedSensorData {
@@ -307,10 +372,10 @@ struct StromWidgetApp {
     active_tab: ActiveTab,
     chart_range_s: u64, // 900 (15m), 3600 (1h), 0 (Session)
     open_spike_idx: Option<usize>,
-    show_all_ports: bool,
 
     // System tab filter, sort, scan feedback, and clipboard copy feedback
     sys_filter: String,
+    sys_port_filter: PortFilter,
     proc_sort: ProcSort,
     web_scan_started_at: Option<Instant>,
     copy_feedback: Option<(String, Instant)>,
@@ -368,6 +433,7 @@ struct StromWidgetApp {
     self_test_step: u32,
     self_test_timer: Instant,
     self_test_waiting: bool,
+    self_test_settled_frames: u8,
     self_test_scroll: Option<f32>,
     // --demo-data: frozen example readings/ports/history instead of this machine's
     demo_data: bool,
@@ -426,7 +492,7 @@ impl StromWidgetApp {
         Self::configure_fonts(&cc.egui_ctx);
         let init_pal = ThemePalette::for_id(&settings.theme);
         theme::set_brand(theme::is_brand_theme(&settings.theme));
-        theme::apply_egui_visuals(&cc.egui_ctx, &init_pal);
+        theme::apply_visuals(&cc.egui_ctx, &init_pal);
         let applied_theme_id = settings.theme.clone();
 
         let in_self_test = self_test_dir.is_some();
@@ -615,7 +681,7 @@ impl StromWidgetApp {
                         // Integrate and checkpoint directly on the sampler thread so `current.json`
                         // (~30 s) and `days.json` (~60 s) stay durable even while DPMS is Off or
                         // collapsed repaints are skipped for hours.
-                        let (session_cost_ct, dur_s, unseen_spikes, split_happened) =
+                        let (session_cost_ct, dur_s, unseen_spikes, split_happened, spark_sig) =
                             if shutdown_bg.load(Ordering::Acquire) {
                                 break;
                             } else {
@@ -636,7 +702,14 @@ impl StromWidgetApp {
                                     at_ms,
                                     dt_s,
                                 );
-                                (mgr.s.cost, mgr.dur_s(), mgr.unseen(), split)
+                                let spark = if theme::skin_layout(&settings_snap.theme)
+                                    == theme::SkinLayout::Cockpit
+                                {
+                                    sparkline_sig_from_deque(&mgr.live)
+                                } else {
+                                    0
+                                };
+                                (mgr.s.cost, mgr.dur_s(), mgr.unseen(), split, spark)
                             };
 
                         let strip_sig = compute_strip_sig(
@@ -647,6 +720,7 @@ impl StromWidgetApp {
                             dur_s,
                             unseen_spikes,
                             bg_high_watt_alert_active,
+                            spark_sig,
                         );
                         let sys_snapshot = sampler.last_sys_view.clone();
 
@@ -772,8 +846,8 @@ impl StromWidgetApp {
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
             open_spike_idx: None,
-            show_all_ports: true,
             sys_filter: String::new(),
+            sys_port_filter: PortFilter::All,
             proc_sort: ProcSort::Ram,
             web_scan_started_at: None,
             copy_feedback: None,
@@ -816,6 +890,7 @@ impl StromWidgetApp {
             self_test_step: 0,
             self_test_timer: Instant::now(),
             self_test_waiting: false,
+            self_test_settled_frames: 0,
             self_test_scroll: None,
             demo_data,
         }
@@ -970,18 +1045,18 @@ impl StromWidgetApp {
         if self.settings.placement == "taskbar" {
             (self.settings.taskbar_strip_width(), 42)
         } else {
-            let (base_w, base_h, sys_h) = if self.settings.size == "m" {
-                (320, 68, 22)
+            let (base_w, base_h) = if self.settings.size == "m" {
+                (320, 56)
             } else {
-                (232, 48, 18)
+                (232, 46)
             };
-            let h = base_h + if self.settings.strip_shows_sys() { sys_h } else { 0 };
-            (base_w, h)
+            let w = base_w.max(self.settings.taskbar_strip_width());
+            (w, base_h)
         }
     }
 
     fn expanded_dimensions(&self) -> (i32, i32) {
-        (456, 800)
+        theme::expanded_window_size(&self.settings.theme)
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, force: bool) {
@@ -1235,6 +1310,12 @@ impl eframe::App for StromWidgetApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.self_test_dir.is_some() {
+            // Suppress stray desktop mouse-cursor hover tooltips/crosshairs during automated captures.
+            ctx.input_mut(|i| {
+                i.pointer = egui::PointerState::default();
+            });
+        }
         self.poll_sensors();
         self.flush_settings_if_dirty(false);
         if self.settings_dirty_since.is_some() {
@@ -1257,8 +1338,9 @@ impl eframe::App for StromWidgetApp {
         let pal = ThemePalette::for_id(&self.settings.theme);
         theme::set_brand(theme::is_brand_theme(&self.settings.theme));
         if self.applied_theme_id != self.settings.theme {
-            theme::apply_egui_visuals(ctx, &pal);
+            theme::apply_visuals(ctx, &pal);
             self.applied_theme_id = self.settings.theme.clone();
+            self.sync_window_geometry(ctx, true);
         }
         let alpha = if self.expanded {
             1.0
@@ -1364,13 +1446,14 @@ fn main() -> eframe::Result<()> {
     } else {
         (232.0, 64.0)
     };
+    let (ew, eh) = theme::expanded_window_size(&settings.theme);
     let (ix, iy, iw, ih, _) = compute_window_rect(
         &settings.placement,
         false,
         cw as i32,
         ch as i32,
-        456,
-        800,
+        ew,
+        eh,
         settings.taskbar_offset_x,
         1.0,
         settings.taskbar_display == "secondary",
@@ -1429,7 +1512,10 @@ mod tests {
     #[test]
     fn strip_repaint_signature_skips_sub_unit_jitter_and_catches_visible_changes() {
         let mut settings = Settings {
-            strip_sys: false,
+            strip_cost: true,
+            strip_cpu_ram: false,
+            strip_net: false,
+            strip_sparkline: false,
             sys_addon: true,
             high_watt_alert_w: 300.0,
             ..Default::default()
@@ -1446,44 +1532,45 @@ mod tests {
         let mut r2 = r1.clone();
         r2.watts = 142.4;
 
-        // Identical rounded watts, cents, minute -> equal signature (skip repaint!)
-        let s1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false);
-        let s2 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        // Identical rounded watts, ct/h tenths, cents -> equal signature (skip repaint!)
+        let s1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
+        let s2 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false, 0);
         assert_eq!(s1, s2);
 
         // Changing watts by >= 1 W updates signature
         r2.watts = 143.1;
-        let s3 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        let s3 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false, 0);
         assert_ne!(s1, s3);
 
         // High-watt alert bit mirrors debounced `high_watt_alert_active` (NOT raw instantaneous watts!)
         r2.watts = 305.0;
-        let s_not_yet = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false);
+        let s_not_yet = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false, 0);
         assert_eq!(s_not_yet.alert_bits & 1, 0);
-        let s_alert = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, true);
+        let s_alert = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, true, 0);
         assert_eq!(s_alert.alert_bits & 1, 1);
 
         // Battery low-charge transition updates both battery_pct and low-battery bit (8)
         let mut r_bat = r1.clone();
         r_bat.battery.on_battery = true;
         r_bat.battery.percent = Some(45);
-        let s_bat_ok = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        let s_bat_ok = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
         assert_eq!(s_bat_ok.battery_pct, 45);
         assert_eq!(s_bat_ok.alert_bits & 8, 0);
         r_bat.battery.percent = Some(18);
-        let s_bat_low = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false);
+        let s_bat_low = compute_strip_sig(&r_bat, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
         assert_eq!(s_bat_low.battery_pct, 18);
         assert_eq!(s_bat_low.alert_bits & 8, 8);
         assert_ne!(s_bat_ok, s_bat_low);
 
-        // Calm collapsed pacing skips 1 W / small noise within 9 s, but fires immediately on alert or >= 8 W jump
+        // Calm collapsed pacing skips 1 W / small noise within cooldown, but fires immediately on alert
         let t0 = Instant::now();
         assert!(!should_repaint_collapsed(Some((s1, t0)), s3, t0 + Duration::from_secs(3)));
         assert!(should_repaint_collapsed(Some((s_not_yet, t0)), s_alert, t0 + Duration::from_secs(3)));
         assert!(should_repaint_collapsed(Some((s1, t0)), s_bat_low, t0 + Duration::from_secs(1)));
 
-        // With strip_sys enabled, tiny <512 B/s noise stays 0 KB/s, while KB/s change updates signature
-        settings.strip_sys = true;
+        // With CPU/RAM & Net enabled, tiny <512 B/s noise stays 0 KB/s, while RAM or Upload change updates signature
+        settings.strip_cpu_ram = true;
+        settings.strip_net = true;
         let sys_noise = SysMonView {
             cpu: 12.4,
             ram: 44.1,
@@ -1491,19 +1578,23 @@ mod tests {
             up: 200.0,
             ..Default::default()
         };
-        let a = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false);
-        let b = compute_strip_sig(&r1, &sys_noise, &settings, 15.2, 125.0, 0, false);
+        let a = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
+        let b = compute_strip_sig(&r1, &sys_noise, &settings, 15.2, 125.0, 0, false, 0);
         assert_eq!(a, b);
+        // Module toggle change triggers immediate repaint!
+        assert!(should_repaint_collapsed(Some((s1, t0)), a, t0 + Duration::from_secs(1)));
 
         let sys_active = SysMonView {
             cpu: 12.4,
-            ram: 44.1,
+            ram: 52.0,
             down: 16_384.0, // 16 KB/s
-            up: 200.0,
+            up: 48_128.0,   // 47 KB/s
             ..Default::default()
         };
-        let c = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false);
+        let c = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 0);
         assert_ne!(a, c);
+        assert_eq!(c.sys_sig.1, 52);
+        assert!(c.sys_sig.3 > 0);
 
         let t0 = Instant::now();
         assert!(should_repaint_collapsed(None, a, t0));
@@ -1520,6 +1611,28 @@ mod tests {
         let mut spike = a;
         spike.watts_round += 35;
         assert!(should_repaint_collapsed(Some((a, t0)), spike, t0 + Duration::from_secs(1)));
+
+        // Sparkline module tracks sparkline bucket hash regardless of skin when enabled
+        settings.theme = "cockpit".to_string();
+        settings.strip_sparkline = true;
+        let cp1 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 111);
+        let cp2 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 222);
+        assert_ne!(cp1, cp2);
+        assert_eq!(cp1.layout_id, 2);
+        assert!(should_repaint_collapsed(Some((a, t0)), cp1, t0 + Duration::from_secs(1)));
+        assert!(!should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(4)));
+        assert!(should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(21)));
+
+        // Minimal mode (all optional strip modules off) ignores cost/sys/sparkline churn and stays ultra-calm
+        settings.theme = "rail".to_string();
+        settings.strip_cost = false;
+        settings.strip_cpu_ram = false;
+        settings.strip_net = false;
+        settings.strip_sparkline = false;
+        let rl1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 111);
+        let rl2 = compute_strip_sig(&r1, &sys_active, &settings, 42.0, 999.0, 0, false, 222);
+        assert_eq!(rl1, rl2);
+        assert_eq!(rl1.layout_id, 1);
     }
 
     #[test]
@@ -1581,5 +1694,376 @@ mod tests {
         step_high_watt_alert(f64::NAN, 300.0, &mut streak, &mut active);
         assert!(!active);
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn all_7_skins_render_strips_flyouts_tabs_and_alert_states_in_headless_egui() {
+        let dir = std::env::temp_dir().join(format!(
+            "strom-widget-headless-wave2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let settings = selftest::demo_settings();
+        let mut session_mgr = SessionManager::new(dir.clone());
+        selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+        selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+        let sessions_cache = session_mgr.list_sessions(20);
+        let active_summary = Some(session_mgr.summary_of(&session_mgr.s, "Good night"));
+        let mut sys_view = SysMonView::default();
+        apply_demo_system_data(&mut sys_view);
+        let reading = selftest::demo_reading();
+        let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let shared = Arc::new(Mutex::new(SharedSensorData {
+            seq: 1,
+            sessions_gen: 0,
+            reading: reading.clone(),
+            has_real_reading: true,
+            high_watt_alert_active: false,
+            sys: sys_view.clone(),
+            settings_snap: settings.clone(),
+            expanded: false,
+            ports_wanted: false,
+            auto_probe_web_uis: false,
+            scan_web_requested: false,
+            wake_now: false,
+            active_monitors: vec!["Main Display".to_string(), "Side Display".to_string()],
+            last_strip_sig: None,
+            ws_trim_at: None,
+        }));
+
+        let mut app = StromWidgetApp {
+            price_input_buf: "35".into(),
+            price_input_valid: true,
+            budget_buf: "45".into(),
+            high_watt_alert_buf: "300".into(),
+            rest_w_buf: "35".into(),
+            psu_w_buf: "750".into(),
+            monitor_w_bufs: vec!["38".into(), "28".into()],
+            applied_theme_id: settings.theme.clone(),
+            settings,
+            session_mgr,
+            reading,
+            has_real_reading: true,
+            sys_view,
+            detected_monitors: vec!["Main Display".into(), "Side Display".into()],
+            sensor_shared: shared,
+            sensor_wake: Arc::new(Condvar::new()),
+            probing_allowed: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_sensor_seq: 1,
+            last_sessions_gen: 0,
+            high_watt_alert_active: false,
+            expanded: false,
+            grows_up: true,
+            active_tab: ActiveTab::Live,
+            chart_range_s: 900,
+            open_spike_idx: None,
+            sys_filter: String::new(),
+            sys_port_filter: PortFilter::All,
+            proc_sort: ProcSort::Ram,
+            web_scan_started_at: None,
+            copy_feedback: None,
+            hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
+            sessions_shown: 20,
+            net_month: true,
+            export_note: None,
+            last_export_dir: None,
+            active_summary,
+            summary_title: "Good night".into(),
+            summary_fresh: true,
+            summary_return_tab: ActiveTab::Live,
+            frozen_chart: None,
+            shutdown_armed_until: None,
+            shutdown_scheduled: false,
+            settings_dirty_since: None,
+            claude_bar_open: false,
+            claude_input: String::new(),
+            claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
+            claude_history: Arc::new(Mutex::new(Vec::new())),
+            last_rect_sync: None,
+            initial_style_applied: true,
+            strip_drag: None,
+            last_applied_rect: (0, 0, 0, 0, 0),
+            z_state: Arc::new(AtomicU8::new(0)),
+            sessions_cache,
+            self_test_dir: None,
+            self_test_isolated_appdata: None,
+            self_test_step: 0,
+            self_test_timer: Instant::now(),
+            self_test_waiting: false,
+            self_test_settled_frames: 0,
+            self_test_scroll: None,
+            demo_data: true,
+        };
+
+        let ctx = egui::Context::default();
+        let all_tabs = [
+            ActiveTab::Live,
+            ActiveTab::Sessions,
+            ActiveTab::Net,
+            ActiveTab::System,
+            ActiveTab::Settings,
+            ActiveTab::Summary,
+            ActiveTab::Spikes,
+        ];
+
+        for &skin_id in theme::THEMES {
+            app.settings.theme = skin_id.to_string();
+            let pal = ThemePalette::for_id(skin_id);
+            theme::set_brand(theme::is_brand_theme(skin_id));
+            theme::apply_visuals(&ctx, &pal);
+
+            // 1. Collapsed strip in normal + alarm + battery states
+            let (cw, ch) = app.compact_dimensions();
+            for (alert, on_bat) in [(false, false), (true, false), (false, true)] {
+                app.settings.high_watt_alert_w = if alert { 300.0 } else { 0.0 };
+                app.high_watt_alert_active = alert;
+                app.reading.watts = if alert { 342.0 } else if on_bat { 18.0 } else { 175.0 };
+                app.reading.battery.present = on_bat;
+                app.reading.battery.on_battery = on_bat;
+                app.reading.battery.percent = on_bat.then_some(74);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(cw as f32, ch as f32),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_compact_strip(ui, ctx, &pal);
+                    });
+                });
+                assert!(!out.shapes.is_empty(), "empty strip shapes for skin '{skin_id}'");
+            }
+
+            // 2. Expanded flyout across all 7 tabs (with alarm on Live too)
+            app.reading.battery.present = false;
+            app.reading.battery.on_battery = false;
+            app.high_watt_alert_active = false;
+            app.reading.watts = 175.0;
+            let (ew, eh) = app.expanded_dimensions();
+            for tab in all_tabs {
+                app.active_tab = tab;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(ew as f32, eh as f32),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_expanded_flyout(ui, ctx, &pal);
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "empty flyout shapes for skin '{skin_id}' tab '{tab:?}'"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_and_cockpit_secondary_tabs_never_overflow_in_german_or_english() {
+        let _locale_guard = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+
+        let dir = std::env::temp_dir().join(format!(
+            "strom-widget-headless-overflow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let settings = selftest::demo_settings();
+        let mut session_mgr = SessionManager::new(dir.clone());
+        selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+        selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+        let sessions_cache = session_mgr.list_sessions(20);
+        let mut sys_view = SysMonView::default();
+        apply_demo_system_data(&mut sys_view);
+        let reading = selftest::demo_reading();
+        let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let shared = Arc::new(Mutex::new(SharedSensorData {
+            seq: 1,
+            sessions_gen: 0,
+            reading: reading.clone(),
+            has_real_reading: true,
+            high_watt_alert_active: false,
+            sys: sys_view.clone(),
+            settings_snap: settings.clone(),
+            expanded: true,
+            ports_wanted: false,
+            auto_probe_web_uis: false,
+            scan_web_requested: false,
+            wake_now: false,
+            active_monitors: vec!["Main Display".to_string(), "Side Display".to_string()],
+            last_strip_sig: None,
+            ws_trim_at: None,
+        }));
+
+        let mut app = StromWidgetApp {
+            price_input_buf: "35".into(),
+            price_input_valid: true,
+            budget_buf: "45".into(),
+            high_watt_alert_buf: "0".into(),
+            rest_w_buf: "35".into(),
+            psu_w_buf: "750".into(),
+            monitor_w_bufs: vec!["38".into(), "28".into()],
+            applied_theme_id: settings.theme.clone(),
+            settings,
+            session_mgr,
+            reading,
+            has_real_reading: true,
+            sys_view,
+            detected_monitors: vec!["Main Display".into(), "Side Display".into()],
+            sensor_shared: shared,
+            sensor_wake: Arc::new(Condvar::new()),
+            probing_allowed: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_sensor_seq: 1,
+            last_sessions_gen: 0,
+            high_watt_alert_active: false,
+            expanded: true,
+            grows_up: true,
+            active_tab: ActiveTab::Settings,
+            chart_range_s: 900,
+            open_spike_idx: None,
+            sys_filter: String::new(),
+            sys_port_filter: PortFilter::All,
+            proc_sort: ProcSort::Ram,
+            web_scan_started_at: None,
+            copy_feedback: None,
+            hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
+            sessions_shown: 20,
+            net_month: true,
+            export_note: None,
+            last_export_dir: None,
+            active_summary: None,
+            summary_title: String::new(),
+            summary_fresh: false,
+            summary_return_tab: ActiveTab::Live,
+            frozen_chart: None,
+            shutdown_armed_until: None,
+            shutdown_scheduled: false,
+            settings_dirty_since: None,
+            claude_bar_open: false,
+            claude_input: String::new(),
+            claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
+            claude_history: Arc::new(Mutex::new(Vec::new())),
+            last_rect_sync: None,
+            initial_style_applied: true,
+            strip_drag: None,
+            last_applied_rect: (0, 0, 0, 0, 0),
+            z_state: Arc::new(AtomicU8::new(0)),
+            sessions_cache,
+            self_test_dir: None,
+            self_test_isolated_appdata: None,
+            self_test_step: 0,
+            self_test_timer: Instant::now(),
+            self_test_waiting: false,
+            self_test_settled_frames: 0,
+            self_test_scroll: None,
+            demo_data: true,
+        };
+
+        let ctx = egui::Context::default();
+        for en in [false, true] {
+            i18n::set_en(en);
+            for sys_addon in [true, false] {
+                app.settings.sys_addon = sys_addon;
+                for skin in ["instrument", "rail", "cockpit"] {
+                    app.settings.theme = skin.to_string();
+                    let pal = ThemePalette::for_id(skin);
+                    theme::set_brand(theme::is_brand_theme(skin));
+                    theme::apply_visuals(&ctx, &pal);
+                    let (ew, eh) = app.expanded_dimensions();
+                    let inner_w = ew as f32 - 28.0;
+
+                    // Verify Settings content fits strictly within expanded width without horizontal overflow.
+                    let mut settings_max_w = 0.0_f32;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(ew as f32, eh as f32),
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)))
+                            .show(ctx, |ui| {
+                                app.render_tab_settings(ui, ctx, &pal);
+                                settings_max_w = ui.min_rect().width();
+                            });
+                    });
+                    assert!(
+                        settings_max_w <= inner_w + 4.0,
+                        "Settings horizontal overflow in skin={skin} en={en} sys_addon={sys_addon}: used {settings_max_w:.1} pt > {inner_w:.1} pt"
+                    );
+
+                    // Verify secondary tabs (Settings + History) and strip with strip_sys toggled both ways render cleanly.
+                    for tab in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings] {
+                        app.active_tab = tab;
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(ew as f32, eh as f32),
+                            )),
+                            ..Default::default()
+                        };
+                        let out = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                app.render_expanded_flyout(ui, ctx, &pal);
+                            });
+                        });
+                        assert!(!out.shapes.is_empty());
+                    }
+
+                    // Verify modular strip configurations (minimal, default, and all-on with sparkline).
+                    for (cost, cpu_ram, net, sparkline) in [
+                        (false, false, false, false),
+                        (true, true, true, false),
+                        (true, true, true, true),
+                    ] {
+                        app.settings.strip_cost = cost;
+                        app.settings.strip_cpu_ram = cpu_ram;
+                        app.settings.strip_net = net;
+                        app.settings.strip_sparkline = sparkline;
+                        let (cw, ch) = app.compact_dimensions();
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(cw as f32, ch as f32),
+                            )),
+                            ..Default::default()
+                        };
+                        let out = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                app.render_compact_strip(ui, ctx, &pal);
+                            });
+                        });
+                        assert!(!out.shapes.is_empty());
+                    }
+                }
+            }
+        }
+
+        i18n::set_en(prev_en);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
