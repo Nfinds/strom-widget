@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/Nfinds/strom-widget/actions/workflows/ci.yml"><img src="https://github.com/Nfinds/strom-widget/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Windows-10_%C2%B7_11-0B0B0C" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/portable-3.6_MB_%C2%B7_no_admin-10936B" alt="3.6 MB portable exe, zero admin rights">
+  <img src="https://img.shields.io/badge/portable-3.7_MB_%C2%B7_no_admin-10936B" alt="3.7 MB portable exe, zero admin rights">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C" alt="MIT license"></a>
 </p>
 
@@ -18,7 +18,7 @@ shows what your PC costs in watts and money right now.
 
 <p align="center">
   <a href="https://github.com/Nfinds/strom-widget/releases/latest/download/Strom-Widget.exe"><b>Download Strom-Widget.exe</b></a>
-  &nbsp;·&nbsp; single ~3.6 MB portable exe &nbsp;·&nbsp; no installer &nbsp;·&nbsp; no admin rights
+  &nbsp;·&nbsp; single ~3.7 MB portable exe &nbsp;·&nbsp; no installer &nbsp;·&nbsp; no admin rights
 </p>
 
 - **Real wattage, honest provenance.** Multi-socket CPU RAPL via English PDH counters, multi-GPU
@@ -31,9 +31,12 @@ shows what your PC costs in watts and money right now.
 - **System, network and OAuth-safe ports.** Live download/upload speed, daily data volume,
   searchable processes and IPv4/IPv6 listeners, and zero unsolicited background HTTP probes (manual
   **Scan Web UIs** with a 5-layer safety shield so local OAuth callbacks never break).
+- **Modular taskbar strip &amp; 7 Nativ+ skins.** Watts pinned on the far left with toggleable
+  modules for live cost (`ct/h` &amp; session total), CPU &amp; RAM load, Download/Upload rates, and
+  an optional 45-second watt curve — across 7 WCAG 2.1 AA skins (*Obsidian Instrument*, *Silent
+  Rail*, *Ultrawide Cockpit* in Dark/Light, plus *EU Energy Label A–G*).
 - **Barely there in the taskbar.** Event-driven z-order guard, Windows EcoQoS throttling when
-  collapsed, zero bundled third-party fonts, and WCAG 2.1 AA dark &amp; light themes (`Brand` and
-  `Brand Light`).
+  collapsed, zero bundled third-party fonts, and minimal idle CPU &amp; RAM footprint.
 
 <p align="center"><img src="docs/img/tabs.png" alt="The Now, History and System tabs of the open panel side by side"></p>
 
@@ -94,9 +97,10 @@ displays, measured over 30 s with [`tools/measure.ps1`](tools/measure.ps1)):
   data volume.
 - **System &amp; Ports:** Live search across ports and processes, IPv4 + IPv6 listeners, passive
   dev-server hints, on-demand **Scan Web UIs**, copy URL/PID, and RAM / CPU / Name process sorting.
-- **Shortcuts &amp; Themes:** `Esc` collapses the panel; `1`–`6` switch tabs. Includes `Brand`
-  (obsidian + emerald), `Brand Light`, and classic themes — all verified to WCAG 2.1 AA
-  (`>= 4.5:1`), in German and English. Full visual tour: [features](docs/features.md).
+- **Shortcuts &amp; Skins:** `Esc` collapses the panel; `1`–`6` switch tabs. Includes 7 skins —
+  *Obsidian Instrument*, *Silent Rail*, *Ultrawide Cockpit* (each in Dark &amp; Light) and *Energy
+  Label (EU A–G)* — with modular taskbar strip toggles, all verified to WCAG 2.1 AA (`>= 4.5:1`),
+  in German and English. Full visual tour: [features](docs/features.md).
 
 </details>
 
