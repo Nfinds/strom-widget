@@ -10,14 +10,13 @@
 //! - Dedicated unclipped vector chevron column on the far right
 
 use crate::format::{fmt_euro, fmt_money_ct, fmt_rate};
-use crate::i18n::t;
 use crate::theme::{
     draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, number_color,
     skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::{taskbar, StromWidgetApp};
 use eframe::egui::{
-    self, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2,
+    self, Color32, CursorIcon, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2,
 };
 
 /// Draws a sleek filled SVG-style mini-sparkline inside `rect` from up to the last 24 watt samples.
@@ -380,67 +379,12 @@ impl StromWidgetApp {
         let bg_interact = ui
             .interact(avail, egui::Id::new("strip_bg_click"), sense)
             .on_hover_cursor(CursorIcon::PointingHand);
-        let (tip_line1, tip_line2) = self.strip_tooltip_lines();
-        let bg_interact = bg_interact.on_hover_ui(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new(&tip_line1)
-                    .font(FontId::monospace(TYPE_XS))
-                    .color(pal.ink),
-            );
-            ui.label(
-                RichText::new(&tip_line2)
-                    .font(FontId::monospace(TYPE_XS))
-                    .color(pal.ink_muted),
-            );
-        });
         if in_taskbar {
             self.handle_strip_drag(ctx, &bg_interact);
         }
         if chev_resp.clicked() || bg_interact.clicked() {
             self.toggle_expand(ctx, Some(true));
         }
-    }
-
-    /// Two-line compact breakdown tooltip for the collapsed strip.
-    fn strip_tooltip_lines(&self) -> (String, String) {
-        let r = &self.reading;
-        let ct_per_h = (r.watts / 1000.0) * self.settings.price_ct;
-        let cost_h = fmt_money_ct(ct_per_h);
-        let line1 = format!(
-            "CPU {:.0}W \u{00b7} GPU {:.0}W \u{00b7} Rest {:.0}W",
-            r.parts.cpu.w, r.parts.gpu.w, r.parts.rest.w
-        );
-        let line2 = if r.battery.on_battery {
-            let pct = r
-                .battery
-                .percent
-                .map(|p| format!("{}%", p))
-                .unwrap_or_else(|| t("Akku", "Bat").to_string());
-            format!(
-                "Mon {:.0}W \u{00b7} {}/h \u{00b7} {} {}",
-                r.parts.mon.w,
-                cost_h,
-                t("Akku", "Bat"),
-                pct
-            )
-        } else if self.high_watt_alert_active && self.settings.high_watt_alert_w > 0.0 {
-            tr!(
-                "Mon {:.0}W \u{00b7} {}/h \u{00b7} >{:.0}W!",
-                "Mon {:.0}W \u{00b7} {}/h \u{00b7} >{:.0}W!",
-                r.parts.mon.w,
-                cost_h,
-                self.settings.high_watt_alert_w
-            )
-        } else if self.settings.strip_shows_sys() {
-            format!(
-                "CPU {:.0}% \u{00b7} RAM {:.0}% \u{00b7} {}/h",
-                self.sys_view.cpu, self.sys_view.ram, cost_h
-            )
-        } else {
-            format!("Mon {:.0}W \u{00b7} {}/h", r.parts.mon.w, cost_h)
-        };
-        (line1, line2)
     }
 
     /// Moves the taskbar strip with the mouse. Uses the absolute cursor position, because the
