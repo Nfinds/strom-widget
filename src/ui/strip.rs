@@ -323,31 +323,32 @@ impl StromWidgetApp {
             x += needed_w;
         }
 
-        // 5. OPTIONAL NETWORK BLOCK: stacked Download (↓, emerald) & Upload (↑, sky blue).
+        // 5. OPTIONAL NETWORK BLOCK: semantic arrows (↓ emerald, ↑ soft indigo) + calm neutral values
+        // matching the stacked cost/CPU typography without chromatic clash.
         if mods.net && x + 46.0 < content_right {
             draw_divider(&painter, &mut x);
             draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
             let down_g = painter.layout_no_wrap(
                 fmt_rate(self.sys_view.down),
                 FontId::monospace(stack_font),
-                pal.net_down,
+                pal.ink,
             );
             painter.galley(
                 Pos2::new(x + 9.5, row1_y - down_g.size().y * 0.5),
                 down_g,
-                pal.net_down,
+                pal.ink,
             );
 
             draw_net_arrow(&painter, Pos2::new(x + 2.5, row2_y), false, pal.net_up);
             let up_g = painter.layout_no_wrap(
                 fmt_rate(self.sys_view.up),
-                FontId::monospace(stack_font),
-                pal.net_up,
+                FontId::monospace(TYPE_XS),
+                pal.ink_muted,
             );
             painter.galley(
                 Pos2::new(x + 9.5, row2_y - up_g.size().y * 0.5),
                 up_g,
-                pal.net_up,
+                pal.ink_muted,
             );
         }
 

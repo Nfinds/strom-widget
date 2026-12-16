@@ -246,7 +246,7 @@ impl ThemePalette {
             cat_mon: Color32::from_rgb(0xC0, 0x84, 0xFC),
             cat_psu: Color32::from_rgb(0xF5, 0x9E, 0x0B),
             net_down: EMERALD_BRIGHT,
-            net_up: Color32::from_rgb(0x38, 0xBD, 0xF8),
+            net_up: Color32::from_rgb(0xA5, 0xB4, 0xFC),
         }
     }
 
@@ -281,7 +281,7 @@ impl ThemePalette {
             cat_mon: Color32::from_rgb(0x84, 0x2A, 0xD8),
             cat_psu: Color32::from_rgb(0xA4, 0x4B, 0x07),
             net_down: EMERALD_LIGHT_ACCENT,
-            net_up: Color32::from_rgb(0x03, 0x69, 0xA1),
+            net_up: Color32::from_rgb(0x4F, 0x46, 0xE5),
         }
     }
 
