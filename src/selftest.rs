@@ -261,6 +261,10 @@ pub(crate) fn demo_settings() -> Settings {
         theme: "instrument".to_string(),
         sys_addon: true,
         strip_sys: true,
+        strip_cost: true,
+        strip_cpu_ram: true,
+        strip_net: true,
+        strip_sparkline: false,
         monthly_budget: 45.0,
         size: "xs".to_string(),
         lang: "en".to_string(),
@@ -411,6 +415,33 @@ impl StromWidgetApp {
             self.applied_theme_id = spec.skin.to_string();
         }
 
+        // Showcase modular strip presets cleanly across the 3 strip captures:
+        // - compact-strip: default modular strip (Watts + Cost + CPU/RAM + Net, no sparkline)
+        // - strip-rail: compact Rail (Watts + Cost only) proving live modular shrinking
+        // - strip-cockpit: full Cockpit with optional 45 s Watt-Kurve enabled
+        let prev_mods = self.settings.strip_modules();
+        match spec.name {
+            "strip-rail" => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = false;
+                self.settings.strip_net = false;
+                self.settings.strip_sparkline = false;
+            }
+            "strip-cockpit" => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = true;
+                self.settings.strip_net = true;
+                self.settings.strip_sparkline = true;
+            }
+            _ => {
+                self.settings.strip_cost = true;
+                self.settings.strip_cpu_ram = true;
+                self.settings.strip_net = true;
+                self.settings.strip_sparkline = false;
+            }
+        }
+        let mods_changed = self.settings.strip_modules() != prev_mods;
+
         if spec.tab == ActiveTab::Summary {
             self.open_selftest_summary_receipt();
         } else {
@@ -432,7 +463,7 @@ impl StromWidgetApp {
 
         if self.expanded != spec.expanded {
             self.toggle_expand(ctx, Some(spec.expanded));
-        } else if skin_changed {
+        } else if skin_changed || mods_changed {
             self.sync_window_geometry(ctx, true);
         }
     }

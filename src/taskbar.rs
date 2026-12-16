@@ -1227,7 +1227,13 @@ mod tests {
 
         // Cockpit (730x500) MUST fit unclipped inside 1280x680 logical work area across taskbar & corners!
         let (cw, ch) = crate::theme::expanded_window_size("cockpit");
-        let strip_cw = crate::theme::strip_window_width("cockpit", false, true);
+        let all_mods = crate::theme::StripModules {
+            sparkline: true,
+            cost: true,
+            cpu_ram: true,
+            net: true,
+        };
+        let strip_cw = crate::theme::strip_window_width("cockpit", false, all_mods);
         let (cx, cy, w, h, grows_up) =
             compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0);
         assert!(grows_up);
@@ -1246,7 +1252,7 @@ mod tests {
         // All 7 skins (both expanded flyout and collapsed strip) stay strictly inside 1280x720 bounds.
         for &skin_id in crate::theme::THEMES {
             let (ew, eh) = crate::theme::expanded_window_size(skin_id);
-            let sw = crate::theme::strip_window_width(skin_id, true, true);
+            let sw = crate::theme::strip_window_width(skin_id, true, all_mods);
             let (sx, sy, s_w, s_h, _) =
                 compute_taskbar_rect_pure(laptop_tb, false, sw, ew, eh, 0);
             assert_eq!(s_w, sw as f32);

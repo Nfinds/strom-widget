@@ -1,19 +1,19 @@
-//! Three distinct Nativ+ collapsed taskbar strips (plus desktop corner fallback):
-//! 1. `Instrument` & `Label`: Blitz-Monolith mark, bold tabular watts (EU A-G tinted in `Label`,
-//!    coral-red on alert), crisp divider, stacked session cost/time, optional stacked CPU & RAM
-//!    mini-bars when `strip_sys` is on, and vector chevron.
-//! 2. `Rail` (Silent Minimal Capsule): 3 px semantic status edge (green/amber/red), live watts,
-//!    crisp divider, running `ct/h`, compact chevron. Zero noise.
-//! 3. `Cockpit` (Ultrawide Instrument Pill): Blitz-Monolith mark + live 54x22 filled mini-sparkline
-//!    from the last ~24 samples, live watts, divider, stacked `ct/h` & session cost, divider,
-//!    stacked `down` rate & `CPU %`, chevron.
+//! Modular Nativ+ collapsed taskbar strip (plus desktop corner fallback).
+//!
+//! Layout (left to right, zero logo clutter in the collapsed strip):
+//! - Optional 3 px semantic status edge (only in `SkinLayout::Rail`)
+//! - Live wattage all the way on the far left (`212 W`, EU-colored in `Label`, coral-red on alert)
+//! - Optional 45-second mini watt curve (`strip_sparkline`, ~24 live samples) right next to wattage
+//! - Optional stacked running cost (`7.4 ct/h`) + session total (`0.04 €`) (`strip_cost`)
+//! - Optional stacked `CPU %` + `RAM %` (`strip_cpu_ram`, requires `sys_addon`)
+//! - Optional stacked Download (`↓`) + Upload (`↑`) (`strip_net`, requires `sys_addon`)
+//! - Dedicated unclipped vector chevron column on the far right
 
-use crate::format::{fmt_dur, fmt_euro, fmt_money_ct, fmt_rate, fmt_rate_short};
+use crate::format::{fmt_euro, fmt_money_ct, fmt_rate};
 use crate::i18n::t;
 use crate::theme::{
-    draw_battery_icon, draw_brand_mark, draw_chevron_icon, draw_net_arrow, draw_top_sheen,
-    number_color, pct_color, skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_MD, TYPE_SM,
-    TYPE_XL, TYPE_XS,
+    draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, number_color,
+    skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::{taskbar, StromWidgetApp};
 use eframe::egui::{
@@ -87,30 +87,21 @@ pub(crate) fn draw_mini_sparkline(
     painter.add(Shape::line(pts, Stroke::new(1.55_f32, stroke_col)));
 }
 
-/// Draws a rounded horizontal mini-bar (`4.5 px` tall) used for CPU/RAM inside the Instrument/Label strip.
-fn draw_strip_mini_bar(
-    painter: &egui::Painter,
-    rect: Rect,
-    frac: f32,
-    fill_col: Color32,
-    track_col: Color32,
-) {
-    let r = (rect.height() * 0.5).min(2.2);
-    painter.rect_filled(rect, Rounding::same(r), track_col);
-    let f = frac.clamp(0.0, 1.0);
-    if f > 0.01 {
-        let w = (rect.width() * f).max(3.0).min(rect.width());
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(w, rect.height())),
-            Rounding::same(r),
-            fill_col,
-        );
+/// Calm semantic load tint for CPU/RAM percentages in the taskbar strip:
+/// stays crisp primary ink under normal desktop load and shifts to amber/coral only on high load.
+fn strip_load_color(pct: f64, pal: &ThemePalette) -> Color32 {
+    if pct >= 90.0 {
+        pal.danger
+    } else if pct >= 70.0 {
+        pal.warn
+    } else {
+        pal.ink
     }
 }
 
 impl StromWidgetApp {
     // =========================================================================
-    // COMPACT STRIP (3 Distinct Nativ+ Taskbar Variants + Corner Mode)
+    // COMPACT STRIP (Unified Modular Nativ+ Taskbar Strip & Corner Mode)
     // =========================================================================
     pub(crate) fn render_compact_strip(
         &mut self,
@@ -121,12 +112,8 @@ impl StromWidgetApp {
         let avail = ui.available_rect_before_wrap();
         let in_taskbar = self.settings.placement == "taskbar";
         let layout = skin_layout(&self.settings.theme);
-        let show_sys = self.settings.strip_shows_sys();
-        let sys_h = if show_sys && !in_taskbar && layout != SkinLayout::Rail {
-            16.0
-        } else {
-            0.0
-        };
+        let mods = self.settings.strip_modules();
+        let size_m = self.settings.size == "m";
 
         let alert = self.high_watt_alert_active && self.settings.high_watt_alert_w > 0.0;
         let on_battery = self.reading.battery.on_battery;
@@ -144,10 +131,11 @@ impl StromWidgetApp {
         }
 
         let content_top = avail.top() + 1.0;
-        let content_bot = avail.bottom() - sys_h - 1.0;
+        let content_bot = avail.bottom() - 1.0;
         let cy = (content_top + content_bot) * 0.5;
-        let row1_y = cy - 6.0;
-        let row2_y = cy + 6.0;
+        let row_offset = if size_m { 6.5 } else { 6.0 };
+        let row1_y = cy - row_offset;
+        let row2_y = cy + row_offset;
 
         let chevron_col_w = 18.0;
         let content_right = (avail.right() - chevron_col_w - 2.0).max(avail.left() + 20.0);
@@ -170,315 +158,198 @@ impl StromWidgetApp {
         };
         let ct_per_h = (watts / 1000.0) * self.settings.price_ct;
 
-        let (sess_cost, sess_dur, unseen_spikes, spark_samples) = {
+        let (sess_cost, unseen_spikes, spark_samples) = {
             let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
-            let samples = if layout == SkinLayout::Cockpit {
+            let samples = if mods.sparkline {
                 let skip = mgr.live.len().saturating_sub(24);
                 mgr.live.iter().skip(skip).map(|s| s.w).collect::<Vec<f64>>()
             } else {
                 Vec::new()
             };
-            (mgr.s.cost, mgr.dur_s(), mgr.unseen(), samples)
+            (mgr.s.cost, mgr.unseen(), samples)
         };
 
-        match layout {
-            SkinLayout::Rail => {
-                // -------------------------------------------------------------
-                // VARIANT 2: SILENT MINIMAL CAPSULE
-                // [3px semantic bar] 175 W | 6.1 ct/h [chevron]
-                // -------------------------------------------------------------
-                let mut x = avail.left() + 11.0;
-                let edge_col = if alert || low_battery {
-                    pal.danger
-                } else if on_battery || unseen_spikes > 0 {
-                    pal.warn
-                } else {
-                    pal.ok
-                };
-                let edge_rect = Rect::from_min_size(
-                    Pos2::new(x, cy - 10.0),
-                    Vec2::new(3.0, 20.0),
-                );
-                painter.rect_filled(edge_rect, Rounding::same(1.5), edge_col);
-                x += 3.0 + 9.0;
+        let gap = if size_m { 8.0 } else { 6.5 };
+        let stack_font = if size_m { TYPE_SM } else { TYPE_XS };
+        let mut x = avail.left() + if size_m || !in_taskbar { 11.0 } else { 9.5 };
 
-                // Tabular live watts
-                let w_galley = painter.layout_no_wrap(watt_str, FontId::monospace(TYPE_XL), num_col);
-                let w_w = w_galley.size().x;
-                painter.galley(Pos2::new(x, cy - w_galley.size().y * 0.5), w_galley, num_col);
-                x += w_w + 2.0;
+        // Optional 3px semantic status edge strictly for the Silent Rail skin.
+        if layout == SkinLayout::Rail {
+            let edge_col = if alert || low_battery {
+                pal.danger
+            } else if on_battery || unseen_spikes > 0 {
+                pal.warn
+            } else {
+                pal.ok
+            };
+            let edge_rect = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(3.0, 20.0));
+            painter.rect_filled(edge_rect, Rounding::same(1.5), edge_col);
+            x += 3.0 + 7.5;
+        }
 
-                let u_galley =
-                    painter.layout_no_wrap("W".to_string(), FontId::proportional(TYPE_SM), pal.ink_muted);
-                let u_w = u_galley.size().x;
-                painter.galley(
-                    Pos2::new(x, cy - u_galley.size().y * 0.5 + 1.5),
-                    u_galley,
-                    pal.ink_muted,
-                );
-                x += u_w + 8.0;
+        // 1. LIVE WATTS — ALWAYS ALL THE WAY ON THE LEFT (no logo in collapsed strip).
+        let w_font = if size_m || !in_taskbar {
+            TYPE_XL
+        } else {
+            TYPE_LG
+        };
+        let w_galley = painter.layout_no_wrap(watt_str, FontId::monospace(w_font), num_col);
+        let w_w = w_galley.size().x;
+        painter.galley(Pos2::new(x, cy - w_galley.size().y * 0.5), w_galley, num_col);
+        x += w_w + 2.0;
 
-                // Crisp 1px divider
-                painter.line_segment(
-                    [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
-                    Stroke::new(1.0_f32, pal.rule_strong),
-                );
-                x += 8.0;
+        let u_galley = painter.layout_no_wrap(
+            "W".to_string(),
+            FontId::proportional(if size_m || !in_taskbar {
+                TYPE_SM
+            } else {
+                TYPE_XS
+            }),
+            pal.ink_muted,
+        );
+        let u_w = u_galley.size().x;
+        painter.galley(
+            Pos2::new(x, cy - u_galley.size().y * 0.5 + 1.5),
+            u_galley,
+            pal.ink_muted,
+        );
+        x += u_w;
 
-                // Running cost per hour: bold value + muted unit ("6.1 ct/h")
-                let money = fmt_money_ct(ct_per_h);
-                let (num_part, unit_part) = match money.rsplit_once(' ') {
-                    Some((n, u)) => (n.to_string(), format!(" {}/h", u)),
-                    None => (money, "/h".to_string()),
-                };
-                let n_galley =
-                    painter.layout_no_wrap(num_part, FontId::monospace(TYPE_MD), pal.ink);
-                let n_w = n_galley.size().x;
-                painter.galley(Pos2::new(x, cy - n_galley.size().y * 0.5), n_galley, pal.ink);
-                x += n_w;
+        // Compact battery icon only when running on battery power (placed after W so watts stay far left).
+        if on_battery {
+            x += 5.0;
+            let bat_col = if low_battery { pal.danger } else { pal.warn };
+            let bat_rect = Rect::from_min_size(Pos2::new(x, cy - 4.5), Vec2::new(13.0, 9.0));
+            draw_battery_icon(&painter, bat_rect, self.reading.battery.percent, bat_col);
+            x += 13.0;
+        }
 
-                let ct_u = painter.layout_no_wrap(
-                    unit_part,
-                    FontId::monospace(TYPE_SM),
-                    pal.ink_muted,
-                );
-                painter.galley(Pos2::new(x, cy - ct_u.size().y * 0.5), ct_u, pal.ink_muted);
-            }
+        // 2. OPTIONAL 45-SECOND LIVE WATT CURVE (linked directly beside watts).
+        if mods.sparkline && x + 46.0 < content_right {
+            x += gap;
+            let spark_w = if size_m { 52.0 } else { 44.0 };
+            let spark_rect = Rect::from_min_size(Pos2::new(x, cy - 11.0), Vec2::new(spark_w, 22.0));
+            let spark_col = if alert {
+                pal.danger
+            } else if on_battery {
+                pal.warn
+            } else {
+                pal.action
+            };
+            draw_mini_sparkline(&painter, spark_rect, &spark_samples, spark_col, pal.is_light);
+            x += spark_w;
+        }
 
-            SkinLayout::Cockpit => {
-                // -------------------------------------------------------------
-                // VARIANT 3: ULTRAWIDE INSTRUMENT PILL WITH LIVE MINI-SPARKLINE
-                // [18px mark] [54x22 sparkline] 175 W | 6.1 ct/h / 0.07 € | ↓ 1.4 MB/s / CPU 18% [chevron]
-                // -------------------------------------------------------------
-                let size_m = self.settings.size == "m";
-                let mut x = avail.left() + if size_m { 10.0 } else { 8.0 };
+        let draw_divider = |painter: &egui::Painter, cur_x: &mut f32| {
+            *cur_x += gap;
+            painter.line_segment(
+                [Pos2::new(*cur_x, cy - 10.0), Pos2::new(*cur_x, cy + 10.0)],
+                Stroke::new(1.0_f32, pal.rule_strong),
+            );
+            *cur_x += 1.0 + gap;
+        };
 
-                // 18px Blitz-Monolith brand mark
-                draw_brand_mark(&painter, Pos2::new(x + 9.0, cy), 18.0, pal);
-                x += 18.0 + if size_m { 8.0 } else { 6.0 };
+        // 3. OPTIONAL COST BLOCK: running ct/h (top) + session total (bottom).
+        if mods.cost && x + 44.0 < content_right {
+            draw_divider(&painter, &mut x);
+            let ct_txt = format!("{}/h", fmt_money_ct(ct_per_h));
+            let ct_galley =
+                painter.layout_no_wrap(ct_txt, FontId::monospace(stack_font), pal.ink);
+            let cost_galley = painter.layout_no_wrap(
+                fmt_euro(sess_cost),
+                FontId::monospace(TYPE_XS),
+                pal.ink_muted,
+            );
+            let min_col_w = if size_m { 58.0 } else { 52.0 };
+            let col_w = ct_galley.size().x.max(cost_galley.size().x).max(min_col_w);
+            painter.galley(
+                Pos2::new(x, row1_y - ct_galley.size().y * 0.5),
+                ct_galley,
+                pal.ink,
+            );
+            painter.galley(
+                Pos2::new(x, row2_y - cost_galley.size().y * 0.5),
+                cost_galley,
+                pal.ink_muted,
+            );
+            x += col_w;
+        }
 
-                // Live 54x22 (or 46x22 in xs) filled area mini-sparkline
-                let spark_w = if size_m { 54.0 } else { 44.0 };
-                let spark_rect = Rect::from_min_size(
-                    Pos2::new(x, cy - 11.0),
-                    Vec2::new(spark_w, 22.0),
-                );
-                let spark_col = if alert {
-                    pal.danger
-                } else if on_battery {
-                    pal.warn
-                } else {
-                    pal.action
-                };
-                draw_mini_sparkline(&painter, spark_rect, &spark_samples, spark_col, pal.is_light);
-                x += spark_w + if size_m { 8.0 } else { 6.0 };
+        // 4. OPTIONAL CPU & RAM BLOCK: stacked tabular CPU % (top) & RAM % (bottom).
+        if mods.cpu_ram && x + 44.0 < content_right {
+            draw_divider(&painter, &mut x);
+            let col_w = if size_m { 52.0 } else { 46.0 };
+            let cpu_col = strip_load_color(self.sys_view.cpu, pal);
+            let ram_col = strip_load_color(self.sys_view.ram, pal);
 
-                // Live watts + W unit
-                let w_font = if size_m { TYPE_XL } else { TYPE_LG };
-                let w_galley = painter.layout_no_wrap(watt_str, FontId::monospace(w_font), num_col);
-                let w_w = w_galley.size().x;
-                painter.galley(Pos2::new(x, cy - w_galley.size().y * 0.5), w_galley, num_col);
-                x += w_w + 1.5;
+            let cpu_lbl =
+                painter.layout_no_wrap("CPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+            let cpu_val = painter.layout_no_wrap(
+                format!("{:.0}%", self.sys_view.cpu),
+                FontId::monospace(stack_font),
+                cpu_col,
+            );
+            let ram_lbl =
+                painter.layout_no_wrap("RAM".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+            let ram_val = painter.layout_no_wrap(
+                format!("{:.0}%", self.sys_view.ram),
+                FontId::monospace(stack_font),
+                ram_col,
+            );
 
-                let u_galley =
-                    painter.layout_no_wrap("W".to_string(), FontId::proportional(TYPE_XS), pal.ink_muted);
-                let u_w = u_galley.size().x;
-                painter.galley(
-                    Pos2::new(x, cy - u_galley.size().y * 0.5 + 1.5),
-                    u_galley,
-                    pal.ink_muted,
-                );
-                x += u_w + if size_m { 7.0 } else { 5.5 };
+            let needed_w = (cpu_lbl.size().x + 4.0 + cpu_val.size().x)
+                .max(ram_lbl.size().x + 4.0 + ram_val.size().x)
+                .max(col_w);
 
-                // Divider 1
-                painter.line_segment(
-                    [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
-                    Stroke::new(1.0_f32, pal.rule_strong),
-                );
-                x += if size_m { 7.0 } else { 5.5 };
+            painter.galley(
+                Pos2::new(x, row1_y - cpu_lbl.size().y * 0.5),
+                cpu_lbl,
+                pal.ink_muted,
+            );
+            painter.galley(
+                Pos2::new(x + needed_w - cpu_val.size().x, row1_y - cpu_val.size().y * 0.5),
+                cpu_val,
+                cpu_col,
+            );
+            painter.galley(
+                Pos2::new(x, row2_y - ram_lbl.size().y * 0.5),
+                ram_lbl,
+                pal.ink_muted,
+            );
+            painter.galley(
+                Pos2::new(x + needed_w - ram_val.size().x, row2_y - ram_val.size().y * 0.5),
+                ram_val,
+                ram_col,
+            );
+            x += needed_w;
+        }
 
-                // Stacked running cost/h (top) and session total (bottom)
-                let ct_txt = format!("{}/h", fmt_money_ct(ct_per_h));
-                let ct_galley =
-                    painter.layout_no_wrap(ct_txt, FontId::monospace(TYPE_XS), pal.ink);
-                let cost_galley = painter.layout_no_wrap(
-                    fmt_euro(sess_cost),
-                    FontId::monospace(TYPE_XS),
-                    pal.ink_muted,
-                );
-                let col_w = ct_galley.size().x.max(cost_galley.size().x);
-                painter.galley(
-                    Pos2::new(x, row1_y - ct_galley.size().y * 0.5),
-                    ct_galley,
-                    pal.ink,
-                );
-                painter.galley(
-                    Pos2::new(x, row2_y - cost_galley.size().y * 0.5),
-                    cost_galley,
-                    pal.ink_muted,
-                );
-                x += col_w + if size_m { 7.0 } else { 5.5 };
+        // 5. OPTIONAL NETWORK BLOCK: stacked Download (↓, emerald) & Upload (↑, sky blue).
+        if mods.net && x + 46.0 < content_right {
+            draw_divider(&painter, &mut x);
+            draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
+            let down_g = painter.layout_no_wrap(
+                fmt_rate(self.sys_view.down),
+                FontId::monospace(stack_font),
+                pal.net_down,
+            );
+            painter.galley(
+                Pos2::new(x + 9.5, row1_y - down_g.size().y * 0.5),
+                down_g,
+                pal.net_down,
+            );
 
-                // Divider 2 + Right telemetry stack (Net down + CPU % if sys_addon, else duration + battery/status)
-                if x + 36.0 < content_right {
-                    painter.line_segment(
-                        [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
-                        Stroke::new(1.0_f32, pal.rule_strong),
-                    );
-                    x += if size_m { 7.0 } else { 5.5 };
-
-                    if show_sys {
-                        draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
-                        let down_g = painter.layout_no_wrap(
-                            fmt_rate(self.sys_view.down),
-                            FontId::monospace(TYPE_XS),
-                            pal.net_down,
-                        );
-                        painter.galley(
-                            Pos2::new(x + 9.5, row1_y - down_g.size().y * 0.5),
-                            down_g,
-                            pal.net_down,
-                        );
-
-                        let cpu_g = painter.layout_no_wrap(
-                            format!("CPU {:.0} %", self.sys_view.cpu),
-                            FontId::monospace(TYPE_XS),
-                            pal.ink_muted,
-                        );
-                        painter.galley(
-                            Pos2::new(x, row2_y - cpu_g.size().y * 0.5),
-                            cpu_g,
-                            pal.ink_muted,
-                        );
-                    } else {
-                        let dur_g = painter.layout_no_wrap(
-                            fmt_dur(sess_dur),
-                            FontId::monospace(TYPE_XS),
-                            pal.ink,
-                        );
-                        let cpu_g = painter.layout_no_wrap(
-                            format!("CPU {:.0} %", self.reading.util),
-                            FontId::monospace(TYPE_XS),
-                            pal.ink_muted,
-                        );
-                        painter.galley(
-                            Pos2::new(x, row1_y - dur_g.size().y * 0.5),
-                            dur_g,
-                            pal.ink,
-                        );
-                        painter.galley(
-                            Pos2::new(x, row2_y - cpu_g.size().y * 0.5),
-                            cpu_g,
-                            pal.ink_muted,
-                        );
-                    }
-                }
-            }
-
-            SkinLayout::Instrument | SkinLayout::Label => {
-                // -------------------------------------------------------------
-                // VARIANT 1: OBSIDIAN INSTRUMENT & EU ENERGY LABEL
-                // [18px mark] [optional battery] 175 W | 0.07 € / 1:12 h | [CPU/RAM mini-bars] [chevron]
-                // -------------------------------------------------------------
-                let size_m = self.settings.size == "m";
-                let mut x = avail.left() + if in_taskbar { 9.0 } else { 11.0 };
-
-                // 18px Blitz-Monolith brand mark
-                draw_brand_mark(&painter, Pos2::new(x + 9.0, cy), 18.0, pal);
-                x += 18.0 + if size_m { 8.0 } else { 6.5 };
-
-                // Optional compact battery badge on battery power
-                if on_battery {
-                    let bat_col = if low_battery { pal.danger } else { pal.warn };
-                    let bat_rect =
-                        Rect::from_min_size(Pos2::new(x, cy - 4.5), Vec2::new(13.0, 9.0));
-                    draw_battery_icon(&painter, bat_rect, self.reading.battery.percent, bat_col);
-                    x += 16.0;
-                }
-
-                // Live watts + W unit
-                let w_font = if size_m || !in_taskbar { TYPE_XL } else { TYPE_LG };
-                let w_galley = painter.layout_no_wrap(watt_str, FontId::monospace(w_font), num_col);
-                let w_w = w_galley.size().x;
-                painter.galley(Pos2::new(x, cy - w_galley.size().y * 0.5), w_galley, num_col);
-                x += w_w + 2.0;
-
-                let u_galley = painter.layout_no_wrap(
-                    "W".to_string(),
-                    FontId::proportional(if in_taskbar { TYPE_XS } else { TYPE_MD }),
-                    pal.ink_muted,
-                );
-                let u_w = u_galley.size().x;
-                painter.galley(
-                    Pos2::new(x, cy - u_galley.size().y * 0.5 + 1.5),
-                    u_galley,
-                    pal.ink_muted,
-                );
-                x += u_w + if size_m { 8.0 } else { 6.5 };
-
-                // Crisp 1px vertical hairline divider
-                painter.line_segment(
-                    [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
-                    Stroke::new(1.0_f32, pal.rule_strong),
-                );
-                x += if size_m { 8.0 } else { 6.5 };
-
-                // Stacked session cost (top) & running duration (bottom)
-                let cost_galley = painter.layout_no_wrap(
-                    fmt_euro(sess_cost),
-                    FontId::monospace(if in_taskbar { TYPE_SM } else { TYPE_MD }),
-                    pal.ink,
-                );
-                let dur_galley = painter.layout_no_wrap(
-                    fmt_dur(sess_dur),
-                    FontId::monospace(TYPE_XS),
-                    pal.ink_muted,
-                );
-                let col_w = cost_galley.size().x.max(dur_galley.size().x);
-                painter.galley(
-                    Pos2::new(x, row1_y - cost_galley.size().y * 0.5),
-                    cost_galley,
-                    pal.ink,
-                );
-                painter.galley(
-                    Pos2::new(x, row2_y - dur_galley.size().y * 0.5),
-                    dur_galley,
-                    pal.ink_muted,
-                );
-                x += col_w + if size_m { 8.0 } else { 6.5 };
-
-                // Optional 2 stacked horizontal mini-bars for CPU (cat_cpu) & RAM (cat_gpu)
-                // cleanly replacing noisy multi-line text clutter in taskbar mode!
-                if in_taskbar && show_sys && x + 36.0 < content_right {
-                    painter.line_segment(
-                        [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
-                        Stroke::new(1.0_f32, pal.rule_strong),
-                    );
-                    x += if size_m { 8.0 } else { 6.5 };
-
-                    let avail_bar_w = (content_right - x - 8.0).max(28.0);
-                    let bar_h = 4.5;
-                    let bar_gap = 4.5;
-                    let top_bar_y = cy - bar_h - bar_gap * 0.5;
-                    let bot_bar_y = cy + bar_gap * 0.5;
-                    let track_col = if pal.is_light { pal.hover } else { pal.input_ground };
-
-                    draw_strip_mini_bar(
-                        &painter,
-                        Rect::from_min_size(Pos2::new(x, top_bar_y), Vec2::new(avail_bar_w, bar_h)),
-                        (self.sys_view.cpu / 100.0) as f32,
-                        pal.cat_cpu,
-                        track_col,
-                    );
-                    draw_strip_mini_bar(
-                        &painter,
-                        Rect::from_min_size(Pos2::new(x, bot_bar_y), Vec2::new(avail_bar_w, bar_h)),
-                        (self.sys_view.ram / 100.0) as f32,
-                        pal.cat_gpu,
-                        track_col,
-                    );
-                }
-            }
+            draw_net_arrow(&painter, Pos2::new(x + 2.5, row2_y), false, pal.net_up);
+            let up_g = painter.layout_no_wrap(
+                fmt_rate(self.sys_view.up),
+                FontId::monospace(stack_font),
+                pal.net_up,
+            );
+            painter.galley(
+                Pos2::new(x + 9.5, row2_y - up_g.size().y * 0.5),
+                up_g,
+                pal.net_up,
+            );
         }
 
         // Rightmost Vector Chevron (unclipped in its own dedicated column)
@@ -500,45 +371,6 @@ impl StromWidgetApp {
             self.grows_up,
             chev_col,
         );
-
-        // Desktop corner compact sysline (when not in taskbar & not Rail)
-        if !in_taskbar && show_sys && layout != SkinLayout::Rail {
-            let sys_rect = Rect::from_min_max(
-                Pos2::new(avail.left() + 10.0, avail.bottom() - sys_h),
-                Pos2::new(avail.right() - 10.0, avail.bottom() - 2.0),
-            );
-            let mut sys_ui = ui.new_child(egui::UiBuilder::new().max_rect(sys_rect));
-            sys_ui.set_clip_rect(sys_rect);
-            sys_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(format!("CPU {:.0}%", self.sys_view.cpu))
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(pct_color(self.sys_view.cpu, pal)),
-                );
-                ui.label(
-                    RichText::new(format!("RAM {:.0}%", self.sys_view.ram))
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(pct_color(self.sys_view.ram, pal)),
-                );
-                let (d_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
-                draw_net_arrow(ui.painter(), d_rect.center(), true, pal.net_down);
-                ui.label(
-                    RichText::new(fmt_rate_short(self.sys_view.down))
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(pal.ink_muted),
-                );
-                let (u_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(7.0, 10.0), Sense::hover());
-                draw_net_arrow(ui.painter(), u_rect.center(), false, pal.ink_muted);
-                ui.label(
-                    RichText::new(fmt_rate_short(self.sys_view.up))
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(pal.ink_muted),
-                );
-            });
-        }
 
         let sense = if in_taskbar {
             Sense::click_and_drag()

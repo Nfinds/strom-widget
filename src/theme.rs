@@ -86,37 +86,59 @@ pub fn expanded_window_size(id: &str) -> (i32, i32) {
     }
 }
 
-/// Logical taskbar strip width in points for the given skin, size preset (`m` vs `xs`), and system add-on state.
-pub fn strip_window_width(id: &str, size_m: bool, show_sys: bool) -> i32 {
-    match skin_layout(id) {
-        SkinLayout::Rail => {
-            if size_m {
-                214
-            } else {
-                180
-            }
-        }
-        SkinLayout::Cockpit => {
-            if size_m {
-                336
-            } else {
-                298
-            }
-        }
-        SkinLayout::Instrument | SkinLayout::Label => {
-            if show_sys {
-                if size_m {
-                    264
-                } else {
-                    228
-                }
-            } else if size_m {
-                220
-            } else {
-                192
-            }
+/// Modular telemetry elements shown in the collapsed taskbar strip.
+/// Live wattage is always rendered on the far left of every strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripModules {
+    /// Optional 45-second mini watt curve right next to the live wattage.
+    pub sparkline: bool,
+    /// Stacked running cost per hour (`ct/h`) and session total (`€` / `$`).
+    pub cost: bool,
+    /// Stacked `CPU %` and `RAM %` load indicators.
+    pub cpu_ram: bool,
+    /// Stacked Download (`↓`) and Upload (`↑`) rates.
+    pub net: bool,
+}
+
+impl Default for StripModules {
+    fn default() -> Self {
+        Self {
+            sparkline: false,
+            cost: true,
+            cpu_ram: true,
+            net: true,
         }
     }
+}
+
+impl StripModules {
+    /// Compact 4-bit mask used in `StripRepaintSig` to trigger immediate repaints on toggle changes.
+    pub fn bits(self) -> u8 {
+        (if self.sparkline { 1 } else { 0 })
+            | (if self.cost { 2 } else { 0 })
+            | (if self.cpu_ram { 4 } else { 0 })
+            | (if self.net { 8 } else { 0 })
+    }
+}
+
+/// Logical taskbar strip width in points, computed dynamically from active modular elements,
+/// skin layout (e.g. `Rail` 3 px status edge), and size preset (`m` vs `xs`).
+pub fn strip_window_width(id: &str, size_m: bool, mods: StripModules) -> i32 {
+    let rail_edge = if skin_layout(id) == SkinLayout::Rail { 10 } else { 0 };
+    let mut w = (if size_m { 90 } else { 78 }) + rail_edge;
+    if mods.sparkline {
+        w += if size_m { 60 } else { 50 };
+    }
+    if mods.cost {
+        w += if size_m { 76 } else { 68 };
+    }
+    if mods.cpu_ram {
+        w += if size_m { 68 } else { 60 };
+    }
+    if mods.net {
+        w += if size_m { 84 } else { 74 };
+    }
+    w
 }
 
 /// Returns true for the 6 Nativ+ emerald-accent skins (`instrument*`, `rail*`, `cockpit*`),
@@ -1303,16 +1325,29 @@ mod tests {
         assert_eq!(expanded_window_size("cockpit_light"), (730, 500));
         assert_eq!(expanded_window_size("label"), (460, 740));
 
-        assert_eq!(strip_window_width("rail", false, false), 180);
-        assert_eq!(strip_window_width("rail", true, true), 214);
-        assert_eq!(strip_window_width("cockpit", false, false), 298);
-        assert_eq!(strip_window_width("cockpit", true, true), 336);
-        assert_eq!(strip_window_width("instrument", false, false), 192);
-        assert_eq!(strip_window_width("instrument", true, false), 220);
-        assert_eq!(strip_window_width("instrument", false, true), 228);
-        assert_eq!(strip_window_width("instrument", true, true), 264);
-        assert_eq!(strip_window_width("label", false, false), 192);
-        assert_eq!(strip_window_width("label", true, true), 264);
+        let minimal = StripModules {
+            sparkline: false,
+            cost: false,
+            cpu_ram: false,
+            net: false,
+        };
+        let default_mods = StripModules::default();
+        let all_mods = StripModules {
+            sparkline: true,
+            cost: true,
+            cpu_ram: true,
+            net: true,
+        };
+        assert_eq!(strip_window_width("instrument", false, minimal), 78);
+        assert_eq!(strip_window_width("rail", false, minimal), 88);
+        assert_eq!(strip_window_width("instrument", false, default_mods), 280);
+        assert_eq!(strip_window_width("cockpit", false, default_mods), 280);
+        assert_eq!(strip_window_width("label", false, default_mods), 280);
+        assert_eq!(strip_window_width("rail", false, default_mods), 290);
+        assert_eq!(strip_window_width("instrument", true, default_mods), 318);
+        assert_eq!(strip_window_width("cockpit", false, all_mods), 330);
+        assert_eq!(strip_window_width("cockpit", true, all_mods), 378);
+        assert_eq!(strip_window_width("rail", true, all_mods), 388);
 
         // Light vs dark palette flags
         assert!(!ThemePalette::for_id("instrument").is_light);

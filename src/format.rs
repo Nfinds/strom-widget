@@ -117,14 +117,6 @@ pub(crate) fn fmt_rate(b: f64) -> String {
     }
 }
 
-pub(crate) fn fmt_rate_short(b: f64) -> String {
-    if b >= 1_048_576.0 {
-        format!("{:.1}M", b / 1_048_576.0).replace('.', crate::i18n::dec())
-    } else {
-        format!("{:.0}K", b / 1024.0)
-    }
-}
-
 /// Locale-aware short calendar date: "08.12." in German, "Dec 08" in English.
 pub(crate) fn fmt_short_date(d: chrono::NaiveDate) -> String {
     use chrono::Datelike;
@@ -227,13 +219,10 @@ mod tests {
         assert_eq!(fmt_volume(10.0 * gib), "10,0 GB");
         assert_eq!(fmt_rate(512.0 * 1024.0), "512 KB/s");
         assert_eq!(fmt_rate(8.0 * mib), "8,0 MB/s");
-        assert_eq!(fmt_rate_short(512.0 * 1024.0), "512K");
-        assert_eq!(fmt_rate_short(8.0 * mib), "8,0M");
 
         i18n::set_en(true);
         assert_eq!(fmt_volume(10.0 * gib), "10.0 GB");
         assert_eq!(fmt_rate(8.0 * mib), "8.0 MB/s");
-        assert_eq!(fmt_rate_short(8.0 * mib), "8.0M");
 
         i18n::set_en(prev_en);
     }

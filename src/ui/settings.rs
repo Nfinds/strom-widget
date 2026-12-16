@@ -307,7 +307,121 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(4.0);
+            // Modular taskbar strip element toggles (watts are always pinned on the far left)
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Leisten-Elemente", "Strip modules"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(t("Watt immer links", "Watts always left"))
+                            .font(FontId::proportional(TYPE_XS))
+                            .color(pal.ink_faint),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            let mut strip_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                if ui
+                    .add(toggle_btn(
+                        t("Kosten", "Cost"),
+                        self.settings.strip_cost,
+                        pal,
+                    ))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(t(
+                        "Laufende ct/h und Session-Summe in der Leiste",
+                        "Running ct/h and session total in the strip",
+                    ))
+                    .clicked()
+                {
+                    self.settings.strip_cost = !self.settings.strip_cost;
+                    strip_changed = true;
+                }
+
+                let sys_on = self.settings.sys_addon;
+                let cpu_ram_resp = ui
+                    .add_enabled(
+                        sys_on,
+                        toggle_btn(
+                            "CPU & RAM",
+                            sys_on && self.settings.strip_cpu_ram,
+                            pal,
+                        ),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if sys_on {
+                        t(
+                            "CPU- und RAM-Auslastung in der Leiste",
+                            "CPU and RAM load in the strip",
+                        )
+                    } else {
+                        t(
+                            "Erfordert das System-Addon (unten)",
+                            "Requires the System add-on (below)",
+                        )
+                    });
+                if cpu_ram_resp.clicked() {
+                    self.settings.strip_cpu_ram = !self.settings.strip_cpu_ram;
+                    strip_changed = true;
+                }
+
+                let net_resp = ui
+                    .add_enabled(
+                        sys_on,
+                        toggle_btn(
+                            t("Netz \u{2193}\u{2191}", "Net \u{2193}\u{2191}"),
+                            sys_on && self.settings.strip_net,
+                            pal,
+                        ),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if sys_on {
+                        t(
+                            "Download- und Upload-Rate in der Leiste",
+                            "Download and upload rates in the strip",
+                        )
+                    } else {
+                        t(
+                            "Erfordert das System-Addon (unten)",
+                            "Requires the System add-on (below)",
+                        )
+                    });
+                if net_resp.clicked() {
+                    self.settings.strip_net = !self.settings.strip_net;
+                    strip_changed = true;
+                }
+
+                if ui
+                    .add(toggle_btn(
+                        t("Watt-Kurve", "Watt curve"),
+                        self.settings.strip_sparkline,
+                        pal,
+                    ))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(t(
+                        "Mini-Verlauf der letzten ~45 s Stromverbrauch (~24 Messwerte)",
+                        "Mini trend curve of the last ~45 s power usage (~24 samples)",
+                    ))
+                    .clicked()
+                {
+                    self.settings.strip_sparkline = !self.settings.strip_sparkline;
+                    strip_changed = true;
+                }
+            });
+            if strip_changed {
+                self.settings.strip_sys = self.settings.strip_cpu_ram || self.settings.strip_net;
+                self.save_settings_now();
+                self.sync_sensor_flags(false);
+                self.sync_window_geometry(ctx, true);
+            }
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Sprache", "Language"))
@@ -863,41 +977,6 @@ impl StromWidgetApp {
                 self.save_settings_now();
                 self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);
-            }
-            if self.settings.sys_addon {
-                if skin_layout(&self.settings.theme) == SkinLayout::Rail {
-                    let mut disabled_val = false;
-                    ui.add_enabled(
-                        false,
-                        egui::Checkbox::new(
-                            &mut disabled_val,
-                            t(
-                                "CPU, RAM und Netz auch in der Leiste zeigen",
-                                "Also show CPU, RAM and network in the strip",
-                            ),
-                        ),
-                    );
-                    ui.label(
-                        RichText::new(t(
-                            "Minimal-Kapsel im Silent-Rail-Skin zeigt nur Watt & Kosten.",
-                            "Minimal capsule in Silent Rail skin shows watts & cost only.",
-                        ))
-                        .font(FontId::proportional(TYPE_XS))
-                        .color(pal.ink_faint),
-                    );
-                } else if ui
-                    .checkbox(
-                        &mut self.settings.strip_sys,
-                        t(
-                            "CPU, RAM und Netz auch in der Leiste zeigen",
-                            "Also show CPU, RAM and network in the strip",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.save_settings_now();
-                    self.sync_window_geometry(ctx, true);
-                }
             }
             if self.settings.sys_addon {
                 if ui

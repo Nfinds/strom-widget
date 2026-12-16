@@ -125,9 +125,10 @@ pub(crate) fn step_high_watt_alert(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StripRepaintSig {
     pub layout_id: u8,
+    pub modules_bits: u8,
     pub watts_round: i64,
+    pub ct_per_h_tenths: i64,
     pub cost_cents: i64,
-    pub dur_min: u64,
     pub sys_sig: (u8, u8, u32, u32),
     pub alert_bits: u8,
     pub battery_pct: u8,
@@ -170,7 +171,7 @@ pub(crate) fn compute_strip_sig(
     sys: &SysMonView,
     settings: &Settings,
     session_cost_ct: f64,
-    dur_s: f64,
+    _dur_s: f64,
     unseen_spikes: usize,
     high_watt_alert_active: bool,
     sparkline_sig: u64,
@@ -182,38 +183,45 @@ pub(crate) fn compute_strip_sig(
         theme::SkinLayout::Cockpit => 2,
         theme::SkinLayout::Label => 3,
     };
+    let mods = settings.strip_modules();
     let watts_round = if reading.watts.is_finite() {
         reading.watts.round() as i64
     } else {
         0
     };
-    let cost_cents = match layout {
-        theme::SkinLayout::Rail => 0,
-        _ if session_cost_ct.is_finite() => session_cost_ct.round() as i64,
-        _ => 0,
+    let ct_per_h_tenths = if mods.cost && reading.watts.is_finite() && settings.price_ct.is_finite()
+    {
+        (((reading.watts / 1000.0) * settings.price_ct) * 10.0).round() as i64
+    } else {
+        0
     };
-    let dur_min = match layout {
-        theme::SkinLayout::Rail => 0,
-        theme::SkinLayout::Cockpit if settings.strip_shows_sys() => 0,
-        _ if dur_s.is_finite() && dur_s > 0.0 => (dur_s / 60.0).floor() as u64,
-        _ => 0,
+    let cost_cents = if mods.cost && session_cost_ct.is_finite() {
+        session_cost_ct.round() as i64
+    } else {
+        0
     };
-    let sys_sig = match layout {
-        theme::SkinLayout::Rail => (0, 0, 0, 0),
-        theme::SkinLayout::Cockpit if settings.strip_shows_sys() => (
-            sys.cpu.round().clamp(0.0, 100.0) as u8,
-            0,
-            rate_display_bucket(sys.down),
-            0,
-        ),
-        theme::SkinLayout::Instrument | theme::SkinLayout::Label if settings.strip_shows_sys() => (
-            sys.cpu.round().clamp(0.0, 100.0) as u8,
-            sys.ram.round().clamp(0.0, 100.0) as u8,
-            rate_display_bucket(sys.down),
-            rate_display_bucket(sys.up),
-        ),
-        _ => (0, 0, 0, 0),
-    };
+    let sys_sig = (
+        if mods.cpu_ram {
+            sys.cpu.round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        },
+        if mods.cpu_ram {
+            sys.ram.round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        },
+        if mods.net {
+            rate_display_bucket(sys.down)
+        } else {
+            0
+        },
+        if mods.net {
+            rate_display_bucket(sys.up)
+        } else {
+            0
+        },
+    );
     let mut alert_bits = 0u8;
     if high_watt_alert_active && settings.high_watt_alert_w > 0.0 {
         alert_bits |= 1;
@@ -232,16 +240,13 @@ pub(crate) fn compute_strip_sig(
     } else {
         255
     };
-    let spark_sig = if layout == theme::SkinLayout::Cockpit {
-        sparkline_sig
-    } else {
-        0
-    };
+    let spark_sig = if mods.sparkline { sparkline_sig } else { 0 };
     StripRepaintSig {
         layout_id,
+        modules_bits: mods.bits(),
         watts_round,
+        ct_per_h_tenths,
         cost_cents,
-        dur_min,
         sys_sig,
         alert_bits,
         battery_pct,
@@ -250,11 +255,10 @@ pub(crate) fn compute_strip_sig(
 }
 
 /// Decides whether the collapsed strip should wake OpenGL (`request_repaint()`) now:
-/// - Always repaints immediately on first frame, skin layout switch, alert/battery/spike change,
-///   cost or minute increment, >= 30 W load step, >= 25% CPU step, or >= 1 MB/s network jump.
-/// - On calm desktop noise (small watt/CPU/network/sparkline flutter), batches repaints to
-///   `COLLAPSED_CALM_REPAINT_INTERVAL` (or skips completely if within noise), keeping OpenGL
-///   and NVIDIA driver wakeups minimal while session/daybook persistence stays continuous.
+/// - Always repaints immediately on first frame, skin/module switch, alert/battery/spike change,
+///   session cost increment, >= 30 W load step, >= 25% CPU step, or >= 1 MB/s network jump.
+/// - On calm desktop noise (small watt/cost/CPU/RAM/network/sparkline flutter), batches repaints
+///   to `COLLAPSED_CALM_REPAINT_INTERVAL`, keeping OpenGL and NVIDIA driver wakeups minimal.
 pub(crate) fn should_repaint_collapsed(
     last: Option<(StripRepaintSig, Instant)>,
     cur: StripRepaintSig,
@@ -267,25 +271,27 @@ pub(crate) fn should_repaint_collapsed(
         return false;
     }
     if cur.layout_id != prev.layout_id
+        || cur.modules_bits != prev.modules_bits
         || cur.alert_bits != prev.alert_bits
         || cur.battery_pct != prev.battery_pct
         || cur.cost_cents != prev.cost_cents
-        || cur.dur_min != prev.dur_min
     {
         return true;
     }
     let w_diff = (cur.watts_round - prev.watts_round).abs();
+    let ct_diff = (cur.ct_per_h_tenths - prev.ct_per_h_tenths).abs();
     let cpu_diff = cur.sys_sig.0.abs_diff(prev.sys_sig.0);
     let ram_diff = cur.sys_sig.1.abs_diff(prev.sys_sig.1);
     let down_diff = cur.sys_sig.2.abs_diff(prev.sys_sig.2);
     let up_diff = cur.sys_sig.3.abs_diff(prev.sys_sig.3);
 
-    if w_diff >= 30 || cpu_diff >= 25 || down_diff >= 1024 || up_diff >= 1024 {
+    if w_diff >= 30 || ct_diff >= 5 || cpu_diff >= 25 || down_diff >= 1024 || up_diff >= 1024 {
         return true;
     }
     let elapsed = now.saturating_duration_since(last_at);
     elapsed >= COLLAPSED_CALM_REPAINT_INTERVAL
         && (w_diff >= 4
+            || ct_diff >= 1
             || cpu_diff >= 5
             || ram_diff >= 2
             || down_diff >= 32
@@ -1039,14 +1045,13 @@ impl StromWidgetApp {
         if self.settings.placement == "taskbar" {
             (self.settings.taskbar_strip_width(), 42)
         } else {
-            let (base_w, base_h, sys_h) = if self.settings.size == "m" {
-                (320, 68, 22)
+            let (base_w, base_h) = if self.settings.size == "m" {
+                (320, 56)
             } else {
-                (232, 48, 18)
+                (232, 46)
             };
             let w = base_w.max(self.settings.taskbar_strip_width());
-            let h = base_h + if self.settings.strip_shows_sys() { sys_h } else { 0 };
-            (w, h)
+            (w, base_h)
         }
     }
 
@@ -1507,7 +1512,10 @@ mod tests {
     #[test]
     fn strip_repaint_signature_skips_sub_unit_jitter_and_catches_visible_changes() {
         let mut settings = Settings {
-            strip_sys: false,
+            strip_cost: true,
+            strip_cpu_ram: false,
+            strip_net: false,
+            strip_sparkline: false,
             sys_addon: true,
             high_watt_alert_w: 300.0,
             ..Default::default()
@@ -1524,7 +1532,7 @@ mod tests {
         let mut r2 = r1.clone();
         r2.watts = 142.4;
 
-        // Identical rounded watts, cents, minute -> equal signature (skip repaint!)
+        // Identical rounded watts, ct/h tenths, cents -> equal signature (skip repaint!)
         let s1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
         let s2 = compute_strip_sig(&r2, &sys_idle, &settings, 15.4, 150.0, 0, false, 0);
         assert_eq!(s1, s2);
@@ -1554,14 +1562,15 @@ mod tests {
         assert_eq!(s_bat_low.alert_bits & 8, 8);
         assert_ne!(s_bat_ok, s_bat_low);
 
-        // Calm collapsed pacing skips 1 W / small noise within 9 s, but fires immediately on alert or >= 8 W jump
+        // Calm collapsed pacing skips 1 W / small noise within cooldown, but fires immediately on alert
         let t0 = Instant::now();
         assert!(!should_repaint_collapsed(Some((s1, t0)), s3, t0 + Duration::from_secs(3)));
         assert!(should_repaint_collapsed(Some((s_not_yet, t0)), s_alert, t0 + Duration::from_secs(3)));
         assert!(should_repaint_collapsed(Some((s1, t0)), s_bat_low, t0 + Duration::from_secs(1)));
 
-        // With strip_sys enabled, tiny <512 B/s noise stays 0 KB/s, while KB/s change updates signature
-        settings.strip_sys = true;
+        // With CPU/RAM & Net enabled, tiny <512 B/s noise stays 0 KB/s, while RAM or Upload change updates signature
+        settings.strip_cpu_ram = true;
+        settings.strip_net = true;
         let sys_noise = SysMonView {
             cpu: 12.4,
             ram: 44.1,
@@ -1572,16 +1581,20 @@ mod tests {
         let a = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 0);
         let b = compute_strip_sig(&r1, &sys_noise, &settings, 15.2, 125.0, 0, false, 0);
         assert_eq!(a, b);
+        // Module toggle change triggers immediate repaint!
+        assert!(should_repaint_collapsed(Some((s1, t0)), a, t0 + Duration::from_secs(1)));
 
         let sys_active = SysMonView {
             cpu: 12.4,
-            ram: 44.1,
+            ram: 52.0,
             down: 16_384.0, // 16 KB/s
-            up: 200.0,
+            up: 48_128.0,   // 47 KB/s
             ..Default::default()
         };
         let c = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 0);
         assert_ne!(a, c);
+        assert_eq!(c.sys_sig.1, 52);
+        assert!(c.sys_sig.3 > 0);
 
         let t0 = Instant::now();
         assert!(should_repaint_collapsed(None, a, t0));
@@ -1599,9 +1612,9 @@ mod tests {
         spike.watts_round += 35;
         assert!(should_repaint_collapsed(Some((a, t0)), spike, t0 + Duration::from_secs(1)));
 
-        // Cockpit layout tracks sparkline bucket hash and repaints on skin switch
+        // Sparkline module tracks sparkline bucket hash regardless of skin when enabled
         settings.theme = "cockpit".to_string();
-        settings.strip_sys = false;
+        settings.strip_sparkline = true;
         let cp1 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 111);
         let cp2 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 222);
         assert_ne!(cp1, cp2);
@@ -1610,8 +1623,12 @@ mod tests {
         assert!(!should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(4)));
         assert!(should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(21)));
 
-        // Rail layout ignores minute/cost/sparkline churn and stays ultra-calm
+        // Minimal mode (all optional strip modules off) ignores cost/sys/sparkline churn and stays ultra-calm
         settings.theme = "rail".to_string();
+        settings.strip_cost = false;
+        settings.strip_cpu_ram = false;
+        settings.strip_net = false;
+        settings.strip_sparkline = false;
         let rl1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 111);
         let rl2 = compute_strip_sig(&r1, &sys_active, &settings, 42.0, 999.0, 0, false, 222);
         assert_eq!(rl1, rl2);
@@ -2017,8 +2034,16 @@ mod tests {
                         assert!(!out.shapes.is_empty());
                     }
 
-                    for strip_sys in [false, true] {
-                        app.settings.strip_sys = strip_sys;
+                    // Verify modular strip configurations (minimal, default, and all-on with sparkline).
+                    for (cost, cpu_ram, net, sparkline) in [
+                        (false, false, false, false),
+                        (true, true, true, false),
+                        (true, true, true, true),
+                    ] {
+                        app.settings.strip_cost = cost;
+                        app.settings.strip_cpu_ram = cpu_ram;
+                        app.settings.strip_net = net;
+                        app.settings.strip_sparkline = sparkline;
                         let (cw, ch) = app.compact_dimensions();
                         let input = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(

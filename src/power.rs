@@ -38,9 +38,22 @@ pub struct Settings {
     pub opacity: u8,
     pub theme: String,
     pub sys_addon: bool,
-    /// CPU, RAM and network also in the collapsed strip (makes it about 110 px wider).
-    #[serde(default)]
+    /// Legacy combined system-in-strip flag (retained for JSON backwards compatibility;
+    /// kept in sync with `strip_cpu_ram || strip_net`).
+    #[serde(default = "default_true")]
     pub strip_sys: bool,
+    /// Show running cost (`ct/h`) + session total in the collapsed taskbar strip.
+    #[serde(default = "default_true")]
+    pub strip_cost: bool,
+    /// Show stacked `CPU %` and `RAM %` in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_cpu_ram: bool,
+    /// Show stacked Download (`↓`) and Upload (`↑`) in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_net: bool,
+    /// Show optional 45-second mini watt curve next to the wattage in the collapsed taskbar strip.
+    #[serde(default)]
+    pub strip_sparkline: bool,
     /// Monthly budget in euros/dollars; 0 = no budget.
     #[serde(default)]
     pub monthly_budget: f64,
@@ -93,6 +106,10 @@ pub fn normalize_psu_rating(rating: &str) -> &'static str {
     "gold"
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_psu_rating() -> String {
     "gold".to_string()
 }
@@ -139,7 +156,11 @@ impl Default for Settings {
             theme: "instrument".to_string(),
             design_v: DESIGN_V,
             sys_addon: true,
-            strip_sys: false,
+            strip_sys: true,
+            strip_cost: true,
+            strip_cpu_ram: true,
+            strip_net: true,
+            strip_sparkline: false,
             monthly_budget: 0.0,
             size: "xs".to_string(),
             lang: default_lang(),
@@ -164,14 +185,24 @@ impl Settings {
         }
     }
 
-    /// Whether the collapsed strip shows the CPU/RAM/network columns.
-    pub fn strip_shows_sys(&self) -> bool {
-        self.sys_addon && self.strip_sys
+    /// Resolved modular elements for the collapsed taskbar strip (respecting `sys_addon`).
+    pub fn strip_modules(&self) -> crate::theme::StripModules {
+        crate::theme::StripModules {
+            sparkline: self.strip_sparkline,
+            cost: self.strip_cost,
+            cpu_ram: self.sys_addon && self.strip_cpu_ram,
+            net: self.sys_addon && self.strip_net,
+        }
     }
 
-    /// Width of the strip docked in the taskbar (points), delegated to the active Nativ+ skin.
+    /// Whether the collapsed strip needs background CPU/RAM/network telemetry polling.
+    pub fn strip_shows_sys(&self) -> bool {
+        self.sys_addon && (self.strip_cpu_ram || self.strip_net)
+    }
+
+    /// Width of the strip docked in the taskbar (points), computed dynamically from active modules.
     pub fn taskbar_strip_width(&self) -> i32 {
-        crate::theme::strip_window_width(&self.theme, self.size == "m", self.strip_shows_sys())
+        crate::theme::strip_window_width(&self.theme, self.size == "m", self.strip_modules())
     }
 
     pub fn load() -> Self {
@@ -262,6 +293,19 @@ impl Settings {
                 if let Some(v) = obj.get("stripSys").and_then(|x| x.as_bool()) {
                     s.strip_sys = v;
                 }
+                if let Some(v) = obj.get("stripCost").and_then(|x| x.as_bool()) {
+                    s.strip_cost = v;
+                }
+                if let Some(v) = obj.get("stripCpuRam").and_then(|x| x.as_bool()) {
+                    s.strip_cpu_ram = v;
+                }
+                if let Some(v) = obj.get("stripNet").and_then(|x| x.as_bool()) {
+                    s.strip_net = v;
+                }
+                if let Some(v) = obj.get("stripSparkline").and_then(|x| x.as_bool()) {
+                    s.strip_sparkline = v;
+                }
+                s.strip_sys = s.strip_cpu_ram || s.strip_net;
                 if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
                     s.monthly_budget = v.clamp(0.0, 100_000.0);
                 }
@@ -1257,26 +1301,48 @@ mod tests {
             );
         }
 
-        // Verify taskbar_strip_width delegates to theme::strip_window_width across skins/sizes.
+        // Verify taskbar_strip_width dynamically adapts to active modular strip toggles & skins.
         let mut s = Settings {
             sys_addon: true,
-            strip_sys: false,
+            strip_cost: false,
+            strip_cpu_ram: false,
+            strip_net: false,
+            strip_sparkline: false,
             size: "xs".to_string(),
             ..Default::default()
         };
-        assert_eq!(s.taskbar_strip_width(), 192);
-        s.strip_sys = true;
-        assert_eq!(s.taskbar_strip_width(), 228);
+        assert_eq!(s.taskbar_strip_width(), 78);
+        assert!(!s.strip_shows_sys());
+        s.strip_cost = true;
+        assert_eq!(s.taskbar_strip_width(), 146);
+        s.strip_cpu_ram = true;
+        s.strip_net = true;
+        assert!(s.strip_shows_sys());
+        assert_eq!(s.taskbar_strip_width(), 280);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 264);
+        assert_eq!(s.taskbar_strip_width(), 318);
         s.theme = "rail".to_string();
-        assert_eq!(s.taskbar_strip_width(), 214);
+        assert_eq!(s.taskbar_strip_width(), 328);
         s.size = "xs".to_string();
-        assert_eq!(s.taskbar_strip_width(), 180);
+        assert_eq!(s.taskbar_strip_width(), 290);
         s.theme = "cockpit".to_string();
-        assert_eq!(s.taskbar_strip_width(), 298);
+        s.strip_sparkline = true;
+        assert_eq!(s.taskbar_strip_width(), 330);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 336);
+        assert_eq!(s.taskbar_strip_width(), 378);
+        // Disabling sys_addon hides CPU/RAM & Net modules from strip width automatically.
+        s.sys_addon = false;
+        assert!(!s.strip_shows_sys());
+        assert_eq!(s.taskbar_strip_width(), 226);
+
+        // Verify round-trip of modular strip toggles through settings.json.
+        s.save_to(&dir);
+        let reloaded = Settings::load_from(&dir);
+        assert!(reloaded.strip_cost);
+        assert!(reloaded.strip_cpu_ram);
+        assert!(reloaded.strip_net);
+        assert!(reloaded.strip_sparkline);
+        assert!(!reloaded.sys_addon);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
