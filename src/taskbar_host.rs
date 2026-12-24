@@ -12,19 +12,25 @@
 //!   per-pill clicks to open the matching `egui` flyout tab, native Win32 right-click menu,
 //!   `SystemUsesLightTheme` live sync, and `TaskbarCreated` Explorer-restart recovery.
 
+use crate::hover_layout::{hit_test_hover, HoverHitTarget, HoverKind, HoverLayoutRects, HoverSnapshot};
+use crate::hover_render::HoverRenderer;
 use crate::i18n::t;
 use crate::strip_layout::{hit_test_pill, LayoutPill, StripSnapshot};
 use crate::strip_render::{RenderOutcome, StripRenderer};
 use crate::taskbar::{query_taskbar_geometry, resolve_tray_hwnd};
-use crate::ActiveTab;
+use crate::{ActiveTab, ProcSort};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{BLENDFUNCTION, AC_SRC_ALPHA, AC_SRC_OVER, HDC};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -34,28 +40,38 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP, IDC_HAND, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 pub const STRIP_CLASS_NAME: PCWSTR = w!("StromWidgetTaskbarStrip");
+pub const HOVER_CLASS_NAME: PCWSTR = w!("StromWidgetHoverCard");
 
 const WM_APP_SYNC: u32 = WM_APP + 101;
 const WM_APP_CONFIG: u32 = WM_APP + 102;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 103;
+const WM_APP_HOVER_SYNC: u32 = WM_APP + 104;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CANCELMODE: u32 = 0x001F;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const TIMER_WATCH_ID: usize = 1;
 const TIMER_WATCH_MS: u32 = 2000;
+const TIMER_HOVER_OPEN: usize = 2;
+const TIMER_HOVER_OPEN_MS: u32 = 220;
+const TIMER_HOVER_CLOSE: usize = 3;
+const TIMER_HOVER_CLOSE_MS: u32 = 180;
+const TIMER_HOVER_TRIM: usize = 4;
+const TIMER_HOVER_TRIM_MS: u32 = 10_000;
 const DRAG_THRESHOLD_PX: i32 = 5;
 
 // Context menu command IDs
@@ -70,6 +86,8 @@ const CMD_QUIT: u32 = 1007;
 #[derive(Debug, Clone)]
 pub enum StripCommand {
     OpenOrToggleTab(ActiveTab),
+    OpenTabWithSort(ActiveTab, Option<ProcSort>),
+    RequestEnableAdminMode,
     OffsetChanged(i32),
     ApplyPreset(&'static str),
     TriggerGoodNight,
@@ -99,6 +117,8 @@ impl Default for StripHostConfig {
 
 struct StripShared {
     snapshot: StripSnapshot,
+    hover_snapshot: Option<HoverSnapshot>,
+    hover_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     config: StripHostConfig,
     commands: VecDeque<StripCommand>,
 }
@@ -110,6 +130,7 @@ pub struct TaskbarStripHandle {
     strip_hwnd: Arc<AtomicIsize>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
+    hover_kind: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 }
@@ -118,18 +139,22 @@ impl TaskbarStripHandle {
     pub fn spawn(initial_cfg: StripHostConfig, egui_ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(StripShared {
             snapshot: StripSnapshot::default(),
+            hover_snapshot: None,
+            hover_wake_cb: None,
             config: initial_cfg,
             commands: VecDeque::new(),
         }));
         let strip_hwnd = Arc::new(AtomicIsize::new(0));
         let flyout_hwnd = Arc::new(AtomicIsize::new(0));
         let flyout_open = Arc::new(AtomicBool::new(false));
+        let hover_kind = Arc::new(AtomicU8::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let shared_bg = Arc::clone(&shared);
         let strip_bg = Arc::clone(&strip_hwnd);
         let flyout_bg = Arc::clone(&flyout_hwnd);
         let flyout_open_bg = Arc::clone(&flyout_open);
+        let hover_kind_bg = Arc::clone(&hover_kind);
         let shutdown_bg = Arc::clone(&shutdown);
         let ctx_bg = egui_ctx.clone();
 
@@ -141,6 +166,7 @@ impl TaskbarStripHandle {
                     strip_bg,
                     flyout_bg,
                     flyout_open_bg,
+                    hover_kind_bg,
                     shutdown_bg,
                     ctx_bg,
                 );
@@ -151,8 +177,31 @@ impl TaskbarStripHandle {
             strip_hwnd,
             flyout_hwnd,
             flyout_open,
+            hover_kind,
             shutdown,
             egui_ctx,
+        }
+    }
+
+    pub fn set_hover_wake_cb(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.hover_wake_cb = Some(cb);
+    }
+
+    pub fn active_hover_kind(&self) -> u8 {
+        self.hover_kind.load(Ordering::Acquire)
+    }
+
+    pub fn push_hover_snapshot(&self, snap: HoverSnapshot) {
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.hover_snapshot = Some(snap);
+        }
+        let raw = self.strip_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_HOVER_SYNC, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -242,9 +291,14 @@ struct StripWinState {
     shared: Arc<Mutex<StripShared>>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
+    hover_kind_out: Arc<AtomicU8>,
     egui_ctx: egui::Context,
+    hinst: HINSTANCE,
     renderer: StripRenderer,
+    hover_renderer: Option<HoverRenderer>,
+    self_cell_ptr: *const RefCell<StripWinState>,
     hwnd: HWND,
+    hover_hwnd: HWND,
     parent_hwnd: HWND,
     secondary: bool,
     visible: bool,
@@ -258,6 +312,14 @@ struct StripWinState {
     last_tb_sig: (i32, i32, i32, i32, i32, i32),
     last_child_pos: (i32, i32),
     hover_idx: Option<usize>,
+    pending_hover_idx: Option<usize>,
+    active_hover_kind: Option<HoverKind>,
+    active_hover_pill_idx: Option<usize>,
+    hover_card_visible: bool,
+    hover_tracking_leave: bool,
+    hover_hit_target: HoverHitTarget,
+    last_hover_layout: Option<HoverLayoutRects>,
+    last_hover_snap: Option<HoverSnapshot>,
     tracking_leave: bool,
     pressing: bool,
     dragging: bool,
@@ -454,6 +516,228 @@ impl StripWinState {
         );
     }
 
+    fn fire_hover_wake(&self) {
+        let cb = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.hover_wake_cb.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn hide_hover_card(&mut self, clear_pending: bool) {
+        if clear_pending {
+            self.pending_hover_idx = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_OPEN);
+            }
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+        }
+        let was_active = self.hover_card_visible || self.active_hover_kind.is_some();
+        self.hover_card_visible = false;
+        self.hover_tracking_leave = false;
+        self.active_hover_kind = None;
+        self.active_hover_pill_idx = None;
+        self.hover_hit_target = HoverHitTarget::None;
+        self.hover_kind_out.store(0, Ordering::Release);
+        if !self.hover_hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
+            }
+        }
+        if was_active {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_HOVER_TRIM, TIMER_HOVER_TRIM_MS, None);
+            }
+        }
+    }
+
+    fn ensure_hover_window(&mut self) -> bool {
+        if !self.hover_hwnd.0.is_null() && unsafe { IsWindow(self.hover_hwnd).as_bool() } {
+            return true;
+        }
+        if self.hover_renderer.is_none() {
+            match HoverRenderer::new() {
+                Ok(r) => self.hover_renderer = Some(r),
+                Err(_e) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("Strom-Widget HoverRenderer init failed: {_e}");
+                    return false;
+                }
+            }
+        }
+        let raw_ptr = self.self_cell_ptr;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                HOVER_CLASS_NAME,
+                w!("Strom-Widget Hover"),
+                WS_POPUP,
+                0,
+                0,
+                348,
+                320,
+                HWND::default(),
+                None,
+                self.hinst,
+                Some(raw_ptr.cast()),
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        self.hover_hwnd = hwnd;
+        true
+    }
+
+    fn open_or_switch_hover(&mut self, pill_idx: usize) {
+        if self.flyout_open.load(Ordering::Acquire) || self.menu_open || self.dragging || !self.visible {
+            self.hide_hover_card(true);
+            return;
+        }
+        let Some(pill) = self.pills.get(pill_idx) else {
+            return;
+        };
+        let next_kind = HoverKind::from_pill(pill.kind);
+        self.active_hover_pill_idx = Some(pill_idx);
+        self.active_hover_kind = Some(next_kind);
+        self.hover_card_visible = true;
+        self.hover_hit_target = HoverHitTarget::None;
+        self.hover_kind_out.store(next_kind.to_u8(), Ordering::Release);
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOVER_TRIM);
+            let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+        }
+        self.fire_hover_wake();
+        self.render_and_present_hover();
+    }
+
+    fn render_and_present_hover(&mut self) {
+        if !self.hover_card_visible || self.flyout_open.load(Ordering::Acquire) || self.menu_open {
+            return;
+        }
+        let Some(want_kind) = self.active_hover_kind else {
+            return;
+        };
+        let snap_opt = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.hover_snapshot
+                .as_ref()
+                .filter(|s| s.kind == want_kind)
+                .cloned()
+        };
+        let Some(mut snap) = snap_opt else {
+            return;
+        };
+        let theme_mode = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.config.theme_mode.clone()
+        };
+        snap.light_taskbar = resolve_is_light(&theme_mode, self.win_light);
+        if !self.ensure_hover_window() {
+            return;
+        }
+        let Some(ref mut hr) = self.hover_renderer else {
+            return;
+        };
+        let res = match hr.render(&snap, self.scale_factor, self.hover_hit_target) {
+            Ok(r) => r,
+            Err(_e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("Strom-Widget hover render failed: {_e}");
+                return;
+            }
+        };
+        let (x_px, y_px) = self.compute_hover_screen_pos(res.w_px, res.h_px);
+        self.last_hover_layout = Some(res.layout);
+        self.last_hover_snap = Some(snap);
+
+        unsafe {
+            let dst = POINT { x: x_px, y: y_px };
+            let sz = SIZE {
+                cx: res.w_px,
+                cy: res.h_px,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hover_hwnd,
+                HDC::default(),
+                Some(&dst),
+                Some(&sz),
+                res.hdc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SetWindowPos(
+                self.hover_hwnd,
+                HWND_TOPMOST,
+                x_px,
+                y_px,
+                res.w_px,
+                res.h_px,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.hover_hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn compute_hover_screen_pos(&self, w_px: i32, h_px: i32) -> (i32, i32) {
+        let sf = self.scale_factor.clamp(1.0, 4.0);
+        let mut strip_rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut strip_rect);
+        }
+        let pill_center_x = if let Some(pill) = self
+            .active_hover_pill_idx
+            .and_then(|i| self.pills.get(i))
+        {
+            strip_rect.left + ((pill.x + pill.w * 0.5) * sf).round() as i32
+        } else {
+            (strip_rect.left + strip_rect.right) / 2
+        };
+
+        let mut mon_rect = RECT {
+            left: strip_rect.left,
+            top: 0,
+            right: strip_rect.right.max(strip_rect.left + 1280),
+            bottom: strip_rect.bottom,
+        };
+        unsafe {
+            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            if !hmon.0.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    mon_rect = mi.rcMonitor;
+                }
+            }
+        }
+        let margin = (4.0 * sf).round() as i32;
+        let x = (pill_center_x - w_px / 2)
+            .clamp(mon_rect.left + margin, (mon_rect.right - w_px - margin).max(mon_rect.left));
+        // Dock above taskbar normally; place below if taskbar sits at the top edge of the monitor.
+        let y = if strip_rect.top - mon_rect.top < (mon_rect.bottom - strip_rect.bottom) {
+            strip_rect.bottom + (2.0 * sf).round() as i32
+        } else {
+            (strip_rect.top - h_px - (2.0 * sf).round() as i32).max(mon_rect.top + margin)
+        };
+        (x, y)
+    }
+
     fn compute_child_x(&self, tb_left: i32, tb_right: i32, tray_left: i32, offset_x: i32) -> i32 {
         let sf = self.scale_factor.clamp(1.0, 4.0);
         let offset_px = (offset_x as f32 * sf).round() as i32;
@@ -609,6 +893,16 @@ unsafe fn register_strip_class(hinst: HINSTANCE) -> u16 {
         ..Default::default()
     };
     let atom = RegisterClassExW(&wc);
+    let hover_wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(hover_wnd_proc),
+        hInstance: hinst,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        lpszClassName: HOVER_CLASS_NAME,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&hover_wc);
     #[cfg(debug_assertions)]
     if atom == 0 {
         eprintln!(
@@ -619,7 +913,137 @@ unsafe fn register_strip_class(hinst: HINSTANCE) -> u16 {
     atom
 }
 
-unsafe fn create_strip_child(parent_hwnd: HWND, hinst: HINSTANCE, state_ptr: *mut StripWinState) -> HWND {
+unsafe extern "system" fn hover_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        if !cs.is_null() {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (*cs).lpCreateParams as isize,
+            );
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    // Only borrow RefCell for messages we actually handle — never on synchronous layout/pos messages.
+    if !matches!(
+        msg,
+        WM_MOUSEACTIVATE | WM_SETCURSOR | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_NCDESTROY
+    ) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<StripWinState>;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*state_ptr;
+    let Ok(mut st) = cell.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            let cur_id = if st.hover_hit_target == HoverHitTarget::None {
+                IDC_ARROW
+            } else {
+                IDC_HAND
+            };
+            drop(st);
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
+                let _ = SetCursor(cur);
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            let need_track = !st.hover_tracking_leave;
+            st.hover_tracking_leave = true;
+            let strip_hwnd = st.hwnd;
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let sf = st.scale_factor.clamp(1.0, 4.0);
+            let next_target = match (st.last_hover_layout.as_ref(), st.last_hover_snap.as_ref()) {
+                (Some(lay), Some(sn)) => hit_test_hover(x_px / sf, y_px / sf, lay, sn),
+                _ => HoverHitTarget::None,
+            };
+            let target_changed = next_target != st.hover_hit_target;
+            if target_changed {
+                st.hover_hit_target = next_target;
+                st.render_and_present_hover();
+            }
+            drop(st);
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if !strip_hwnd.0.is_null() {
+                let _ = KillTimer(strip_hwnd, TIMER_HOVER_CLOSE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            st.hover_tracking_leave = false;
+            let strip_hwnd = st.hwnd;
+            if st.hover_hit_target != HoverHitTarget::None {
+                st.hover_hit_target = HoverHitTarget::None;
+                st.render_and_present_hover();
+            }
+            drop(st);
+            if !strip_hwnd.0.is_null() {
+                let _ = SetTimer(strip_hwnd, TIMER_HOVER_CLOSE, TIMER_HOVER_CLOSE_MS, None);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let sf = st.scale_factor.clamp(1.0, 4.0);
+            let target = match (st.last_hover_layout.as_ref(), st.last_hover_snap.as_ref()) {
+                (Some(lay), Some(sn)) => hit_test_hover(x_px / sf, y_px / sf, lay, sn),
+                _ => HoverHitTarget::None,
+            };
+            match target {
+                HoverHitTarget::OpenPrimaryTab(tab, sort) => {
+                    st.hide_hover_card(true);
+                    st.push_cmd_and_wake(StripCommand::OpenTabWithSort(tab, sort), true);
+                }
+                HoverHitTarget::OpenSecondaryTab(tab) => {
+                    st.hide_hover_card(true);
+                    st.push_cmd_and_wake(StripCommand::OpenOrToggleTab(tab), true);
+                }
+                HoverHitTarget::EnableAdminMode => {
+                    st.hide_hover_card(true);
+                    st.push_cmd_and_wake(StripCommand::RequestEnableAdminMode, false);
+                }
+                HoverHitTarget::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if st.hover_hwnd == hwnd {
+                st.hover_hwnd = HWND::default();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn create_strip_child(
+    parent_hwnd: HWND,
+    hinst: HINSTANCE,
+    state_ptr: *const RefCell<StripWinState>,
+) -> HWND {
     let style = WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE;
     let ex_style = WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
     let hwnd = match CreateWindowExW(
@@ -667,39 +1091,44 @@ unsafe extern "system" fn strip_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StripWinState;
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<StripWinState>;
     if state_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    let cell = &*state_ptr;
 
-    // Handle WM_RBUTTONUP without keeping a `&mut StripWinState` live across TrackPopupMenuEx.
+    // Handle WM_RBUTTONUP without keeping any RefCell borrow live across TrackPopupMenuEx.
     if msg == WM_RBUTTONUP {
-        let (menu_open, shared, flyout_hwnd, flyout_open, egui_ctx) = {
-            let st = &mut *state_ptr;
+        let (shared, flyout_hwnd, flyout_open, egui_ctx) = {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if st.menu_open {
                 return LRESULT(0);
             }
             st.menu_open = true;
             st.pressing = false;
             st.dragging = false;
+            st.hide_hover_card(true);
             (
-                true,
                 Arc::clone(&st.shared),
                 Arc::clone(&st.flyout_hwnd),
                 Arc::clone(&st.flyout_open),
                 st.egui_ctx.clone(),
             )
         };
-        let _ = menu_open;
         run_context_menu_unborrowed(hwnd, shared, flyout_hwnd, flyout_open, egui_ctx);
         let should_destroy = {
-            let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StripWinState;
+            let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<StripWinState>;
             if !cur_ptr.is_null() {
-                let st = &mut *cur_ptr;
-                st.menu_open = false;
-                let p = st.pending_shutdown;
-                st.pending_shutdown = false;
-                p
+                if let Ok(mut st) = (*cur_ptr).try_borrow_mut() {
+                    st.menu_open = false;
+                    let p = st.pending_shutdown;
+                    st.pending_shutdown = false;
+                    p
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -712,12 +1141,67 @@ unsafe extern "system" fn strip_wnd_proc(
         return LRESULT(0);
     }
 
-    let st = &mut *state_ptr;
-
-    if st.msg_taskbar_created != 0 && msg == st.msg_taskbar_created {
-        st.need_reattach = true;
+    // Drop any borrow BEFORE calling DestroyWindow on shutdown/close so WM_DESTROY/WM_NCDESTROY
+    // can safely borrow the RefCell without re-entrancy conflicts.
+    if msg == WM_APP_SHUTDOWN || msg == WM_CLOSE {
+        let menu_open = {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            if st.menu_open {
+                st.pending_shutdown = true;
+                true
+            } else {
+                st.hide_hover_card(true);
+                false
+            }
+        };
+        if menu_open {
+            return LRESULT(0);
+        }
+        let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
         return LRESULT(0);
     }
+
+    let mut is_taskbar_created = false;
+    if let Ok(st) = cell.try_borrow() {
+        is_taskbar_created = st.msg_taskbar_created != 0 && msg == st.msg_taskbar_created;
+    }
+    if is_taskbar_created {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.hide_hover_card(true);
+            st.need_reattach = true;
+        }
+        return LRESULT(0);
+    }
+
+    // Fast path: do not borrow RefCell for unhandled Win32 messages (WM_NCCALCSIZE, WM_WINDOWPOS*, etc.).
+    if !matches!(
+        msg,
+        WM_MOUSEACTIVATE
+            | WM_SETCURSOR
+            | WM_APP_SYNC
+            | WM_APP_CONFIG
+            | WM_APP_HOVER_SYNC
+            | WM_SETTINGCHANGE
+            | WM_TIMER
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_CAPTURECHANGED
+            | WM_CANCELMODE
+            | WM_DESTROY
+            | WM_NCDESTROY
+    ) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let Ok(mut st) = cell.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -730,17 +1214,16 @@ unsafe extern "system" fn strip_wnd_proc(
         WM_APP_SYNC | WM_APP_CONFIG => {
             if !st.menu_open {
                 st.render_and_present(msg == WM_APP_CONFIG);
+                if st.flyout_open.load(Ordering::Acquire) {
+                    st.hide_hover_card(true);
+                }
             }
             LRESULT(0)
         }
-        WM_APP_SHUTDOWN | WM_CLOSE => {
-            if st.menu_open {
-                st.pending_shutdown = true;
-                return LRESULT(0);
+        WM_APP_HOVER_SYNC => {
+            if !st.menu_open && st.hover_card_visible {
+                st.render_and_present_hover();
             }
-            let _ = KillTimer(hwnd, TIMER_WATCH_ID);
-            let _ = DestroyWindow(hwnd);
-            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -754,21 +1237,49 @@ unsafe extern "system" fn strip_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_WATCH_ID && !st.menu_open {
-                if st.parent_hwnd.0.is_null() || !IsWindow(st.parent_hwnd).as_bool() {
-                    st.need_reattach = true;
-                } else {
-                    let next_light = read_windows_taskbar_is_light();
-                    if next_light != st.win_light {
-                        st.win_light = next_light;
-                        st.render_and_present(true);
+            match wparam.0 {
+                TIMER_WATCH_ID if !st.menu_open => {
+                    if st.parent_hwnd.0.is_null() || !IsWindow(st.parent_hwnd).as_bool() {
+                        st.hide_hover_card(true);
+                        st.need_reattach = true;
                     } else {
-                        st.render_and_present(false);
-                    }
-                    if st.visible {
-                        ensure_above_xaml_bridge(hwnd);
+                        let next_light = read_windows_taskbar_is_light();
+                        if next_light != st.win_light {
+                            st.win_light = next_light;
+                            st.render_and_present(true);
+                            if st.hover_card_visible {
+                                st.render_and_present_hover();
+                            }
+                        } else {
+                            st.render_and_present(false);
+                        }
+                        if st.visible {
+                            ensure_above_xaml_bridge(hwnd);
+                        }
+                        if st.hover_card_visible && st.flyout_open.load(Ordering::Acquire) {
+                            st.hide_hover_card(true);
+                        }
                     }
                 }
+                TIMER_HOVER_OPEN => {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
+                    if let Some(pidx) = st.pending_hover_idx {
+                        st.open_or_switch_hover(pidx);
+                    }
+                }
+                TIMER_HOVER_CLOSE => {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_CLOSE);
+                    st.hide_hover_card(true);
+                }
+                TIMER_HOVER_TRIM => {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_TRIM);
+                    if !st.hover_card_visible {
+                        if let Some(ref mut hr) = st.hover_renderer {
+                            hr.release_surface();
+                        }
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -791,6 +1302,7 @@ unsafe extern "system" fn strip_wnd_proc(
                 let dx_px = pt.x - st.drag_start_x;
                 if dx_px.abs() >= DRAG_THRESHOLD_PX {
                     st.dragging = true;
+                    st.hide_hover_card(true);
                 }
                 if st.dragging {
                     let sf = st.scale_factor.clamp(1.0, 4.0);
@@ -835,21 +1347,45 @@ unsafe extern "system" fn strip_wnd_proc(
             }
             let sf = st.scale_factor.clamp(1.0, 4.0);
             let next_hover = hit_test_pill(x_px / sf, y_px / sf, &st.pills, st.tb_h_dip).map(|(i, _)| i);
+            if next_hover.is_some() {
+                let _ = KillTimer(hwnd, TIMER_HOVER_CLOSE);
+            }
             if next_hover != st.hover_idx {
                 st.hover_idx = next_hover;
                 st.render_and_present(false);
+                if let Some(idx) = next_hover {
+                    if st.hover_card_visible {
+                        // Instant 0 ms switch across sibling pills while card is open.
+                        st.open_or_switch_hover(idx);
+                    } else if !st.flyout_open.load(Ordering::Acquire) {
+                        st.pending_hover_idx = Some(idx);
+                        let _ = SetTimer(hwnd, TIMER_HOVER_OPEN, TIMER_HOVER_OPEN_MS, None);
+                    }
+                } else {
+                    st.pending_hover_idx = None;
+                    let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
+                    if st.hover_card_visible {
+                        let _ = SetTimer(hwnd, TIMER_HOVER_CLOSE, TIMER_HOVER_CLOSE_MS, None);
+                    }
+                }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             st.tracking_leave = false;
+            st.pending_hover_idx = None;
+            let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
             if st.hover_idx.is_some() {
                 st.hover_idx = None;
                 st.render_and_present(false);
             }
+            if st.hover_card_visible {
+                let _ = SetTimer(hwnd, TIMER_HOVER_CLOSE, TIMER_HOVER_CLOSE_MS, None);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            st.hide_hover_card(true);
             st.pressing = true;
             st.dragging = false;
             let mut pt = POINT::default();
@@ -918,6 +1454,7 @@ fn run_strip_thread(
     strip_hwnd_out: Arc<AtomicIsize>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
+    hover_kind_out: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
@@ -939,13 +1476,18 @@ fn run_strip_thread(
         g.config.secondary
     };
 
-    let mut state = Box::new(StripWinState {
+    let state = Box::new(RefCell::new(StripWinState {
         shared,
         flyout_hwnd,
         flyout_open,
+        hover_kind_out,
         egui_ctx,
+        hinst,
         renderer,
+        hover_renderer: None,
+        self_cell_ptr: std::ptr::null(),
         hwnd: HWND::default(),
+        hover_hwnd: HWND::default(),
         parent_hwnd: HWND::default(),
         secondary: init_secondary,
         visible: false,
@@ -959,6 +1501,14 @@ fn run_strip_thread(
         last_tb_sig: (0, 0, 0, 0, 0, 0),
         last_child_pos: (i32::MIN, i32::MIN),
         hover_idx: None,
+        pending_hover_idx: None,
+        active_hover_kind: None,
+        active_hover_pill_idx: None,
+        hover_card_visible: false,
+        hover_tracking_leave: false,
+        hover_hit_target: HoverHitTarget::None,
+        last_hover_layout: None,
+        last_hover_snap: None,
         tracking_leave: false,
         pressing: false,
         dragging: false,
@@ -967,37 +1517,54 @@ fn run_strip_thread(
         need_reattach: true,
         menu_open: false,
         pending_shutdown: false,
-    });
+    }));
+    let cell_ptr: *const RefCell<StripWinState> = &*state;
+    state.borrow_mut().self_cell_ptr = cell_ptr;
 
     while !shutdown.load(Ordering::Acquire) {
-        if state.need_reattach {
-            state.need_reattach = false;
+        let do_reattach = state.borrow().need_reattach;
+        if do_reattach {
+            let (old_hover, old_strip, secondary) = {
+                let mut st = state.borrow_mut();
+                st.need_reattach = false;
+                st.hide_hover_card(true);
+                let oh = std::mem::take(&mut st.hover_hwnd);
+                let os = std::mem::take(&mut st.hwnd);
+                (oh, os, st.secondary)
+            };
             unsafe {
-                if !state.hwnd.0.is_null() {
+                if !old_hover.0.is_null() && IsWindow(old_hover).as_bool() {
+                    let _ = DestroyWindow(old_hover);
+                }
+                if !old_strip.0.is_null() {
                     strip_hwnd_out.store(0, Ordering::Release);
-                    let _ = KillTimer(state.hwnd, TIMER_WATCH_ID);
-                    let _ = DestroyWindow(state.hwnd);
-                    state.hwnd = HWND::default();
+                    let _ = KillTimer(old_strip, TIMER_WATCH_ID);
+                    let _ = KillTimer(old_strip, TIMER_HOVER_OPEN);
+                    let _ = KillTimer(old_strip, TIMER_HOVER_CLOSE);
+                    let _ = KillTimer(old_strip, TIMER_HOVER_TRIM);
+                    let _ = DestroyWindow(old_strip);
                 }
             }
-            let parent = resolve_tray_hwnd(state.secondary);
+            let parent = resolve_tray_hwnd(secondary);
             if parent.0.is_null() {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                state.need_reattach = true;
+                state.borrow_mut().need_reattach = true;
                 continue;
             }
-            state.parent_hwnd = parent;
-            state.visible = false;
-            state.last_tb_sig = (0, 0, 0, 0, 0, 0);
-            state.last_child_pos = (i32::MIN, i32::MIN);
-            let raw_ptr: *mut StripWinState = &mut *state;
-            let hwnd = unsafe { create_strip_child(parent, hinst, raw_ptr) };
+            {
+                let mut st = state.borrow_mut();
+                st.parent_hwnd = parent;
+                st.visible = false;
+                st.last_tb_sig = (0, 0, 0, 0, 0, 0);
+                st.last_child_pos = (i32::MIN, i32::MIN);
+            }
+            let hwnd = unsafe { create_strip_child(parent, hinst, cell_ptr) };
             if hwnd.0.is_null() {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                state.need_reattach = true;
+                state.borrow_mut().need_reattach = true;
                 continue;
             }
-            state.hwnd = hwnd;
+            state.borrow_mut().hwnd = hwnd;
             strip_hwnd_out.store(hwnd.0 as isize, Ordering::Release);
             unsafe {
                 if msg_taskbar_created != 0 {
@@ -1005,7 +1572,7 @@ fn run_strip_thread(
                 }
                 let _ = SetTimer(hwnd, TIMER_WATCH_ID, TIMER_WATCH_MS, None);
             }
-            state.render_and_present(true);
+            state.borrow_mut().render_and_present(true);
         }
 
         // Standard Win32 message loop for the strip window.
@@ -1016,7 +1583,7 @@ fn run_strip_thread(
             {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-                if state.need_reattach || shutdown.load(Ordering::Acquire) {
+                if state.borrow().need_reattach || shutdown.load(Ordering::Acquire) {
                     break;
                 }
             }
@@ -1024,10 +1591,23 @@ fn run_strip_thread(
     }
 
     strip_hwnd_out.store(0, Ordering::Release);
-    if !state.hwnd.0.is_null() && unsafe { IsWindow(state.hwnd).as_bool() } {
+    let (final_hover, final_strip) = {
+        let mut st = state.borrow_mut();
+        st.hover_kind_out.store(0, Ordering::Release);
+        (std::mem::take(&mut st.hover_hwnd), std::mem::take(&mut st.hwnd))
+    };
+    if !final_hover.0.is_null() && unsafe { IsWindow(final_hover).as_bool() } {
         unsafe {
-            let _ = KillTimer(state.hwnd, TIMER_WATCH_ID);
-            let _ = DestroyWindow(state.hwnd);
+            let _ = DestroyWindow(final_hover);
+        }
+    }
+    if !final_strip.0.is_null() && unsafe { IsWindow(final_strip).as_bool() } {
+        unsafe {
+            let _ = KillTimer(final_strip, TIMER_WATCH_ID);
+            let _ = KillTimer(final_strip, TIMER_HOVER_OPEN);
+            let _ = KillTimer(final_strip, TIMER_HOVER_CLOSE);
+            let _ = KillTimer(final_strip, TIMER_HOVER_TRIM);
+            let _ = DestroyWindow(final_strip);
         }
     }
 }

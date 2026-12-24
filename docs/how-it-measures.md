@@ -4,12 +4,13 @@
 
 The number in the strip is the whole PC at the wall socket. Every line in the Now tab says whether
 its figure is **measured** or **estimated**, and the footer shows the exact active sensor sources.
-Everything runs as a normal Windows user — no kernel drivers and no administrator rights.
+Everything runs as a normal Windows user by default — no kernel drivers and no administrator
+rights (an optional 1-click Admin Mode via Task Scheduler unlocks ETW per-app network rates).
 
 | Part | Source | Type |
 |---|---|---|
 | Processor | Multi-socket Windows EMI RAPL (`\Energy Meter(*)\Power` summing `RAPL_Package*_PKG`, fallback `*_PP0`/`*_CORE`, `\Power Meter(_Total)\Power`, or concave load curve) | measured (fallback estimated) |
-| Graphics card | Multi-GPU NVIDIA NVML board power, utilization and temperature; non-NVIDIA AMD/Intel fallback via PDH `\GPU Engine(*)\Utilization Percentage` | measured (NVIDIA) / load-estimated |
+| Graphics card | Multi-GPU NVIDIA NVML (`nvml.dll`), clean-room AMD ADL2 (`atiadlxx.dll`), and Intel IGCL (`ControlLib.dll`) direct board power, utilization and temperature; PDH `\GPU Engine(*)\Utilization Percentage` fallback only when vendor APIs are unavailable | measured (NVML / ADL2 / IGCL) / load-estimated |
 | Mainboard, RAM, drives, fans | The rest-of-system value in your settings | estimated |
 | Power supply loss | Piecewise-linear 80 PLUS efficiency curve (Standard through Titanium, or Laptop/DC adapter) at the current DC load | estimated |
 | Monitors | Configured monitor wattages scaled by active displays (`QueryDisplayConfig`) and true DPMS display power state (`GUID_CONSOLE_DISPLAY_STATE`) | estimated |
@@ -34,18 +35,26 @@ Windows installations without admin privileges:
    Estimated mode), CPU draw follows a concave curve
    `idle + (max - idle) * (util / 100)^0.75` over Windows `% Processor Utility`.
 
-## GPU power and non-NVIDIA utilization fallback
+## GPU power (NVIDIA, AMD, Intel) and PDH fallback
 
 - **NVIDIA (multi-GPU NVML):** Dynamically loads the user's installed `nvml.dll`, iterates all
   devices (`0..device_count()`), sums board power (`mW -> W`), and reports peak utilization and
   maximum GPU temperature. If NVML is not yet ready at autostart (or resets after a driver update),
   the sampler retries automatically every 60 seconds.
-- **AMD Radeon / Intel Arc (PDH GPU Engine):** When NVML is absent, Strom-Widget reads
-  `\GPU Engine(*)\Utilization Percentage` over active 3D, Compute, and Video engines grouped per
-  adapter LUID (taking the busiest adapter so an integrated GPU is never added on top of a discrete
-  card). That utilization drives the `gpu_idle_w .. gpu_max_w` estimate instead of staying stuck at
-  idle wattage. On desktops with an NVIDIA card and an AMD/Intel iGPU, the PDH GPU Engine counter
-  stays closed so the iGPU (already covered inside CPU RAPL package power) is never double-counted.
+- **AMD Radeon (clean-room ADL2):** Dynamically loads `atiadlxx.dll` (GPUOpen ADL SDK v18 ABI)
+  without admin rights to read discrete GPU board power, utilization, and temperature directly from
+  the vendor driver.
+- **Intel Graphics / Arc (clean-room IGCL):** Dynamically loads `ControlLib.dll` (IGCL v1.1 ABI)
+  without admin rights to read GPU power, utilization, and temperature directly when exposed by the
+  Intel driver.
+- **PDH GPU Engine fallback & on-demand per-PID attribution:** When no vendor telemetry library
+  exposes board power, Strom-Widget reads `\GPU Engine(*)\Utilization Percentage` over active 3D,
+  Compute, and Video engines grouped per adapter LUID (taking the busiest adapter so an integrated
+  GPU is never added on top of a discrete card) to drive the `gpu_idle_w .. gpu_max_w` estimate.
+  On desktops with a discrete GPU and an iGPU, the fallback counter stays closed so the iGPU
+  (already covered inside CPU RAPL package power) is never double-counted. Per-PID GPU engine
+  breakdown (`3D`, `Video Decode`, `Copy`) in the GPU hover card opens PDH on demand only while
+  hovered and closes it immediately after.
 
 ## 80 PLUS PSU efficiency curves
 
@@ -98,9 +107,12 @@ changes accurately.
 
 - **Exact monitor wattage.** Windows does not expose live monitor power draw, so monitor wattage is
   always estimated from the values you enter (scaled by DPMS state and active display count).
-- **Direct AMD / Intel GPU board power.** Without privileged kernel drivers or admin-gated vendor
-  APIs, non-NVIDIA GPUs are estimated from real WDDM PDH GPU engine utilization rather than direct
-  board telemetry.
-- **Network usage per program.** Per-process network accounting requires administrator kernel ETW
-  sessions, so Strom-Widget intentionally omits it. CPU and RAM usage per program are shown without
-  admin rights via `NtQuerySystemInformation`.
+- **Older / unsupported GPU board power.** AMD and Intel GPUs are measured directly via ADL2 /
+  IGCL when vendor drivers expose board power; older or unsupported drivers (and many iGPUs) fall
+  back to real WDDM PDH GPU engine utilization estimates.
+- **Network usage per program (Zero-Admin mode).** By default, Strom-Widget runs without kernel
+  ETW and shows active TCP/UDP connection counts per app in the Network hover card. Enabling the
+  optional 1-click **Admin Mode** in Settings (Task Scheduler `\Strom-Widget\Elevated`, no
+  permanent service) starts a lightweight real-time ETW session (`StromWidgetNetEtw`) for per-app
+  `MB/s` and system-process icons. CPU and RAM usage per program are always shown without admin
+  rights via `NtQuerySystemInformation`.

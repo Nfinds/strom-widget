@@ -896,7 +896,7 @@ impl StromWidgetApp {
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if open_dir.clicked() {
-                        let _ = open::that_detached(dir);
+                        crate::elevation::open_url_unelevated(&dir.to_string_lossy());
                     }
                 }
             });

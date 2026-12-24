@@ -1,7 +1,10 @@
 // Native Windows Hardware Sensors + System Add-on (Ports, OAuth-Safe Web UI Discovery, RAM, Network).
 // Zero PowerShell subprocesses, zero nvidia-smi loops, zero unsolicited background port probes.
 
+use crate::app_icons::resolve_process_exe_path;
 use crate::gpu_vendors::{select_gpu_reading, VendorGpuProbe, VendorGpuReading};
+use crate::hover_layout::{split_top_and_rest, GroupedAppItem, HoverKind};
+use crate::net_etw::NetEtwMonitor;
 use crate::power::{BatteryInfo, CpuSource, GpuSource, RawSensorSample, TopProcSample};
 use crate::procs::ProcTable;
 use nvml_wrapper::Nvml;
@@ -26,10 +29,11 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetExtendedTcpTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
-    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
-    TCP_TABLE_OWNER_PID_LISTENER,
+    FreeMibTable, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_TCP6ROW_OWNER_PID,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB,
+    MIB_TCP_STATE_LISTEN, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -48,6 +52,10 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, BATTERY_CHARGING, BATTERY_DISCHARGING, BATTERY_STATUS,
     BATTERY_TAG_INVALID, BATTERY_UNKNOWN_RATE, BATTERY_WAIT_STATUS, GUID_DEVICE_BATTERY,
     IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
+};
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
@@ -371,6 +379,7 @@ pub(crate) struct NetRowSnapshot {
     pub is_filter: bool,
     pub connector_present: bool,
     pub has_mac: bool,
+    pub transmit_link_speed: u64,
     pub in_octets: u64,
     pub out_octets: u64,
 }
@@ -415,11 +424,21 @@ fn is_virtual_tunnel_name(alias: &str, desc: &str) -> bool {
 ///   traffic riding over Wi-Fi/Ethernet is never counted twice!
 /// - Falls back to summing active virtual NICs only when zero physical NICs are up (e.g. VM/TAP).
 /// - Safely handles 64-bit counter resets (`cur < prev` -> 0 delta) and hotplugged adapters.
+#[cfg(test)]
 pub(crate) fn aggregate_net_deltas(
     rows: &[NetRowSnapshot],
     prev: &mut HashMap<u64, (u64, u64)>,
     dt_s: f64,
 ) -> (f64, f64, Option<String>) {
+    let (d, u, name, _, _) = aggregate_net_deltas_ext(rows, prev, dt_s);
+    (d, u, name)
+}
+
+pub(crate) fn aggregate_net_deltas_ext(
+    rows: &[NetRowSnapshot],
+    prev: &mut HashMap<u64, (u64, u64)>,
+    dt_s: f64,
+) -> (f64, f64, Option<String>, u64, u32) {
     let dt = if dt_s.is_finite() && dt_s > 0.05 {
         dt_s
     } else {
@@ -429,11 +448,11 @@ pub(crate) fn aggregate_net_deltas(
     let mut phys_down = 0.0_f64;
     let mut phys_up = 0.0_f64;
     let mut phys_count = 0usize;
-    let mut phys_best = (0.0_f64, None::<String>);
+    let mut phys_best = (-1.0_f64, None::<String>, 0u64, 0u32);
 
     let mut virt_down = 0.0_f64;
     let mut virt_up = 0.0_f64;
-    let mut virt_best = (0.0_f64, None::<String>);
+    let mut virt_best = (-1.0_f64, None::<String>, 0u64, 0u32);
 
     for r in rows {
         if !r.oper_up
@@ -476,22 +495,22 @@ pub(crate) fn aggregate_net_deltas(
             phys_down += d_bps;
             phys_up += u_bps;
             if total > phys_best.0 {
-                phys_best = (total, Some(r.alias.clone()));
+                phys_best = (total, Some(r.alias.clone()), r.transmit_link_speed, r.if_type);
             }
         } else {
             virt_down += d_bps;
             virt_up += u_bps;
             if total > virt_best.0 {
-                virt_best = (total, Some(r.alias.clone()));
+                virt_best = (total, Some(r.alias.clone()), r.transmit_link_speed, r.if_type);
             }
         }
     }
 
     *prev = next_prev;
     if phys_count > 0 {
-        (phys_down, phys_up, phys_best.1)
+        (phys_down, phys_up, phys_best.1, phys_best.2, phys_best.3)
     } else {
-        (virt_down, virt_up, virt_best.1)
+        (virt_down, virt_up, virt_best.1, virt_best.2, virt_best.3)
     }
 }
 
@@ -529,7 +548,7 @@ impl NetSampler {
         s
     }
 
-    fn sample(&mut self) -> (f64, f64, Option<String>) {
+    fn sample(&mut self) -> (f64, f64, Option<String>, u64, u32) {
         let now = Instant::now();
         let dt_s = now.duration_since(self.last_at).as_secs_f64();
         self.last_at = now;
@@ -537,7 +556,7 @@ impl NetSampler {
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         let status = unsafe { GetIfTable2(&mut table_ptr) };
         if status != NO_ERROR || table_ptr.is_null() {
-            return (0.0, 0.0, None);
+            return (0.0, 0.0, None, 0, 0);
         }
         let _guard = MibTableGuard(table_ptr);
 
@@ -558,12 +577,13 @@ impl NetSampler {
                     is_filter: (bits & 0x02) != 0,
                     connector_present: (bits & 0x04) != 0,
                     has_mac: row.PhysicalAddressLength > 0,
+                    transmit_link_speed: row.TransmitLinkSpeed,
                     in_octets: row.InOctets,
                     out_octets: row.OutOctets,
                 });
             }
         }
-        aggregate_net_deltas(&self.rows_scratch, &mut self.prev, dt_s)
+        aggregate_net_deltas_ext(&self.rows_scratch, &mut self.prev, dt_s)
     }
 }
 
@@ -607,6 +627,28 @@ pub struct PortScanOpts {
     pub strip_shows_gpu: bool,
     /// Whether the user selected Estimated mode (`settings.mode == "estimated"`).
     pub mode_estimated: bool,
+    /// Active hover card kind (`0` = none, `1` = Power, `2` = CPU, `3` = RAM, `4` = GPU, `5` = Net).
+    pub hover_kind: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoverProcessRow {
+    pub name: String,
+    pub exe_path: Option<String>,
+    pub count: usize,
+    pub primary_val: f64,
+    pub secondary_val: f64,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoverDetailData {
+    pub kind: HoverKind,
+    pub rows: Vec<HoverProcessRow>,
+    pub rest_count: usize,
+    pub rest_primary: f64,
+    pub rest_secondary: f64,
+    pub net_etw_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,11 +693,33 @@ pub struct SysMonView {
     pub gpu_temp: Option<f64>,
     #[serde(default)]
     pub gpu_name: String,
+    #[serde(default)]
+    pub gpu_vram_used_b: u64,
+    #[serde(default)]
+    pub gpu_vram_total_b: u64,
+    #[serde(default)]
+    pub cpu_name: String,
+    #[serde(default)]
+    pub cpu_ghz: Option<f64>,
+    #[serde(default)]
+    pub cpu_threads: u32,
+    #[serde(default)]
+    pub mem_total_b: u64,
+    #[serde(default)]
+    pub mem_used_b: u64,
+    #[serde(default)]
+    pub mem_avail_b: u64,
+    #[serde(default)]
+    pub mem_commit_b: u64,
     pub down: f64,
     pub up: f64,
     /// Name of the network interface with the most traffic right now.
     #[serde(default)]
     pub net_if: String,
+    #[serde(default)]
+    pub net_link_bps: u64,
+    #[serde(default)]
+    pub net_if_type: u32,
     #[serde(default, with = "arc_vec")]
     pub top: Arc<Vec<RamGroup>>,
     #[serde(default, with = "arc_vec")]
@@ -801,6 +865,15 @@ pub struct HardwareSampler {
     power_meter_counter: Option<isize>,
     /// `\Processor Information(_Total)\% Processor Utility` (fallback if NT perf call fails).
     util_counter: Option<isize>,
+    /// `\Processor Information(_Total)\% Processor Performance` (for live CPU GHz when hovering/expanded).
+    perf_counter: Option<isize>,
+    cpu_name: String,
+    cpu_base_mhz: u32,
+    /// Optional real-time per-app ETW network monitor (started ONLY when elevated).
+    net_etw: Option<NetEtwMonitor>,
+    last_etw_rates: HashMap<u32, (f64, f64)>,
+    /// Temporary per-PID PDH `\GPU Engine(*)` query opened ONLY while hovering the GPU card.
+    hover_gpu_pdh: Option<(isize, isize, Vec<u64>)>,
     /// Non-NVIDIA universal GPU utilization `\GPU Engine(*)\Utilization Percentage` (opened only when NVML absent).
     gpu_engine_counter: Option<isize>,
     /// Reusable 8-byte aligned buffer for `PdhGetFormattedCounterArrayW`.
@@ -830,6 +903,7 @@ pub struct HardwareSampler {
     probing_allowed: Arc<AtomicBool>,
     probe_pool: ProbePool,
     pub last_sys_view: SysMonView,
+    pub last_hover_detail: Option<HoverDetailData>,
 }
 
 impl HardwareSampler {
@@ -839,8 +913,10 @@ impl HardwareSampler {
         sys.refresh_cpu_usage();
         sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
         let num_cores = sys.cpus().len().max(1) as f64;
+        let (cpu_name, cpu_base_mhz) = read_cpu_registry_info();
         let cpu_perf = CpuPerfSampler::new();
         let net_sampler = NetSampler::new();
+        let net_etw = NetEtwMonitor::start_if_elevated();
         let nvml = Nvml::init().ok();
         let nvml_device_count = nvml
             .as_ref()
@@ -855,6 +931,7 @@ impl HardwareSampler {
         let mut energy_meter_counter: Option<isize> = None;
         let mut power_meter_counter: Option<isize> = None;
         let mut util_counter: Option<isize> = None;
+        let mut perf_counter: Option<isize> = None;
         let mut gpu_engine_counter: Option<isize> = None;
 
         unsafe {
@@ -888,6 +965,16 @@ impl HardwareSampler {
                 ) == 0
                 {
                     util_counter = Some(c_util);
+                }
+                let mut c_perf: isize = 0;
+                if PdhAddEnglishCounterW(
+                    pdh_query,
+                    w!("\\Processor Information(_Total)\\% Processor Performance"),
+                    0,
+                    &mut c_perf,
+                ) == 0
+                {
+                    perf_counter = Some(c_perf);
                 }
                 // Only add GPU Engine wildcard when NVML is absent (prevents iGPU overhead/double-counting
                 // on desktops with a discrete NVIDIA GPU).
@@ -944,6 +1031,12 @@ impl HardwareSampler {
             rapl_recovery: RaplRecoveryState::new(),
             power_meter_counter,
             util_counter,
+            perf_counter,
+            cpu_name: cpu_name.clone(),
+            cpu_base_mhz,
+            net_etw,
+            last_etw_rates: HashMap::new(),
+            hover_gpu_pdh: None,
             gpu_engine_counter,
             pdh_array_buf: Vec::new(),
             cpu_by_name: HashMap::with_capacity(64),
@@ -965,7 +1058,12 @@ impl HardwareSampler {
             last_seen_probe_gen: 0,
             probing_allowed,
             probe_pool,
-            last_sys_view: SysMonView::default(),
+            last_sys_view: SysMonView {
+                cpu_name,
+                cpu_threads: num_cores.round() as u32,
+                ..Default::default()
+            },
+            last_hover_detail: None,
         }
     }
 
@@ -1035,7 +1133,13 @@ impl HardwareSampler {
         let mut cpu_w: Option<f64> = None;
         let mut cpu_source = CpuSource::Estimated;
         let mut pdh_util: Option<f64> = None;
+        let mut pdh_perf_pct: Option<f64> = None;
         let mut pdh_collected = false;
+        let hover_kind_opt = HoverKind::from_u8(port_opts.hover_kind);
+        let want_hover_cpu = hover_kind_opt == Some(HoverKind::Cpu);
+        let want_hover_ram = hover_kind_opt == Some(HoverKind::Ram);
+        let want_hover_gpu = hover_kind_opt == Some(HoverKind::Gpu);
+        let want_hover_net = hover_kind_opt == Some(HoverKind::Net);
 
         let now_sample = Instant::now();
         // If RAPL previously dropped out (e.g. standby transition), re-open discovery on backoff.
@@ -1159,6 +1263,21 @@ impl HardwareSampler {
                             }
                         }
                     }
+                    if want_hover_cpu || port_opts.expanded {
+                        if let Some(c_perf) = self.perf_counter {
+                            let mut val = PDH_FMT_COUNTERVALUE::default();
+                            if PdhGetFormattedCounterValue(c_perf, PDH_FMT_DOUBLE, None, &mut val)
+                                == 0
+                                && (val.CStatus == PDH_CSTATUS_VALID_DATA
+                                    || val.CStatus == PDH_CSTATUS_NEW_DATA)
+                            {
+                                let p = val.Anonymous.doubleValue;
+                                if p.is_finite() && p > 0.0 && p < 400.0 {
+                                    pdh_perf_pct = Some(p);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1173,10 +1292,34 @@ impl HardwareSampler {
             }
         };
 
-        // Direct `GlobalMemoryStatusEx` on EVERY tick when sys_addon wants memory (< 2 µs, zero lag!).
-        let need_mem = sys_addon && (port_opts.expanded || port_opts.strip_shows_sys);
+        if self.cpu_base_mhz > 0 {
+            if let Some(p) = pdh_perf_pct {
+                let ghz = (self.cpu_base_mhz as f64 / 1000.0) * (p / 100.0);
+                self.last_sys_view.cpu_ghz = Some((ghz * 100.0).round() / 100.0);
+            }
+        }
+        self.last_sys_view.cpu_name = self.cpu_name.clone();
+        self.last_sys_view.cpu_threads = self.num_cores.round() as u32;
+
+        // Direct `GlobalMemoryStatusEx` / `GetPerformanceInfo` (< 2 µs, zero lag).
+        let need_mem = sys_addon && (port_opts.expanded || port_opts.strip_shows_sys || want_hover_ram);
         if need_mem {
-            if let Some(ram_pct) = query_ram_usage_pct() {
+            if port_opts.expanded || want_hover_ram {
+                if let Some((total, used, avail, commit)) = query_memory_perf_info() {
+                    self.last_sys_view.mem_total_b = total;
+                    self.last_sys_view.mem_used_b = used;
+                    self.last_sys_view.mem_avail_b = avail;
+                    self.last_sys_view.mem_commit_b = commit;
+                    if total > 0 {
+                        self.last_sys_view.ram =
+                            (((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) * 10.0)
+                                .round()
+                                / 10.0;
+                    }
+                } else if let Some(ram_pct) = query_ram_usage_pct() {
+                    self.last_sys_view.ram = ram_pct;
+                }
+            } else if let Some(ram_pct) = query_ram_usage_pct() {
                 self.last_sys_view.ram = ram_pct;
             } else {
                 self.sys
@@ -1234,13 +1377,17 @@ impl HardwareSampler {
                 let want_util = port_opts.expanded
                     || port_opts.strip_shows_gpu
                     || port_opts.mode_estimated
+                    || want_hover_gpu
                     || self.tick_count == 0;
-                let want_temp = port_opts.expanded;
+                let want_temp = port_opts.expanded || want_hover_gpu;
+                let want_vram = port_opts.expanded || want_hover_gpu;
 
                 let mut sum_w = 0.0;
                 let mut any_w = false;
                 let mut max_util: Option<f64> = None;
                 let mut max_temp: Option<f64> = None;
+                let mut vram_used: u64 = 0;
+                let mut vram_total: u64 = 0;
                 let mut any_ok = false;
 
                 for idx in 0..count {
@@ -1270,7 +1417,17 @@ impl HardwareSampler {
                                 any_ok = true;
                             }
                         }
+                        if want_vram {
+                            if let Ok(mem) = dev.memory_info() {
+                                vram_used = vram_used.saturating_add(mem.used);
+                                vram_total = vram_total.saturating_add(mem.total);
+                            }
+                        }
                     }
+                }
+                if want_vram && vram_total > 0 {
+                    self.last_sys_view.gpu_vram_used_b = vram_used;
+                    self.last_sys_view.gpu_vram_total_b = vram_total;
                 }
 
                 if any_ok {
@@ -1356,6 +1513,10 @@ impl HardwareSampler {
             .last_proc_sample_at
             .is_none_or(|t| now_sample.duration_since(t) >= COLLAPSED_PROC_INTERVAL);
         let run_full_procs = port_opts.expanded
+            || want_hover_cpu
+            || want_hover_ram
+            || want_hover_gpu
+            || want_hover_net
             || proc_due
             || power_jump
             || (port_opts.expanded && port_opts.scan_web_requested);
@@ -1364,9 +1525,15 @@ impl HardwareSampler {
             self.last_proc_sample_at = Some(now_sample);
             self.cpu_by_name.clear();
             self.pid_to_meta.clear();
-            if system_tab_open {
+            if system_tab_open || want_hover_ram {
                 self.mem_by_name.clear();
             }
+
+            let mut rep_pid_by_name: HashMap<String, (u32, u64)> = if hover_kind_opt.is_some() {
+                HashMap::with_capacity(64)
+            } else {
+                HashMap::new()
+            };
 
             for proc_info in self.procs.sample() {
                 if proc_info.name.is_empty() {
@@ -1377,19 +1544,111 @@ impl HardwareSampler {
                 self.pid_to_meta
                     .insert(proc_info.pid, (clean_name.clone(), proc_info.create_time));
 
+                if hover_kind_opt.is_some() {
+                    let e = rep_pid_by_name
+                        .entry(clean_name.clone())
+                        .or_insert((proc_info.pid, 0));
+                    if proc_info.mem >= e.1 {
+                        *e = (proc_info.pid, proc_info.mem);
+                    }
+                }
+
                 if is_skip_proc(&clean_name) {
                     continue;
                 }
                 let c = proc_info.cpu / self.num_cores;
-                if c > 0.05 {
+                if c > 0.05 || want_hover_cpu {
                     *self.cpu_by_name.entry(clean_name.clone()).or_insert(0.0) += c;
                 }
-                if system_tab_open && proc_info.mem > 0 {
+                if (system_tab_open || want_hover_ram) && proc_info.mem > 0 {
                     let entry = self.mem_by_name.entry(clean_name).or_insert((0, 0));
                     entry.0 += 1;
                     entry.1 += proc_info.mem;
                 }
             }
+
+            // Build on-demand hover detail card ONLY for the active hovered pill (zero cost otherwise).
+            self.last_hover_detail = match hover_kind_opt {
+                Some(HoverKind::Cpu) => {
+                    let mut grouped = Vec::with_capacity(self.cpu_by_name.len());
+                    for (n, &pct) in &self.cpu_by_name {
+                        if pct < 0.05 {
+                            continue;
+                        }
+                        let cnt = self
+                            .pid_to_meta
+                            .values()
+                            .filter(|(pn, _)| pn == n)
+                            .count()
+                            .max(1);
+                        let rep_pid = rep_pid_by_name.get(n).map_or(0, |x| x.0);
+                        grouped.push(GroupedAppItem {
+                            name: friendly_process_title(n),
+                            count: cnt,
+                            rep_pid,
+                            primary_val: (pct * 10.0).round() / 10.0,
+                            secondary_val: 0.0,
+                            tag: None,
+                        });
+                    }
+                    let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+                    Some(HoverDetailData {
+                        kind: HoverKind::Cpu,
+                        rows: top
+                            .into_iter()
+                            .map(|g| HoverProcessRow {
+                                exe_path: resolve_process_exe_path(g.rep_pid),
+                                name: g.name,
+                                count: g.count,
+                                primary_val: g.primary_val,
+                                secondary_val: 0.0,
+                                tag: g.tag,
+                            })
+                            .collect(),
+                        rest_count: rc,
+                        rest_primary: (rp * 10.0).round() / 10.0,
+                        rest_secondary: rs,
+                        net_etw_active: self.net_etw.is_some(),
+                    })
+                }
+                Some(HoverKind::Ram) => {
+                    let mut grouped = Vec::with_capacity(self.mem_by_name.len());
+                    for (n, &(cnt, mem)) in &self.mem_by_name {
+                        if mem == 0 {
+                            continue;
+                        }
+                        let rep_pid = rep_pid_by_name.get(n).map_or(0, |x| x.0);
+                        grouped.push(GroupedAppItem {
+                            name: friendly_process_title(n),
+                            count: cnt,
+                            rep_pid,
+                            primary_val: mem as f64,
+                            secondary_val: 0.0,
+                            tag: None,
+                        });
+                    }
+                    let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+                    Some(HoverDetailData {
+                        kind: HoverKind::Ram,
+                        rows: top
+                            .into_iter()
+                            .map(|g| HoverProcessRow {
+                                exe_path: resolve_process_exe_path(g.rep_pid),
+                                name: g.name,
+                                count: g.count,
+                                primary_val: g.primary_val,
+                                secondary_val: 0.0,
+                                tag: g.tag,
+                            })
+                            .collect(),
+                        rest_count: rc,
+                        rest_primary: rp,
+                        rest_secondary: rs,
+                        net_etw_active: self.net_etw.is_some(),
+                    })
+                }
+                _ => self.last_hover_detail.take().filter(|d| Some(d.kind) == hover_kind_opt),
+            };
 
             let mut top: Vec<TopProcSample> = self
                 .cpu_by_name
@@ -1416,13 +1675,39 @@ impl HardwareSampler {
         };
 
         // 6. System Add-on (CPU, RAM, GPU, Hotplug-Safe Network without VPN Double-Count, Ports)
+        if let Some(ref mut etw) = self.net_etw {
+            let drained = etw.drain_rates();
+            if !drained.is_empty() {
+                self.last_etw_rates = drained;
+            } else {
+                self.last_etw_rates.clear();
+            }
+        }
+
+        // Open per-PID PDH `\GPU Engine(*)` ONLY while hovering the GPU card; close immediately on leave!
+        if want_hover_gpu {
+            self.last_hover_detail = Some(self.sample_gpu_hover_detail());
+        } else if let Some((q, _, _)) = self.hover_gpu_pdh.take() {
+            unsafe {
+                let _ = PdhCloseQuery(q);
+            }
+        }
+
+        if want_hover_net {
+            self.last_hover_detail = Some(self.sample_net_hover_detail());
+        } else if !want_hover_cpu && !want_hover_ram && !want_hover_gpu {
+            self.last_hover_detail = None;
+        }
+
         if sys_addon {
-            let (best_down, best_up, best_if) = self.net_sampler.sample();
+            let (best_down, best_up, best_if, best_speed, best_type) = self.net_sampler.sample();
             // Keep the last name while idle, so the label does not flicker.
             if let Some(name) = best_if {
                 if self.last_sys_view.net_if != name {
                     self.last_sys_view.net_if = name;
                 }
+                self.last_sys_view.net_link_bps = best_speed;
+                self.last_sys_view.net_if_type = best_type;
             }
 
             self.last_sys_view.cpu = util;
@@ -1748,10 +2033,207 @@ impl HardwareSampler {
         self.last_sys_view.web = Arc::new(web_list);
         self.last_sys_view.all_ports = Arc::new(all_ports);
     }
+
+    fn sample_gpu_hover_detail(&mut self) -> HoverDetailData {
+        if self.hover_gpu_pdh.is_none() {
+            let mut q: isize = 0;
+            let mut c: isize = 0;
+            unsafe {
+                if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) == 0 {
+                    if PdhAddEnglishCounterW(
+                        q,
+                        w!("\\GPU Engine(*)\\Utilization Percentage"),
+                        0,
+                        &mut c,
+                    ) == 0
+                    {
+                        let _ = PdhCollectQueryData(q);
+                        self.hover_gpu_pdh = Some((q, c, Vec::new()));
+                    } else {
+                        let _ = PdhCloseQuery(q);
+                    }
+                }
+            }
+        }
+        let items = if let Some((q, c, ref mut buf)) = self.hover_gpu_pdh {
+            unsafe {
+                if PdhCollectQueryData(q) == 0 {
+                    read_pdh_double_array(c, buf)
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let by_pid = parse_pdh_gpu_engine_per_pid(&items);
+        let mut by_app: HashMap<String, (usize, u32, f64, &'static str, f64)> = HashMap::new();
+        for (pid, (pct, eng)) in by_pid {
+            if pid == 0 || pct < 0.05 {
+                continue;
+            }
+            let app_raw = self
+                .pid_to_meta
+                .get(&pid)
+                .map(|(n, _)| n.clone())
+                .or_else(|| query_process_image_basename(pid))
+                .unwrap_or_else(|| format!("PID {pid}"));
+            let e = by_app
+                .entry(app_raw)
+                .or_insert((0, pid, 0.0, eng, 0.0));
+            e.0 += 1;
+            e.2 += pct;
+            if pct > e.4 {
+                e.1 = pid;
+                e.3 = eng;
+                e.4 = pct;
+            }
+        }
+        let grouped: Vec<GroupedAppItem> = by_app
+            .into_iter()
+            .map(|(n, (cnt, rep_pid, pct, eng, _))| GroupedAppItem {
+                name: friendly_process_title(&n),
+                count: cnt,
+                rep_pid,
+                primary_val: (pct.clamp(0.0, 100.0) * 10.0).round() / 10.0,
+                secondary_val: 0.0,
+                tag: Some(eng.to_string()),
+            })
+            .collect();
+        let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+        HoverDetailData {
+            kind: HoverKind::Gpu,
+            rows: top
+                .into_iter()
+                .map(|g| HoverProcessRow {
+                    exe_path: resolve_process_exe_path(g.rep_pid),
+                    name: g.name,
+                    count: g.count,
+                    primary_val: g.primary_val,
+                    secondary_val: 0.0,
+                    tag: g.tag,
+                })
+                .collect(),
+            rest_count: rc,
+            rest_primary: (rp * 10.0).round() / 10.0,
+            rest_secondary: rs,
+            net_etw_active: self.net_etw.is_some(),
+        }
+    }
+
+    fn sample_net_hover_detail(&self) -> HoverDetailData {
+        if self.net_etw.is_some() {
+            let mut by_app: HashMap<String, (usize, u32, f64, f64)> = HashMap::new();
+            for (&pid, &(down, up)) in &self.last_etw_rates {
+                if down < 1.0 && up < 1.0 {
+                    continue;
+                }
+                let app_raw = self
+                    .pid_to_meta
+                    .get(&pid)
+                    .map(|(n, _)| n.clone())
+                    .or_else(|| query_process_image_basename(pid))
+                    .unwrap_or_else(|| format!("PID {pid}"));
+                let e = by_app.entry(app_raw).or_insert((0, pid, 0.0, 0.0));
+                e.0 += 1;
+                if down + up > e.2 + e.3 {
+                    e.1 = pid;
+                }
+                e.2 += down;
+                e.3 += up;
+            }
+            let grouped: Vec<GroupedAppItem> = by_app
+                .into_iter()
+                .map(|(n, (cnt, rep_pid, down, up))| GroupedAppItem {
+                    name: friendly_process_title(&n),
+                    count: cnt,
+                    rep_pid,
+                    primary_val: down,
+                    secondary_val: up,
+                    tag: None,
+                })
+                .collect();
+            let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+            return HoverDetailData {
+                kind: HoverKind::Net,
+                rows: top
+                    .into_iter()
+                    .map(|g| HoverProcessRow {
+                        exe_path: resolve_process_exe_path(g.rep_pid),
+                        name: g.name,
+                        count: g.count,
+                        primary_val: g.primary_val,
+                        secondary_val: g.secondary_val,
+                        tag: None,
+                    })
+                    .collect(),
+                rest_count: rc,
+                rest_primary: rp,
+                rest_secondary: rs,
+                net_etw_active: true,
+            };
+        }
+
+        // Zero-Admin honest fallback: active TCP/UDP connections grouped per app.
+        let conns_by_pid = enumerate_active_connections_per_pid();
+        let mut by_app: HashMap<String, (usize, u32, usize)> = HashMap::new();
+        for (pid, cnt) in conns_by_pid {
+            if pid <= 4 || cnt == 0 {
+                continue;
+            }
+            let app_raw = self
+                .pid_to_meta
+                .get(&pid)
+                .map(|(n, _)| n.clone())
+                .or_else(|| query_process_image_basename(pid))
+                .unwrap_or_else(|| format!("PID {pid}"));
+            let e = by_app.entry(app_raw).or_insert((0, pid, 0));
+            e.0 += 1;
+            e.2 += cnt;
+            if cnt > 0 && e.1 == 0 {
+                e.1 = pid;
+            }
+        }
+        let grouped: Vec<GroupedAppItem> = by_app
+            .into_iter()
+            .map(|(n, (proc_cnt, rep_pid, sock_cnt))| GroupedAppItem {
+                name: friendly_process_title(&n),
+                count: proc_cnt,
+                rep_pid,
+                primary_val: sock_cnt as f64,
+                secondary_val: 0.0,
+                tag: None,
+            })
+            .collect();
+        let (top, rc, rp, _) = split_top_and_rest(grouped, 5);
+        HoverDetailData {
+            kind: HoverKind::Net,
+            rows: top
+                .into_iter()
+                .map(|g| HoverProcessRow {
+                    exe_path: resolve_process_exe_path(g.rep_pid),
+                    name: g.name,
+                    count: g.count,
+                    primary_val: g.primary_val,
+                    secondary_val: 0.0,
+                    tag: None,
+                })
+                .collect(),
+            rest_count: rc,
+            rest_primary: rp,
+            rest_secondary: 0.0,
+            net_etw_active: false,
+        }
+    }
 }
 
 impl Drop for HardwareSampler {
     fn drop(&mut self) {
+        if let Some((q, _, _)) = self.hover_gpu_pdh.take() {
+            unsafe {
+                let _ = PdhCloseQuery(q);
+            }
+        }
         if self.pdh_query != 0 {
             unsafe {
                 let _ = PdhCloseQuery(self.pdh_query);
@@ -2540,6 +3022,246 @@ fn collect_listening_tcp6(out: &mut Vec<(IpAddr, u16, u32)>) {
     }
 }
 
+/// Reads CPU model name and base clock MHz from Windows Registry (1 zero-admin call at startup).
+fn read_cpu_registry_info() -> (String, u32) {
+    let mut name_buf = [0u16; 128];
+    let mut name_bytes = (name_buf.len() * 2) as u32;
+    let name_ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+            w!("ProcessorNameString"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(name_buf.as_mut_ptr().cast()),
+            Some(&mut name_bytes),
+        )
+    };
+    let name = if name_ok.is_ok() {
+        wide_buf_to_string(&name_buf)
+    } else {
+        String::new()
+    };
+
+    let mut mhz: u32 = 0;
+    let mut mhz_bytes = std::mem::size_of::<u32>() as u32;
+    let mhz_ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+            w!("~MHz"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut mhz as *mut u32).cast()),
+            Some(&mut mhz_bytes),
+        )
+    };
+    (name, if mhz_ok.is_ok() { mhz } else { 0 })
+}
+
+/// Single-syscall `GetPerformanceInfo` returning `(total_phys, used_phys, avail_phys, commit_bytes)`.
+fn query_memory_perf_info() -> Option<(u64, u64, u64, u64)> {
+    let mut pi = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetPerformanceInfo(&mut pi, pi.cb).ok()? };
+    let ps = pi.PageSize as u64;
+    if ps == 0 || pi.PhysicalTotal == 0 {
+        return None;
+    }
+    let total = (pi.PhysicalTotal as u64).saturating_mul(ps);
+    let avail = (pi.PhysicalAvailable as u64).saturating_mul(ps);
+    let used = total.saturating_sub(avail);
+    let commit = (pi.CommitTotal as u64).saturating_mul(ps);
+    Some((total, used, avail, commit))
+}
+
+/// Parses PDH `\GPU Engine(*)\Utilization Percentage` instances into per-PID `(total_pct, dominant_engine)`.
+pub(crate) fn parse_pdh_gpu_engine_per_pid(
+    items: &[(String, f64)],
+) -> HashMap<u32, (f64, &'static str)> {
+    let mut out: HashMap<u32, (f64, &'static str, f64)> = HashMap::new();
+    for (name, val) in items {
+        if !val.is_finite() || *val <= 0.01 {
+            continue;
+        }
+        let bytes = name.as_bytes();
+        let Some(p_pos) = find_ascii_ci(bytes, b"pid_") else {
+            continue;
+        };
+        let tail = &name[p_pos + 4..];
+        let pid_end = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let Ok(pid) = tail[..pid_end].parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let eng_label: &'static str = if let Some(e_pos) = find_ascii_ci(bytes, b"engtype_") {
+            let et = &name[e_pos + 8..];
+            let el = et.to_ascii_lowercase();
+            if el.starts_with("videodecode") || el.starts_with("video decode") {
+                "Video Decode"
+            } else if el.starts_with("videoencode") || el.starts_with("video encode") {
+                "Video Encode"
+            } else if el.starts_with("videoprocessing") || el.starts_with("video processing") {
+                "Video Proc"
+            } else if el.starts_with("compute") {
+                "Compute"
+            } else if el.starts_with("copy") {
+                "Copy"
+            } else {
+                "3D"
+            }
+        } else {
+            "3D"
+        };
+        let entry = out.entry(pid).or_insert((0.0, eng_label, 0.0));
+        entry.0 = (entry.0 + *val).clamp(0.0, 100.0);
+        if *val > entry.2 {
+            entry.1 = eng_label;
+            entry.2 = *val;
+        }
+    }
+    out.into_iter().map(|(pid, (pct, eng, _))| (pid, (pct, eng))).collect()
+}
+
+/// Counts active established TCP + UDP sockets per PID (Zero-Admin fallback for Net hover card).
+/// Enforces a 16 MiB allocation ceiling and 3-attempt retry loop on `ERROR_INSUFFICIENT_BUFFER`.
+fn enumerate_active_connections_per_pid() -> HashMap<u32, usize> {
+    const MAX_TABLE_WORDS: usize = 4 * 1024 * 1024; // 16 MiB cap
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for af in [AF_INET.0 as u32, AF_INET6.0 as u32] {
+        let mut size: u32 = 0;
+        let init = unsafe {
+            GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        };
+        if size > 0 && (init == 0 || init == ERROR_INSUFFICIENT_BUFFER.0) {
+            let init_words = (size as usize).div_ceil(4).saturating_add(32);
+            if init_words <= MAX_TABLE_WORDS {
+                let mut buf = vec![0u32; init_words];
+                for _ in 0..3 {
+                    let mut cap = u32::try_from(buf.len().saturating_mul(4)).unwrap_or(u32::MAX);
+                    let ret = unsafe {
+                        GetExtendedTcpTable(
+                            Some(buf.as_mut_ptr().cast()),
+                            &mut cap,
+                            false,
+                            af,
+                            TCP_TABLE_OWNER_PID_CONNECTIONS,
+                            0,
+                        )
+                    };
+                    if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                        let need = (cap as usize).div_ceil(4).saturating_add(64);
+                        if need <= buf.len() || need > MAX_TABLE_WORDS {
+                            break;
+                        }
+                        buf.resize(need, 0);
+                        continue;
+                    }
+                    if ret == 0 {
+                        let base = buf.as_ptr() as *const u8;
+                        let byte_len = buf.len() * 4;
+                        if af == AF_INET.0 as u32 {
+                            let hdr = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                            let rsz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                            let cnt = (buf[0] as usize).min(byte_len.saturating_sub(hdr) / rsz.max(1));
+                            for i in 0..cnt {
+                                let row = unsafe { base.add(hdr + i * rsz).cast::<MIB_TCPROW_OWNER_PID>().read_unaligned() };
+                                if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32 && row.dwOwningPid > 4 {
+                                    *counts.entry(row.dwOwningPid).or_insert(0) += 1;
+                                }
+                            }
+                        } else {
+                            let hdr = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                            let rsz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                            let cnt = (buf[0] as usize).min(byte_len.saturating_sub(hdr) / rsz.max(1));
+                            for i in 0..cnt {
+                                let row = unsafe { base.add(hdr + i * rsz).cast::<MIB_TCP6ROW_OWNER_PID>().read_unaligned() };
+                                if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32 && row.dwOwningPid > 4 {
+                                    *counts.entry(row.dwOwningPid).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        let mut usize_b: u32 = 0;
+        let uinit = unsafe {
+            GetExtendedUdpTable(None, &mut usize_b, false, af, UDP_TABLE_OWNER_PID, 0)
+        };
+        if usize_b > 0 && (uinit == 0 || uinit == ERROR_INSUFFICIENT_BUFFER.0) {
+            let init_words = (usize_b as usize).div_ceil(4).saturating_add(32);
+            if init_words <= MAX_TABLE_WORDS {
+                let mut ubuf = vec![0u32; init_words];
+                for _ in 0..3 {
+                    let mut ucap = u32::try_from(ubuf.len().saturating_mul(4)).unwrap_or(u32::MAX);
+                    let ret = unsafe {
+                        GetExtendedUdpTable(
+                            Some(ubuf.as_mut_ptr().cast()),
+                            &mut ucap,
+                            false,
+                            af,
+                            UDP_TABLE_OWNER_PID,
+                            0,
+                        )
+                    };
+                    if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                        let need = (ucap as usize).div_ceil(4).saturating_add(64);
+                        if need <= ubuf.len() || need > MAX_TABLE_WORDS {
+                            break;
+                        }
+                        ubuf.resize(need, 0);
+                        continue;
+                    }
+                    if ret == 0 {
+                        let base = ubuf.as_ptr() as *const u8;
+                        let byte_len = ubuf.len() * 4;
+                        if af == AF_INET.0 as u32 {
+                            let hdr = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+                            let rsz = std::mem::size_of::<windows::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID>();
+                            let cnt = (ubuf[0] as usize).min(byte_len.saturating_sub(hdr) / rsz.max(1));
+                            for i in 0..cnt {
+                                let row = unsafe {
+                                    base.add(hdr + i * rsz)
+                                        .cast::<windows::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID>()
+                                        .read_unaligned()
+                                };
+                                if row.dwOwningPid > 4 {
+                                    *counts.entry(row.dwOwningPid).or_insert(0) += 1;
+                                }
+                            }
+                        } else {
+                            let hdr = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+                            let rsz = std::mem::size_of::<windows::Win32::NetworkManagement::IpHelper::MIB_UDP6ROW_OWNER_PID>();
+                            let cnt = (ubuf[0] as usize).min(byte_len.saturating_sub(hdr) / rsz.max(1));
+                            for i in 0..cnt {
+                                let row = unsafe {
+                                    base.add(hdr + i * rsz)
+                                        .cast::<windows::Win32::NetworkManagement::IpHelper::MIB_UDP6ROW_OWNER_PID>()
+                                        .read_unaligned()
+                                };
+                                if row.dwOwningPid > 4 {
+                                    *counts.entry(row.dwOwningPid).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    counts
+}
+
 /// ASCII case-insensitive byte substring search (never allocates, never panics on UTF-8).
 pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
@@ -2961,6 +3683,7 @@ mod tests {
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
                 mode_estimated: false,
+                hover_kind: 0,
             },
         );
         assert!(raw.util.is_finite() && (0.0..=100.0).contains(&raw.util));
@@ -2997,6 +3720,7 @@ mod tests {
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
                 mode_estimated: false,
+                hover_kind: 0,
             },
         );
         let _ = sampler.sample(
@@ -3009,6 +3733,7 @@ mod tests {
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
                 mode_estimated: false,
+                hover_kind: 0,
             },
         );
         std::thread::sleep(Duration::from_millis(80));
@@ -3221,6 +3946,7 @@ mod tests {
             is_filter: false,
             connector_present: true,
             has_mac: true,
+            transmit_link_speed: 1_200_000_000,
             in_octets: 10_000_000,
             out_octets: 2_000_000,
         };
@@ -3234,6 +3960,7 @@ mod tests {
             is_filter: false,
             connector_present: false,
             has_mac: false,
+            transmit_link_speed: 0,
             in_octets: 9_800_000,
             out_octets: 1_900_000,
         };
@@ -3247,6 +3974,7 @@ mod tests {
             is_filter: false,
             connector_present: false,
             has_mac: false,
+            transmit_link_speed: 0,
             in_octets: 500_000,
             out_octets: 500_000,
         };
@@ -3293,6 +4021,7 @@ mod tests {
             is_filter: false,
             connector_present: true,
             has_mac: true,
+            transmit_link_speed: 425_000_000,
             in_octets: 1_000_000,
             out_octets: 200_000,
         };
@@ -3325,5 +4054,23 @@ mod tests {
         st.reset_for_wake();
         assert!(!st.is_backing_off());
         assert!(st.should_probe(t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn parse_pdh_gpu_engine_per_pid_picks_dominant_engine() {
+        let items = vec![
+            ("pid_1234_luid_0x0_phys_0_eng_0_engtype_3D".into(), 2.4),
+            ("pid_1234_luid_0x0_phys_0_eng_1_engtype_VideoDecode".into(), 6.8),
+            ("pid_5678_luid_0x0_phys_0_eng_0_engtype_Copy".into(), 1.2),
+            ("pid_0_luid_0x0_phys_0_eng_0_engtype_3D".into(), 9.0),
+        ];
+        let map = parse_pdh_gpu_engine_per_pid(&items);
+        assert!(!map.contains_key(&0));
+        let (p1, e1) = map.get(&1234).copied().unwrap();
+        assert!((p1 - 9.2).abs() < 0.01);
+        assert_eq!(e1, "Video Decode");
+        let (p2, e2) = map.get(&5678).copied().unwrap();
+        assert!((p2 - 1.2).abs() < 0.01);
+        assert_eq!(e2, "Copy");
     }
 }

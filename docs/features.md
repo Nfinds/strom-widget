@@ -4,8 +4,10 @@
 
 <p align="center"><img src="img/compact-strip.png" width="496" alt="The collapsed strip in the taskbar: watts, session cost and time, CPU, RAM and network"></p>
 
-The collapsed strip docks into the Windows taskbar (primary or secondary screen) or a screen
-corner, rendering tabular monospace numerals tailored to your active skin:
+The collapsed strip docks into the Windows taskbar (primary or secondary screen) as a native
+Win32 Software-Direct2D / DirectWrite pill strip (`0` GPU wakeups while collapsed, live Windows 11
+Dark/Light taskbar sync, and 3 one-click strip presets), or floats in a screen corner with tabular
+monospace numerals:
 
 - **Obsidian Instrument & EU Energy Label:** Blitz-Monolith mark, live watts, stacked session cost
   and running time, optional stacked CPU & RAM mini-bars, and chevron.
@@ -13,6 +15,10 @@ corner, rendering tabular monospace numerals tailored to your active skin:
   red), live watts, and running `ct/h`.
 - **Ultrawide Cockpit:** wider instrument pill with a live filled 24-sample mini-sparkline, live
   watts, running `ct/h` & session cost, and live download rate / CPU %.
+- **5 live hover popover cards:** Hovering **Power**, **CPU**, **RAM**, **GPU**, or **Network**
+  opens a native Direct2D popover card with a 48-second sparkline, top-5 grouped apps with real
+  icons, per-PID GPU engine tags (`3D`, `Video Decode`, `Copy`), clickable footer jumps, and lazy
+  surface release when closed.
 
 Click the strip to open the panel; drag it sideways along the taskbar to reposition it.
 
@@ -74,13 +80,15 @@ comparisons.
 
 <img align="right" src="img/network.png" width="300" alt="Network tab: download and upload now, data volume per day, records">
 
-Live download and upload speeds with an interactive 15-minute sparkline (hover crosshair for exact
-timestamp and Down/Up rates, clean gap breaks across pauses `> 10 s`), daily volume bars over a
-week or month using clean base-2 binary axes (`8.0 MB/s`, `10.0 GB`), period records (fastest
-download and busiest day), and active network adapter name.
+Live download and upload speeds (anti-VPN `GetIfTable2` aggregation) with an interactive
+15-minute sparkline (hover crosshair for exact timestamp and Down/Up rates, clean gap breaks
+across pauses `> 10 s`), daily volume bars over a week or month using clean base-2 binary axes
+(`8.0 MB/s`, `10.0 GB`), period records (fastest download and busiest day), and active network
+adapter name.
 
-Per-program network accounting would require admin kernel tracing, so the widget deliberately runs
-without it.
+In Zero-Admin mode, the Network hover card displays active connection counts per app without
+kernel tracing. Enabling the optional 1-click **Admin Mode** in Settings unlocks real-time ETW
+per-app `MB/s` and system-process icons.
 
 <br clear="right">
 
@@ -155,6 +163,10 @@ Configure your setup directly in the Settings tab:
   - Existing `settings.json` files migrate automatically (`"brand"` → `"instrument"`,
     `"brand_light"` → `"instrument_light"`, `"label"` → `"label"`, and retired legacy skins fall
     back cleanly to `"instrument"`).
+- **Strip presets & optional Admin Mode:** 3 one-click taskbar strip presets and an optional
+  1-click **Admin Mode** toggle backed by Windows Task Scheduler (`\Strom-Widget\Elevated`, no
+  permanent service, no kernel driver) for real-time ETW per-app network `MB/s` and system-process
+  icons. External URLs and folders continue to launch unelevated at Medium IL.
 - **Placement & behavior:** main or secondary taskbar (with drag or 10 px offset controls), desktop
   corners (`tr`, `tc`, `br`), compact `XS`/`M` size, collapsed opacity, English/German, Euro/USD,
   DPMS monitor standby, OAuth-safe auto-probe toggle (default OFF), always on top, and per-user
