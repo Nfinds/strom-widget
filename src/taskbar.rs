@@ -1231,6 +1231,7 @@ mod tests {
             sparkline: true,
             cost: true,
             cpu_ram: true,
+            gpu: true,
             net: true,
         };
         let strip_cw = crate::theme::strip_window_width("cockpit", false, all_mods);

@@ -263,6 +263,7 @@ pub(crate) fn demo_settings() -> Settings {
         strip_sys: true,
         strip_cost: true,
         strip_cpu_ram: true,
+        strip_gpu: true,
         strip_net: true,
         strip_sparkline: false,
         monthly_budget: 45.0,
@@ -424,18 +425,21 @@ impl StromWidgetApp {
             "strip-rail" => {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = false;
+                self.settings.strip_gpu = false;
                 self.settings.strip_net = false;
                 self.settings.strip_sparkline = false;
             }
             "strip-cockpit" => {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = true;
+                self.settings.strip_gpu = true;
                 self.settings.strip_net = true;
                 self.settings.strip_sparkline = true;
             }
             _ => {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = true;
+                self.settings.strip_gpu = true;
                 self.settings.strip_net = true;
                 self.settings.strip_sparkline = false;
             }
@@ -549,6 +553,94 @@ impl StromWidgetApp {
         }
 
         if self.self_test_step as usize >= SHOTS.len() {
+            // Also render authentic Direct2D/DirectWrite native Win32 pill-strip PNGs.
+            let pill_specs: [(&str, bool, crate::theme::StripModules, [u8; 3]); 4] = [
+                (
+                    "strip-pills-dark",
+                    false,
+                    crate::theme::StripModules {
+                        sparkline: false,
+                        cost: true,
+                        cpu_ram: true,
+                        gpu: true,
+                        net: true,
+                    },
+                    [28, 34, 46],
+                ),
+                (
+                    "strip-pills-light",
+                    true,
+                    crate::theme::StripModules {
+                        sparkline: false,
+                        cost: true,
+                        cpu_ram: true,
+                        gpu: true,
+                        net: true,
+                    },
+                    [236, 239, 244],
+                ),
+                (
+                    "strip-pills-minimal",
+                    false,
+                    crate::theme::StripModules {
+                        sparkline: false,
+                        cost: true,
+                        cpu_ram: false,
+                        gpu: false,
+                        net: false,
+                    },
+                    [28, 34, 46],
+                ),
+                (
+                    "strip-pills-sparkline",
+                    false,
+                    crate::theme::StripModules {
+                        sparkline: true,
+                        cost: true,
+                        cpu_ram: true,
+                        gpu: true,
+                        net: true,
+                    },
+                    [28, 34, 46],
+                ),
+            ];
+            for (name, is_light, modules, backdrop) in pill_specs {
+                let snap = crate::strip_layout::StripSnapshot {
+                    watts: 257.0,
+                    has_real_reading: true,
+                    ct_per_h: 9.0,
+                    eu_class: crate::power::class_of(257.0),
+                    alert: false,
+                    on_battery: false,
+                    battery_pct: None,
+                    cpu_pct: 29.0,
+                    ram_pct: 62.0,
+                    gpu_pct: Some(28.0),
+                    down_bps: 185.0 * 1024.0,
+                    up_bps: 5.2 * 1_048_576.0,
+                    spark_samples: vec![
+                        145.0, 152.0, 160.0, 178.0, 195.0, 212.0, 240.0, 257.0, 236.0, 224.0,
+                        238.0, 252.0,
+                    ],
+                    modules,
+                    light_taskbar: is_light,
+                    lang_en: crate::i18n::is_en(),
+                    usd: crate::i18n::is_usd(),
+                };
+                let p = Path::new(&out_dir).join(format!("{name}.png"));
+                if let Err(e) =
+                    crate::strip_render::render_strip_to_png(&snap, 2.0, 48.0, backdrop, &p)
+                {
+                    eprintln!("Self-test D2D render failed for {name}.png: {e}");
+                    cleanup_isolated_appdata(&self.self_test_isolated_appdata);
+                    std::process::exit(1);
+                }
+                if let Err(reason) = validate_saved_png(&p, 160, 64, Some(true)) {
+                    eprintln!("Self-test D2D validation failed for {name}.png: {reason}");
+                    cleanup_isolated_appdata(&self.self_test_isolated_appdata);
+                    std::process::exit(1);
+                }
+            }
             cleanup_isolated_appdata(&self.self_test_isolated_appdata);
             std::process::exit(0);
         }
@@ -667,6 +759,10 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
     use sensors::{ListeningPortEntry, RamGroup, WebServiceInfo};
     v.cpu = 18.0;
     v.ram = 48.0;
+    v.gpu = Some(28.0);
+    v.gpu_w = Some(35.0);
+    v.gpu_temp = Some(41.0);
+    v.gpu_name = "RTX 4070 Ti SUPER".to_string();
     v.down = 1_450_000.0;
     v.up = 122_880.0;
     v.net_if = "Ethernet".to_string();

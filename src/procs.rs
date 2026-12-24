@@ -238,8 +238,14 @@ mod tests {
         assert!(own.name.to_lowercase().ends_with(".exe"), "name: {}", own.name);
         assert!(own.create_time > 0, "create_time: {}", own.create_time);
         assert!(own.mem > 1024 * 1024, "working set: {}", own.mem);
-        // 300 ms busy on one core is close to 100 % of a core; allow for scheduling noise.
-        assert!(own.cpu > 30.0 && own.cpu < 400.0, "cpu: {}", own.cpu);
+        // 300 ms busy on one core is >= 30 % of a core; sibling parallel tests in the same
+        // test binary can push total process CPU up to all logical cores.
+        let max_cpu = (std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(16) as f64)
+            * 100.0
+            + 100.0;
+        assert!(own.cpu > 30.0 && own.cpu <= max_cpu, "cpu: {}", own.cpu);
         assert!(list.len() > 20);
     }
 

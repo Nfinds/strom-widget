@@ -12,7 +12,7 @@
 use crate::format::{fmt_euro, fmt_money_ct, fmt_rate};
 use crate::theme::{
     draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, number_color,
-    skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_SM, TYPE_XL, TYPE_XS,
+    skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::{taskbar, StromWidgetApp};
 use eframe::egui::{
@@ -274,53 +274,71 @@ impl StromWidgetApp {
             x += col_w;
         }
 
-        // 4. OPTIONAL CPU & RAM BLOCK: stacked tabular CPU % (top) & RAM % (bottom).
-        if mods.cpu_ram && x + 44.0 < content_right {
+        // 4. OPTIONAL CPU / RAM / GPU BLOCK: stacked tabular CPU % (top) & RAM % (bottom), plus GPU when enabled.
+        if (mods.cpu_ram || mods.gpu) && x + 44.0 < content_right {
             draw_divider(&painter, &mut x);
             let col_w = if size_m { 52.0 } else { 46.0 };
-            let cpu_col = strip_load_color(self.sys_view.cpu, pal);
-            let ram_col = strip_load_color(self.sys_view.ram, pal);
+            if mods.cpu_ram {
+                let cpu_col = strip_load_color(self.sys_view.cpu, pal);
+                let ram_col = strip_load_color(self.sys_view.ram, pal);
 
-            let cpu_lbl =
-                painter.layout_no_wrap("CPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
-            let cpu_val = painter.layout_no_wrap(
-                format!("{:.0}%", self.sys_view.cpu),
-                FontId::monospace(stack_font),
-                cpu_col,
-            );
-            let ram_lbl =
-                painter.layout_no_wrap("RAM".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
-            let ram_val = painter.layout_no_wrap(
-                format!("{:.0}%", self.sys_view.ram),
-                FontId::monospace(stack_font),
-                ram_col,
-            );
+                let cpu_lbl =
+                    painter.layout_no_wrap("CPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                let cpu_val = painter.layout_no_wrap(
+                    format!("{:.0}%", self.sys_view.cpu),
+                    FontId::monospace(stack_font),
+                    cpu_col,
+                );
+                let ram_lbl =
+                    painter.layout_no_wrap("RAM".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                let ram_val = painter.layout_no_wrap(
+                    format!("{:.0}%", self.sys_view.ram),
+                    FontId::monospace(stack_font),
+                    ram_col,
+                );
 
-            let needed_w = (cpu_lbl.size().x + 4.0 + cpu_val.size().x)
-                .max(ram_lbl.size().x + 4.0 + ram_val.size().x)
-                .max(col_w);
+                let needed_w = (cpu_lbl.size().x + 4.0 + cpu_val.size().x)
+                    .max(ram_lbl.size().x + 4.0 + ram_val.size().x)
+                    .max(col_w);
 
-            painter.galley(
-                Pos2::new(x, row1_y - cpu_lbl.size().y * 0.5),
-                cpu_lbl,
-                pal.ink_muted,
-            );
-            painter.galley(
-                Pos2::new(x + needed_w - cpu_val.size().x, row1_y - cpu_val.size().y * 0.5),
-                cpu_val,
-                cpu_col,
-            );
-            painter.galley(
-                Pos2::new(x, row2_y - ram_lbl.size().y * 0.5),
-                ram_lbl,
-                pal.ink_muted,
-            );
-            painter.galley(
-                Pos2::new(x + needed_w - ram_val.size().x, row2_y - ram_val.size().y * 0.5),
-                ram_val,
-                ram_col,
-            );
-            x += needed_w;
+                painter.galley(
+                    Pos2::new(x, row1_y - cpu_lbl.size().y * 0.5),
+                    cpu_lbl,
+                    pal.ink_muted,
+                );
+                painter.galley(
+                    Pos2::new(x + needed_w - cpu_val.size().x, row1_y - cpu_val.size().y * 0.5),
+                    cpu_val,
+                    cpu_col,
+                );
+                painter.galley(
+                    Pos2::new(x, row2_y - ram_lbl.size().y * 0.5),
+                    ram_lbl,
+                    pal.ink_muted,
+                );
+                painter.galley(
+                    Pos2::new(x + needed_w - ram_val.size().x, row2_y - ram_val.size().y * 0.5),
+                    ram_val,
+                    ram_col,
+                );
+                x += needed_w;
+            }
+            if mods.gpu && self.sys_view.gpu.is_some() && x + 40.0 < content_right {
+                if mods.cpu_ram {
+                    draw_divider(&painter, &mut x);
+                }
+                let gpu_pct = self.sys_view.gpu.unwrap_or(0.0);
+                let gpu_col = strip_load_color(gpu_pct, pal);
+                let gl = painter.layout_no_wrap("GPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                let gv = painter.layout_no_wrap(
+                    format!("{:.0}", gpu_pct.clamp(0.0, 100.0)),
+                    FontId::monospace(if size_m { TYPE_SM } else { TYPE_MD }),
+                    gpu_col,
+                );
+                painter.galley(Pos2::new(x, row1_y - gl.size().y * 0.5), gl, pal.ink_muted);
+                painter.galley(Pos2::new(x, row2_y - gv.size().y * 0.5), gv, gpu_col);
+                x += 36.0;
+            }
         }
 
         // 5. OPTIONAL NETWORK BLOCK: semantic arrows (↓ emerald, ↑ soft indigo) + calm neutral values
