@@ -117,6 +117,52 @@ pub(crate) fn fmt_rate(b: f64) -> String {
     }
 }
 
+/// Ultra-compact taskbar rate split into `(number, unit)` for calm mixed-weight typography:
+/// `0 K`, `185 K`, `5,2 M`, `42 M`, `1,4 G`.
+pub(crate) fn fmt_rate_brief(bytes_per_s: f64) -> (String, &'static str) {
+    let b = if bytes_per_s.is_finite() && bytes_per_s >= 0.0 {
+        bytes_per_s
+    } else {
+        0.0
+    };
+    let dec = crate::i18n::dec();
+    if b < 512.0 {
+        ("0".to_string(), "K")
+    } else if b < 1_048_576.0 {
+        (format!("{:.0}", (b / 1024.0).max(1.0)), "K")
+    } else if b < 10_485_760.0 {
+        (format!("{:.1}", b / 1_048_576.0).replace('.', dec), "M")
+    } else if b < 1_073_741_824.0 {
+        (format!("{:.0}", b / 1_048_576.0), "M")
+    } else {
+        (format!("{:.1}", b / 1_073_741_824.0).replace('.', dec), "G")
+    }
+}
+
+/// Bare rounded integer percentage (`0..=100`) without trailing `%` symbol for quiet capsule strips.
+pub(crate) fn fmt_pct_bare(pct: f64) -> String {
+    let v = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{:.0}", v)
+}
+
+/// Compact cost-per-hour split into `(value, unit)` so the number stands crisp and unit stays muted.
+pub(crate) fn fmt_ct_h_brief(ct_h: f64) -> (String, &'static str) {
+    let v = if ct_h.is_finite() { ct_h.max(0.0) } else { 0.0 };
+    let dec = crate::i18n::dec();
+    let usd = i18n::is_usd();
+    if v >= 100.0 {
+        let num = format!("{:.2}", v / 100.0).replace('.', dec);
+        (num, if usd { "$/h" } else { "\u{20ac}/h" })
+    } else {
+        let num = format!("{:.1}", v).replace('.', dec);
+        (num, if usd { "\u{00a2}/h" } else { "ct/h" })
+    }
+}
+
 /// Locale-aware short calendar date: "08.12." in German, "Dec 08" in English.
 pub(crate) fn fmt_short_date(d: chrono::NaiveDate) -> String {
     use chrono::Datelike;
@@ -225,5 +271,41 @@ mod tests {
         assert_eq!(fmt_rate(8.0 * mib), "8.0 MB/s");
 
         i18n::set_en(prev_en);
+    }
+
+    #[test]
+    fn compact_taskbar_formatters_handle_boundaries_and_locales() {
+        let _lock = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+        let prev_usd = i18n::is_usd();
+
+        i18n::set_en(false);
+        i18n::set_usd(false);
+        assert_eq!(fmt_rate_brief(0.0), ("0".into(), "K"));
+        assert_eq!(fmt_rate_brief(511.0), ("0".into(), "K"));
+        assert_eq!(fmt_rate_brief(512.0), ("1".into(), "K"));
+        assert_eq!(fmt_rate_brief(185.0 * 1024.0), ("185".into(), "K"));
+        assert_eq!(fmt_rate_brief(5.2 * 1_048_576.0), ("5,2".into(), "M"));
+        assert_eq!(fmt_rate_brief(42.3 * 1_048_576.0), ("42".into(), "M"));
+        assert_eq!(fmt_rate_brief(1.4 * 1_073_741_824.0), ("1,4".into(), "G"));
+        assert_eq!(fmt_rate_brief(f64::NAN), ("0".into(), "K"));
+        assert_eq!(fmt_rate_brief(-500.0), ("0".into(), "K"));
+
+        assert_eq!(fmt_pct_bare(-5.0), "0");
+        assert_eq!(fmt_pct_bare(28.6), "29");
+        assert_eq!(fmt_pct_bare(140.0), "100");
+        assert_eq!(fmt_pct_bare(f64::NAN), "0");
+
+        assert_eq!(fmt_ct_h_brief(9.0), ("9,0".into(), "ct/h"));
+        assert_eq!(fmt_ct_h_brief(125.0), ("1,25".into(), "\u{20ac}/h"));
+
+        i18n::set_en(true);
+        i18n::set_usd(true);
+        assert_eq!(fmt_rate_brief(5.2 * 1_048_576.0), ("5.2".into(), "M"));
+        assert_eq!(fmt_ct_h_brief(9.0), ("9.0".into(), "\u{00a2}/h"));
+        assert_eq!(fmt_ct_h_brief(125.0), ("1.25".into(), "$/h"));
+
+        i18n::set_en(prev_en);
+        i18n::set_usd(prev_usd);
     }
 }

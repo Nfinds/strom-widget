@@ -307,6 +307,36 @@ impl StromWidgetApp {
                 });
             });
 
+            // 1-click Taskbar Pill Presets
+            let mut strip_changed = false;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Leisten-Presets", "Strip presets"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let active_preset = self.settings.strip_preset_name();
+                    for (code, lbl) in [
+                        ("minimal", t("Minimal", "Minimal")),
+                        ("compact", t("Kompakt", "Compact")),
+                        ("all", "All-in-One"),
+                    ] {
+                        let on = active_preset == Some(code);
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.apply_strip_preset(code);
+                            strip_changed = true;
+                        }
+                    }
+                });
+            });
+
             // Modular taskbar strip element toggles (watts are always pinned on the far left)
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -324,7 +354,6 @@ impl StromWidgetApp {
                 });
             });
             ui.add_space(3.0);
-            let mut strip_changed = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 if ui
@@ -335,8 +364,8 @@ impl StromWidgetApp {
                     ))
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(t(
-                        "Laufende ct/h und Session-Summe in der Leiste",
-                        "Running ct/h and session total in the strip",
+                        "Laufende ct/h in der Power-Pill",
+                        "Running ct/h inside the Power pill",
                     ))
                     .clicked()
                 {
@@ -357,8 +386,8 @@ impl StromWidgetApp {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if sys_on {
                         t(
-                            "CPU- und RAM-Auslastung in der Leiste",
-                            "CPU and RAM load in the strip",
+                            "CPU- und RAM-Pills in der Leiste",
+                            "CPU and RAM pills in the strip",
                         )
                     } else {
                         t(
@@ -368,6 +397,28 @@ impl StromWidgetApp {
                     });
                 if cpu_ram_resp.clicked() {
                     self.settings.strip_cpu_ram = !self.settings.strip_cpu_ram;
+                    strip_changed = true;
+                }
+
+                let gpu_resp = ui
+                    .add_enabled(
+                        sys_on,
+                        toggle_btn("GPU", sys_on && self.settings.strip_gpu, pal),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if sys_on {
+                        t(
+                            "GPU-Auslastung in der Leiste (NVML / AMD ADL / Intel IGCL / PDH)",
+                            "GPU load pill in the strip (NVML / AMD ADL / Intel IGCL / PDH)",
+                        )
+                    } else {
+                        t(
+                            "Erfordert das System-Addon (unten)",
+                            "Requires the System add-on (below)",
+                        )
+                    });
+                if gpu_resp.clicked() {
+                    self.settings.strip_gpu = !self.settings.strip_gpu;
                     strip_changed = true;
                 }
 
@@ -383,8 +434,8 @@ impl StromWidgetApp {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if sys_on {
                         t(
-                            "Download- und Upload-Rate in der Leiste",
-                            "Download and upload rates in the strip",
+                            "Download- und Upload-Rate (ohne VPN-Doppelz\u{00e4}hlung)",
+                            "Download and upload rates (no VPN double-counting)",
                         )
                     } else {
                         t(
@@ -405,8 +456,8 @@ impl StromWidgetApp {
                     ))
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(t(
-                        "Mini-Verlauf der letzten ~45 s Stromverbrauch (~24 Messwerte)",
-                        "Mini trend curve of the last ~45 s power usage (~24 samples)",
+                        "Mini-Verlauf der letzten ~24 Watt-Messwerte",
+                        "Mini trend curve of the last ~24 watt samples",
                     ))
                     .clicked()
                 {
@@ -414,8 +465,71 @@ impl StromWidgetApp {
                     strip_changed = true;
                 }
             });
+
+            // Taskbar update interval selector (0 GPU wakeups in native Win32 strip!)
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Update-Takt", "Update interval"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let half_lbl = if i18n::is_en() { "0.5 s" } else { "0,5 s" };
+                    for (ms, lbl) in [(5000u64, "5 s"), (2000, "2 s"), (1000, "1 s"), (500, half_lbl)] {
+                        let on = self.settings.strip_interval_ms == ms;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.strip_interval_ms = ms;
+                            strip_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(t(
+                    "Standard 1 s \u{00b7} Software-Direct2D im Taskleisten-Strip (0 GPU-Wakeups)",
+                    "Default 1 s \u{00b7} Software Direct2D taskbar strip (0 GPU wakeups)",
+                ))
+                .font(FontId::proportional(TYPE_XS))
+                .color(pal.ink_faint),
+            );
+
+            // Taskbar pill theme mode (Auto sync with Windows 11 SystemUsesLightTheme)
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Leisten-Farbe", "Strip theme"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (code, lbl) in [
+                        ("light", t("Hell", "Light")),
+                        ("dark", t("Dunkel", "Dark")),
+                        ("auto", "Auto"),
+                    ] {
+                        let on = self.settings.strip_theme_mode == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.strip_theme_mode = code.to_string();
+                            strip_changed = true;
+                        }
+                    }
+                });
+            });
+
             if strip_changed {
-                self.settings.strip_sys = self.settings.strip_cpu_ram || self.settings.strip_net;
+                self.settings.strip_sys =
+                    self.settings.strip_cpu_ram || self.settings.strip_gpu || self.settings.strip_net;
                 self.save_settings_now();
                 self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);

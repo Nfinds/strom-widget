@@ -48,12 +48,21 @@ pub struct Settings {
     /// Show stacked `CPU %` and `RAM %` in the collapsed taskbar strip (requires `sys_addon`).
     #[serde(default = "default_true")]
     pub strip_cpu_ram: bool,
+    /// Show `GPU %` pill in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_gpu: bool,
     /// Show stacked Download (`↓`) and Upload (`↑`) in the collapsed taskbar strip (requires `sys_addon`).
     #[serde(default = "default_true")]
     pub strip_net: bool,
     /// Show optional 45-second mini watt curve next to the wattage in the collapsed taskbar strip.
     #[serde(default)]
     pub strip_sparkline: bool,
+    /// Taskbar strip & telemetry sampling interval in milliseconds (500..=5000, default 1000 ms).
+    #[serde(default = "default_strip_interval_ms")]
+    pub strip_interval_ms: u64,
+    /// Taskbar pill contrast palette mode: `"auto"` (Win11 Registry sync) | `"dark"` | `"light"`.
+    #[serde(default = "default_strip_theme_mode")]
+    pub strip_theme_mode: String,
     /// Monthly budget in euros/dollars; 0 = no budget.
     #[serde(default)]
     pub monthly_budget: f64,
@@ -114,8 +123,16 @@ fn default_psu_rating() -> String {
     "gold".to_string()
 }
 
-/// Version 4 is the Nativ+ 7-skin design system (v2.4).
-pub const DESIGN_V: u32 = 4;
+fn default_strip_interval_ms() -> u64 {
+    1000
+}
+
+fn default_strip_theme_mode() -> String {
+    "auto".to_string()
+}
+
+/// Version 5 is the native Win32 pill strip + Zero-Admin multi-vendor telemetry architecture (v2.5).
+pub const DESIGN_V: u32 = 5;
 
 fn default_currency() -> String {
     crate::i18n::system_default_currency().to_string()
@@ -159,8 +176,11 @@ impl Default for Settings {
             strip_sys: true,
             strip_cost: true,
             strip_cpu_ram: true,
+            strip_gpu: true,
             strip_net: true,
             strip_sparkline: false,
+            strip_interval_ms: default_strip_interval_ms(),
+            strip_theme_mode: default_strip_theme_mode(),
             monthly_budget: 0.0,
             size: "xs".to_string(),
             lang: default_lang(),
@@ -191,13 +211,55 @@ impl Settings {
             sparkline: self.strip_sparkline,
             cost: self.strip_cost,
             cpu_ram: self.sys_addon && self.strip_cpu_ram,
+            gpu: self.sys_addon && self.strip_gpu,
             net: self.sys_addon && self.strip_net,
         }
     }
 
-    /// Whether the collapsed strip needs background CPU/RAM/network telemetry polling.
+    /// Whether the collapsed strip needs background CPU/RAM/GPU/network telemetry polling.
     pub fn strip_shows_sys(&self) -> bool {
-        self.sys_addon && (self.strip_cpu_ram || self.strip_net)
+        self.sys_addon && (self.strip_cpu_ram || self.strip_gpu || self.strip_net)
+    }
+
+    /// Applies one of the 3 named taskbar strip presets (`"all"`, `"compact"`, `"minimal"`).
+    pub fn apply_strip_preset(&mut self, preset: &str) {
+        match preset {
+            "minimal" => {
+                self.strip_cost = true;
+                self.strip_cpu_ram = false;
+                self.strip_gpu = false;
+                self.strip_net = false;
+                self.strip_sparkline = false;
+            }
+            "compact" => {
+                self.strip_cost = true;
+                self.strip_cpu_ram = true;
+                self.strip_gpu = false;
+                self.strip_net = true;
+                self.strip_sparkline = false;
+            }
+            _ => {
+                self.strip_cost = true;
+                self.strip_cpu_ram = true;
+                self.strip_gpu = true;
+                self.strip_net = true;
+                self.strip_sparkline = false;
+            }
+        }
+        self.strip_sys = self.strip_cpu_ram || self.strip_gpu || self.strip_net;
+    }
+
+    /// Returns the matching named preset ID if toggles exactly match one of the presets.
+    pub fn strip_preset_name(&self) -> Option<&'static str> {
+        if self.strip_sparkline || !self.strip_cost {
+            return None;
+        }
+        match (self.strip_cpu_ram, self.strip_gpu, self.strip_net) {
+            (true, true, true) => Some("all"),
+            (true, false, true) => Some("compact"),
+            (false, false, false) => Some("minimal"),
+            _ => None,
+        }
     }
 
     /// Width of the strip docked in the taskbar (points), computed dynamically from active modules.
@@ -302,10 +364,25 @@ impl Settings {
                 if let Some(v) = obj.get("stripNet").and_then(|x| x.as_bool()) {
                     s.strip_net = v;
                 }
+                if let Some(v) = obj.get("stripGpu").and_then(|x| x.as_bool()) {
+                    s.strip_gpu = v;
+                } else if obj.get("stripCpuRam").is_some() || obj.get("stripNet").is_some() {
+                    // Preserve minimal v4 configs where the user turned off both CPU/RAM and Net.
+                    s.strip_gpu = s.strip_cpu_ram || s.strip_net;
+                }
                 if let Some(v) = obj.get("stripSparkline").and_then(|x| x.as_bool()) {
                     s.strip_sparkline = v;
                 }
-                s.strip_sys = s.strip_cpu_ram || s.strip_net;
+                if let Some(v) = obj.get("stripIntervalMs").and_then(|x| x.as_u64()) {
+                    s.strip_interval_ms = v.clamp(500, 5000);
+                }
+                if let Some(v) = obj.get("stripThemeMode").and_then(|x| x.as_str()) {
+                    s.strip_theme_mode = match v {
+                        "dark" | "light" | "auto" => v.to_string(),
+                        _ => "auto".to_string(),
+                    };
+                }
+                s.strip_sys = s.strip_cpu_ram || s.strip_gpu || s.strip_net;
                 if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
                     s.monthly_budget = v.clamp(0.0, 100_000.0);
                 }
@@ -502,6 +579,8 @@ pub enum CpuSource {
 #[serde(rename_all = "camelCase")]
 pub enum GpuSource {
     Nvml,
+    Adl,
+    Igcl,
     PdhEstimated,
     #[default]
     IdleOnly,
@@ -782,7 +861,10 @@ pub fn compute_with_monitor_factor(
         CpuSource::Estimated
     };
     let effective_gpu_source = if gpu_meas.is_some() && use_meas {
-        GpuSource::Nvml
+        match raw.gpu_source {
+            GpuSource::Nvml | GpuSource::Adl | GpuSource::Igcl => raw.gpu_source,
+            _ => GpuSource::Nvml,
+        }
     } else if raw.gpu_util.is_some() {
         GpuSource::PdhEstimated
     } else {
@@ -812,7 +894,10 @@ pub fn compute_with_monitor_factor(
         gpu_util: raw.gpu_util,
         gpu_temp: raw.gpu_temp,
         rapl: effective_cpu_source != CpuSource::Estimated,
-        nv: effective_gpu_source == GpuSource::Nvml,
+        nv: matches!(
+            effective_gpu_source,
+            GpuSource::Nvml | GpuSource::Adl | GpuSource::Igcl
+        ),
         cpu_source: effective_cpu_source,
         gpu_source: effective_gpu_source,
         battery: raw.battery,
@@ -1306,6 +1391,7 @@ mod tests {
             sys_addon: true,
             strip_cost: false,
             strip_cpu_ram: false,
+            strip_gpu: false,
             strip_net: false,
             strip_sparkline: false,
             size: "xs".to_string(),
@@ -1316,32 +1402,48 @@ mod tests {
         s.strip_cost = true;
         assert_eq!(s.taskbar_strip_width(), 146);
         s.strip_cpu_ram = true;
+        s.strip_gpu = true;
         s.strip_net = true;
         assert!(s.strip_shows_sys());
-        assert_eq!(s.taskbar_strip_width(), 280);
+        assert_eq!(s.taskbar_strip_width(), 332);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 318);
+        assert_eq!(s.taskbar_strip_width(), 376);
         s.theme = "rail".to_string();
-        assert_eq!(s.taskbar_strip_width(), 328);
+        assert_eq!(s.taskbar_strip_width(), 386);
         s.size = "xs".to_string();
-        assert_eq!(s.taskbar_strip_width(), 290);
+        assert_eq!(s.taskbar_strip_width(), 342);
         s.theme = "cockpit".to_string();
         s.strip_sparkline = true;
-        assert_eq!(s.taskbar_strip_width(), 330);
+        assert_eq!(s.taskbar_strip_width(), 382);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 378);
-        // Disabling sys_addon hides CPU/RAM & Net modules from strip width automatically.
+        assert_eq!(s.taskbar_strip_width(), 436);
+        // Disabling sys_addon hides CPU/RAM/GPU & Net modules from strip width automatically.
         s.sys_addon = false;
         assert!(!s.strip_shows_sys());
         assert_eq!(s.taskbar_strip_width(), 226);
 
-        // Verify round-trip of modular strip toggles through settings.json.
+        // Presets round-trip cleanly.
+        s.apply_strip_preset("minimal");
+        assert_eq!(s.strip_preset_name(), Some("minimal"));
+        s.apply_strip_preset("compact");
+        assert_eq!(s.strip_preset_name(), Some("compact"));
+        s.apply_strip_preset("all");
+        assert_eq!(s.strip_preset_name(), Some("all"));
+        s.strip_sparkline = true;
+        assert_eq!(s.strip_preset_name(), None);
+
+        // Verify round-trip of modular strip & v2.5 settings through settings.json.
+        s.strip_interval_ms = 500;
+        s.strip_theme_mode = "light".to_string();
         s.save_to(&dir);
         let reloaded = Settings::load_from(&dir);
         assert!(reloaded.strip_cost);
         assert!(reloaded.strip_cpu_ram);
+        assert!(reloaded.strip_gpu);
         assert!(reloaded.strip_net);
         assert!(reloaded.strip_sparkline);
+        assert_eq!(reloaded.strip_interval_ms, 500);
+        assert_eq!(reloaded.strip_theme_mode, "light");
         assert!(!reloaded.sys_addon);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1409,6 +1511,13 @@ mod tests {
             let reloaded = Settings::load_from(&dir);
             assert_eq!(reloaded.theme, want_theme);
         }
+
+        // Minimal v4 JSON with CPU/RAM and Net both OFF must NOT unexpectedly enable GPU pill.
+        let minimal_v4 = r#"{"priceCt": 35.0, "stripCpuRam": false, "stripNet": false, "designV": 4}"#;
+        std::fs::write(dir.join("settings.json"), minimal_v4).unwrap();
+        let min_loaded = Settings::load_from(&dir);
+        assert!(!min_loaded.strip_gpu);
+        assert!(!min_loaded.strip_sys);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

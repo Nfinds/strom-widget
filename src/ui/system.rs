@@ -7,7 +7,7 @@ use crate::i18n::t;
 use crate::sensors::ListeningPortEntry;
 use crate::theme::{
     card, draw_close_icon, draw_diag_arrow_icon, draw_shield_icon, draw_status_badge, pct_color,
-    skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XS,
+    skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::bars::segmented;
 use crate::ui::{draw_meter_bar, two_columns};
@@ -158,55 +158,70 @@ impl StromWidgetApp {
     ) {
         let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
 
-        // Compact 4-KPI system strip on vertical layouts (Cockpit keeps zero-scroll focus on Ports + Procs)
+        // Compact 5-KPI system strip on vertical layouts (CPU, RAM, GPU, Down, Up)
         if !wide {
+            let gpu_pct = self.sys_view.gpu.or(self.reading.gpu_util).unwrap_or(0.0);
+            let gpu_w = self.sys_view.gpu_w.unwrap_or(self.reading.parts.gpu.w);
+            let gpu_lbl = if let Some(temp) = self.sys_view.gpu_temp.or(self.reading.gpu_temp) {
+                format!("GPU {:.0} W \u{00b7} {:.0}\u{00b0}", gpu_w, temp)
+            } else {
+                "GPU".to_string()
+            };
             let figures = [
                 (
-                    "CPU",
-                    format!("{:.0} %", self.sys_view.cpu),
+                    "CPU".to_string(),
+                    format!("{:.0}%", self.sys_view.cpu),
                     (self.sys_view.cpu / 100.0) as f32,
                     pal.cat_cpu,
                 ),
                 (
-                    "RAM",
-                    format!("{:.0} %", self.sys_view.ram),
+                    "RAM".to_string(),
+                    format!("{:.0}%", self.sys_view.ram),
                     (self.sys_view.ram / 100.0) as f32,
+                    pal.cat_mon,
+                ),
+                (
+                    gpu_lbl,
+                    format!("{:.0}%", gpu_pct),
+                    (gpu_pct / 100.0) as f32,
                     pal.cat_gpu,
                 ),
                 (
-                    "\u{2193} Download",
+                    "\u{2193} Down".to_string(),
                     fmt_rate(self.sys_view.down),
                     ((self.sys_view.down / 10_485_760.0) as f32).clamp(0.0, 1.0),
                     pal.net_down,
                 ),
                 (
-                    "\u{2191} Upload",
+                    "\u{2191} Up".to_string(),
                     fmt_rate(self.sys_view.up),
                     ((self.sys_view.up / 5_242_880.0) as f32).clamp(0.0, 1.0),
                     pal.net_up,
                 ),
             ];
-            ui.columns(4, |cols| {
+            ui.columns(5, |cols| {
                 for (i, (lbl, val, share, col)) in figures.iter().enumerate() {
                     let ui = &mut cols[i];
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new(*lbl)
+                        RichText::new(lbl)
                             .font(FontId::proportional(TYPE_XS))
                             .color(pal.ink_muted),
                     );
+                    let num_col = match i {
+                        0 => pct_color(self.sys_view.cpu, pal),
+                        1 => pct_color(self.sys_view.ram, pal),
+                        2 => pct_color(gpu_pct, pal),
+                        _ => pal.ink,
+                    };
                     ui.label(
                         RichText::new(val)
-                            .font(FontId::monospace(TYPE_LG))
+                            .font(FontId::monospace(if i >= 3 { TYPE_SM } else { TYPE_MD }))
                             .strong()
-                            .color(if i < 2 {
-                                pct_color(if i == 0 { self.sys_view.cpu } else { self.sys_view.ram }, pal)
-                            } else {
-                                pal.ink
-                            }),
+                            .color(num_col),
                     );
                     let (bar, _) = ui.allocate_exact_size(
-                        Vec2::new((ui.available_width() - 6.0).max(16.0), 3.0),
+                        Vec2::new((ui.available_width() - 4.0).max(12.0), 3.0),
                         Sense::hover(),
                     );
                     draw_meter_bar(ui.painter(), bar, *share, *col, pal.input_ground);

@@ -1,6 +1,6 @@
 [package]
 name = "strom-widget"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 description = "Native Windows 11 power widget: live watts, cost per hour, sessions and spikes"
 repository = "https://github.com/Nfinds/strom-widget"
@@ -21,13 +21,20 @@ sysinfo = { version = "0.32", default-features = false, features = ["system", "n
 nvml-wrapper = "0.10"
 open = "5"
 windows = { version = "0.58", features = [
+    "Foundation_Numerics",
     "Wdk_System_SystemInformation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_Security",

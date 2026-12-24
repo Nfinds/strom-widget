@@ -203,18 +203,23 @@ impl StromWidgetApp {
         );
         let pin_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
 
-        // Semantic Status Badge immediately left of Pin button
-        let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
+        // Calm topbar status indicator: quiet 6 px semantic dot + muted label (zero box clutter).
+        let (_ic, lbl, fg, _bg, _border) = self.status_badge_spec(pal);
         let badge_g = ui
             .painter()
-            .layout_no_wrap(lbl.clone(), FontId::proportional(TYPE_SM), fg);
-        let badge_w = 14.0 + 11.0 + 4.5 + badge_g.size().x;
+            .layout_no_wrap(lbl.clone(), FontId::proportional(TYPE_XS), pal.ink_muted);
+        let badge_w = 12.0 + badge_g.size().x;
         let badge_rect = Rect::from_min_size(
-            Pos2::new(pin_rect.left() - 6.0 - badge_w, cy - 11.0),
-            Vec2::new(badge_w, 22.0),
+            Pos2::new(pin_rect.left() - 8.0 - badge_w, cy - 10.0),
+            Vec2::new(badge_w, 20.0),
         );
-        let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect));
-        draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
+        ui.painter()
+            .circle_filled(Pos2::new(badge_rect.left() + 3.0, cy), 3.0, fg);
+        ui.painter().galley(
+            Pos2::new(badge_rect.left() + 10.0, cy - badge_g.size().y * 0.5),
+            badge_g,
+            pal.ink_muted,
+        );
 
         // Adaptive compact live pill (`175 W · 6.1 ct/h`) shown ONLY on non-Live tabs
         // (reclaims ~85 px on History, Network, System, Settings & Summary!)

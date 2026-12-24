@@ -1,6 +1,7 @@
 // Native Windows Hardware Sensors + System Add-on (Ports, OAuth-Safe Web UI Discovery, RAM, Network).
 // Zero PowerShell subprocesses, zero nvidia-smi loops, zero unsolicited background port probes.
 
+use crate::gpu_vendors::{select_gpu_reading, VendorGpuProbe, VendorGpuReading};
 use crate::power::{BatteryInfo, CpuSource, GpuSource, RawSensorSample, TopProcSample};
 use crate::procs::ProcTable;
 use nvml_wrapper::Nvml;
@@ -11,20 +12,26 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{MemoryRefreshKind, Networks, System};
+use sysinfo::{MemoryRefreshKind, System};
 use windows::core::{w, PCWSTR, PWSTR};
+use windows::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
     SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+    FreeMibTable, GetExtendedTcpTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
+    TCP_TABLE_OWNER_PID_LISTENER,
 };
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
@@ -42,14 +49,15 @@ use windows::Win32::System::Power::{
     BATTERY_TAG_INVALID, BATTERY_UNKNOWN_RATE, BATTERY_WAIT_STATUS, GUID_DEVICE_BATTERY,
     IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
 };
+use windows::Win32::System::SystemInformation::{
+    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-/// Ticks (~1.8 s each) between passive port refreshes while the System tab is open.
-const PORT_SCAN_OPEN_TICKS: u64 = 4;
 /// Minimum continuous LISTEN duration before automatic opt-in probing may touch a socket.
 const AUTO_PROBE_DWELL: Duration = Duration::from_secs(15);
 /// Maximum concurrent worker threads for Stage 2 HTTP probing.
@@ -174,12 +182,390 @@ const SKIP_PROC_NAMES: &[&str] = &[
 
 /// Interval between `Nvml::init()` retry attempts if NVIDIA NVML was unavailable at startup or lost.
 const NVML_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-/// Collapsed full process-table sampling cadence (~10 ticks * 4.0 s = ~40 s; instant on >40 W jump).
-const COLLAPSED_PROC_TICKS: u64 = 10;
+/// Collapsed full process-table sampling interval (instant override on >40 W load jump).
+const COLLAPSED_PROC_INTERVAL: Duration = Duration::from_secs(15);
+/// Time-based port refresh interval while the System tab is open.
+const PORT_SCAN_OPEN_INTERVAL: Duration = Duration::from_secs(6);
 /// Power jump threshold (W) that triggers immediate process sampling while collapsed for spike attribution.
 const POWER_JUMP_PROC_W: f64 = 40.0;
 /// Maximum PDH wildcard array buffer size (16 MiB safety cap).
 const MAX_PDH_ARRAY_BYTES: usize = 16 * 1024 * 1024;
+/// Exponential backoff ladder for EMI RAPL discovery/recovery (never permanently pruned!).
+const RAPL_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
+
+/// Tracks EMI RAPL / ACPI Power Meter retry backoff so transient post-sleep misses recover cleanly
+/// without permanently losing hardware wattage measurement.
+#[derive(Debug, Clone)]
+pub(crate) struct RaplRecoveryState {
+    step: usize,
+    next_retry_at: Option<Instant>,
+}
+
+impl Default for RaplRecoveryState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RaplRecoveryState {
+    pub fn new() -> Self {
+        Self {
+            step: 0,
+            next_retry_at: None,
+        }
+    }
+
+    pub fn should_probe(&self, now: Instant) -> bool {
+        self.next_retry_at.is_none_or(|at| now >= at)
+    }
+
+    pub fn record_success(&mut self) {
+        self.step = 0;
+        self.next_retry_at = None;
+    }
+
+    pub fn record_miss(&mut self, now: Instant) {
+        let secs = RAPL_BACKOFF_SECS[self.step.min(RAPL_BACKOFF_SECS.len() - 1)];
+        self.step = (self.step + 1).min(RAPL_BACKOFF_SECS.len() - 1);
+        self.next_retry_at = Some(now + Duration::from_secs(secs));
+    }
+
+    pub fn reset_for_wake(&mut self) {
+        self.step = 0;
+        self.next_retry_at = None;
+    }
+
+    #[cfg(test)]
+    pub fn is_backing_off(&self) -> bool {
+        self.next_retry_at.is_some()
+    }
+}
+
+/// Documented Win64 `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` ABI (48 bytes per logical CPU).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CpuPerfRow {
+    pub idle_time: i64,
+    pub kernel_time: i64, // Includes idle_time on Windows NT
+    pub user_time: i64,
+    pub dpc_time: i64,
+    pub interrupt_time: i64,
+    pub interrupt_count: u32,
+    pub _pad: u32,
+}
+
+/// Pure delta calculation for Windows Task-Manager-accurate zero-admin CPU utilization (%).
+pub(crate) fn compute_cpu_pct_from_perf_deltas(
+    prev: &[CpuPerfRow],
+    cur: &[CpuPerfRow],
+) -> Option<f64> {
+    let n = prev.len().min(cur.len());
+    if n == 0 {
+        return None;
+    }
+    let mut sum_busy: u128 = 0;
+    let mut sum_total: u128 = 0;
+    for i in 0..n {
+        let p = prev[i];
+        let c = cur[i];
+        let d_idle = c.idle_time.saturating_sub(p.idle_time).max(0) as u128;
+        let d_kern = c.kernel_time.saturating_sub(p.kernel_time).max(0) as u128;
+        let d_user = c.user_time.saturating_sub(p.user_time).max(0) as u128;
+        let d_total = d_kern.saturating_add(d_user);
+        if d_total == 0 {
+            continue;
+        }
+        let d_busy = d_total.saturating_sub(d_idle);
+        sum_busy = sum_busy.saturating_add(d_busy);
+        sum_total = sum_total.saturating_add(d_total);
+    }
+    if sum_total == 0 {
+        return None;
+    }
+    let pct = (sum_busy as f64 / sum_total as f64) * 100.0;
+    Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+}
+
+/// Zero-admin, single-syscall CPU utilization sampler matching Windows Task Manager counters.
+struct CpuPerfSampler {
+    count: usize,
+    buf: Vec<CpuPerfRow>,
+    prev: Vec<CpuPerfRow>,
+    has_prev: bool,
+}
+
+impl CpuPerfSampler {
+    fn new() -> Self {
+        let mut si = SYSTEM_INFO::default();
+        unsafe { GetSystemInfo(&mut si) };
+        let count = (si.dwNumberOfProcessors as usize).clamp(1, 256);
+        let mut s = Self {
+            count,
+            buf: vec![CpuPerfRow::default(); count],
+            prev: Vec::with_capacity(count),
+            has_prev: false,
+        };
+        let _ = s.sample(); // prime baseline
+        s
+    }
+
+    fn sample(&mut self) -> Option<f64> {
+        let byte_len = self.count.saturating_mul(std::mem::size_of::<CpuPerfRow>());
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessorPerformanceInformation,
+                self.buf.as_mut_ptr().cast(),
+                byte_len as u32,
+                &mut ret_len,
+            )
+        };
+        if !status.is_ok() {
+            return None;
+        }
+        let valid_rows = if ret_len > 0 {
+            (ret_len as usize / std::mem::size_of::<CpuPerfRow>()).min(self.count)
+        } else {
+            self.count
+        };
+        if valid_rows == 0 {
+            return None;
+        }
+        let cur = &self.buf[..valid_rows];
+        let out = if self.has_prev && self.prev.len() == valid_rows {
+            compute_cpu_pct_from_perf_deltas(&self.prev, cur)
+        } else {
+            None
+        };
+        self.prev.clear();
+        self.prev.extend_from_slice(cur);
+        self.has_prev = true;
+        out
+    }
+}
+
+/// Direct Win32 `GlobalMemoryStatusEx` RAM utilization percentage (< 2 µs, zero allocation).
+fn query_ram_usage_pct() -> Option<f64> {
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut ms).ok()? };
+    if ms.ullTotalPhys == 0 {
+        return None;
+    }
+    let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys) as f64;
+    let pct = (used / ms.ullTotalPhys as f64) * 100.0;
+    Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+}
+
+/// Normalized snapshot of one `MIB_IF_ROW2` entry for pure, unit-testable rate aggregation.
+#[derive(Debug, Clone)]
+pub(crate) struct NetRowSnapshot {
+    pub luid: u64,
+    pub alias: String,
+    pub description: String,
+    pub if_type: u32,
+    pub oper_up: bool,
+    pub is_hardware: bool,
+    pub is_filter: bool,
+    pub connector_present: bool,
+    pub has_mac: bool,
+    pub in_octets: u64,
+    pub out_octets: u64,
+}
+
+fn is_filter_or_miniport_desc(alias: &str, desc: &str) -> bool {
+    let a = alias.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    d.contains("lightweight filter")
+        || d.contains("qos packet scheduler")
+        || d.contains("wfp ")
+        || d.contains("wan miniport")
+        || d.contains("filter-")
+        || a.contains("filter")
+}
+
+fn is_virtual_tunnel_name(alias: &str, desc: &str) -> bool {
+    let a = alias.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    a.contains("protonvpn")
+        || a.contains("wireguard")
+        || a.contains("tailscale")
+        || a.contains("zerotier")
+        || a.contains("openvpn")
+        || a.contains("wintun")
+        || a.contains("nordlynx")
+        || a.contains("mullvad")
+        || d.contains("wireguard")
+        || d.contains("wintun")
+        || d.contains("tailscale")
+        || d.contains("tap-windows")
+        || d.contains("openvpn")
+        || d.contains("vpn")
+        || d.contains("tunnel")
+        || d.contains("hyper-v virtual ethernet")
+        || d.contains("loopback")
+}
+
+/// Aggregates network throughput via `GetIfTable2` deltas while preventing VPN double-counting:
+/// - Skips loopback, down interfaces, NDIS filter interfaces, and miniports.
+/// - Classifies physical hardware NICs vs. virtual/tunnel adapters (WireGuard/ProtonVPN/Tailscale).
+/// - When ANY physical hardware NIC is up, sums **only physical NICs** so encrypted VPN tunnel
+///   traffic riding over Wi-Fi/Ethernet is never counted twice!
+/// - Falls back to summing active virtual NICs only when zero physical NICs are up (e.g. VM/TAP).
+/// - Safely handles 64-bit counter resets (`cur < prev` -> 0 delta) and hotplugged adapters.
+pub(crate) fn aggregate_net_deltas(
+    rows: &[NetRowSnapshot],
+    prev: &mut HashMap<u64, (u64, u64)>,
+    dt_s: f64,
+) -> (f64, f64, Option<String>) {
+    let dt = if dt_s.is_finite() && dt_s > 0.05 {
+        dt_s
+    } else {
+        0.2
+    };
+    let mut next_prev = HashMap::with_capacity(rows.len());
+    let mut phys_down = 0.0_f64;
+    let mut phys_up = 0.0_f64;
+    let mut phys_count = 0usize;
+    let mut phys_best = (0.0_f64, None::<String>);
+
+    let mut virt_down = 0.0_f64;
+    let mut virt_up = 0.0_f64;
+    let mut virt_best = (0.0_f64, None::<String>);
+
+    for r in rows {
+        if !r.oper_up
+            || r.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+            || r.is_filter
+            || is_filter_or_miniport_desc(&r.alias, &r.description)
+        {
+            continue;
+        }
+        next_prev.insert(r.luid, (r.in_octets, r.out_octets));
+        let (d_bps, u_bps) = match prev.get(&r.luid) {
+            Some(&(p_in, p_out)) => {
+                let di = if r.in_octets >= p_in {
+                    (r.in_octets - p_in) as f64 / dt
+                } else {
+                    0.0
+                };
+                let du = if r.out_octets >= p_out {
+                    (r.out_octets - p_out) as f64 / dt
+                } else {
+                    0.0
+                };
+                (di, du)
+            }
+            None => (0.0, 0.0), // newly hotplugged adapter: baseline first tick
+        };
+
+        // Physical NICs include standard hardware NICs and tethered Ethernet adapters (RNDIS/USB)
+        // that expose a MAC + connected cable/link and are not VPN/Hyper-V tunnels.
+        let is_ethernet_like = r.if_type == 6; // IF_TYPE_ETHERNET_CSMACD
+        let is_physical = (r.is_hardware || is_ethernet_like)
+            && r.connector_present
+            && r.has_mac
+            && r.if_type != IF_TYPE_TUNNEL
+            && !is_virtual_tunnel_name(&r.alias, &r.description);
+
+        let total = d_bps + u_bps;
+        if is_physical {
+            phys_count += 1;
+            phys_down += d_bps;
+            phys_up += u_bps;
+            if total > phys_best.0 {
+                phys_best = (total, Some(r.alias.clone()));
+            }
+        } else {
+            virt_down += d_bps;
+            virt_up += u_bps;
+            if total > virt_best.0 {
+                virt_best = (total, Some(r.alias.clone()));
+            }
+        }
+    }
+
+    *prev = next_prev;
+    if phys_count > 0 {
+        (phys_down, phys_up, phys_best.1)
+    } else {
+        (virt_down, virt_up, virt_best.1)
+    }
+}
+
+struct MibTableGuard(*mut MIB_IF_TABLE2);
+impl Drop for MibTableGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn wide_buf_to_string(buf: &[u16]) -> String {
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..nul]).trim().to_string()
+}
+
+struct NetSampler {
+    prev: HashMap<u64, (u64, u64)>,
+    last_at: Instant,
+    rows_scratch: Vec<NetRowSnapshot>,
+}
+
+impl NetSampler {
+    fn new() -> Self {
+        let mut s = Self {
+            prev: HashMap::new(),
+            last_at: Instant::now(),
+            rows_scratch: Vec::with_capacity(16),
+        };
+        let _ = s.sample(); // prime baseline
+        s
+    }
+
+    fn sample(&mut self) -> (f64, f64, Option<String>) {
+        let now = Instant::now();
+        let dt_s = now.duration_since(self.last_at).as_secs_f64();
+        self.last_at = now;
+
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        let status = unsafe { GetIfTable2(&mut table_ptr) };
+        if status != NO_ERROR || table_ptr.is_null() {
+            return (0.0, 0.0, None);
+        }
+        let _guard = MibTableGuard(table_ptr);
+
+        self.rows_scratch.clear();
+        unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            let rows: &[MIB_IF_ROW2] =
+                std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+            for row in rows {
+                let bits = row.InterfaceAndOperStatusFlags._bitfield;
+                self.rows_scratch.push(NetRowSnapshot {
+                    luid: row.InterfaceLuid.Value,
+                    alias: wide_buf_to_string(&row.Alias),
+                    description: wide_buf_to_string(&row.Description),
+                    if_type: row.Type,
+                    oper_up: row.OperStatus == IfOperStatusUp,
+                    is_hardware: (bits & 0x01) != 0,
+                    is_filter: (bits & 0x02) != 0,
+                    connector_present: (bits & 0x04) != 0,
+                    has_mac: row.PhysicalAddressLength > 0,
+                    in_octets: row.InOctets,
+                    out_octets: row.OutOctets,
+                });
+            }
+        }
+        aggregate_net_deltas(&self.rows_scratch, &mut self.prev, dt_s)
+    }
+}
 
 /// Unique socket identity: `(pid, process_create_time, local_port)` so recycled PIDs never inherit cache entries.
 type PortKey = (u32, u64, u16);
@@ -217,6 +603,8 @@ pub struct PortScanOpts {
     pub expanded: bool,
     /// Whether the collapsed strip displays CPU/RAM/network columns.
     pub strip_shows_sys: bool,
+    /// Whether the collapsed strip displays GPU utilization (keeps NVML/vendor GPU util fresh!).
+    pub strip_shows_gpu: bool,
     /// Whether the user selected Estimated mode (`settings.mode == "estimated"`).
     pub mode_estimated: bool,
 }
@@ -255,6 +643,14 @@ pub struct ListeningPortEntry {
 pub struct SysMonView {
     pub cpu: f64,
     pub ram: f64,
+    #[serde(default)]
+    pub gpu: Option<f64>,
+    #[serde(default)]
+    pub gpu_w: Option<f64>,
+    #[serde(default)]
+    pub gpu_temp: Option<f64>,
+    #[serde(default)]
+    pub gpu_name: String,
     pub down: f64,
     pub up: f64,
     /// Name of the network interface with the most traffic right now.
@@ -385,9 +781,12 @@ pub struct HardwareSampler {
     num_cores: f64,
     /// Processes come from one system call instead of sysinfo (see procs.rs).
     procs: ProcTable,
-    networks: Networks,
+    cpu_perf: CpuPerfSampler,
+    net_sampler: NetSampler,
     nvml: Option<Nvml>,
     nvml_device_count: Option<u32>,
+    nvml_device_name: Option<String>,
+    vendor_gpu: VendorGpuProbe,
     cached_gpu_util: Option<f64>,
     last_nvml_retry: Instant,
     pdh_query: isize,
@@ -397,14 +796,13 @@ pub struct HardwareSampler {
     /// Direct scalar `\Energy Meter(<instance>)\Power` counters locked in after RAPL discovery.
     rapl_exact_counters: Vec<isize>,
     rapl_exact_source: CpuSource,
-    /// Fallback `\Power Meter(_Total)\Power` for ACPI 4.0 power meters (pruned once RAPL succeeds
-    /// or after initial probe ticks yield no meter).
+    rapl_recovery: RaplRecoveryState,
+    /// Fallback `\Power Meter(_Total)\Power` for ACPI 4.0 power meters.
     power_meter_counter: Option<isize>,
-    /// `\Processor Information(_Total)\% Processor Utility`.
+    /// `\Processor Information(_Total)\% Processor Utility` (fallback if NT perf call fails).
     util_counter: Option<isize>,
     /// Non-NVIDIA universal GPU utilization `\GPU Engine(*)\Utilization Percentage` (opened only when NVML absent).
     gpu_engine_counter: Option<isize>,
-    pdh_probe_ticks: u8,
     /// Reusable 8-byte aligned buffer for `PdhGetFormattedCounterArrayW`.
     pdh_array_buf: Vec<u64>,
     /// Reusable maps to eliminate per-tick heap churn.
@@ -412,12 +810,14 @@ pub struct HardwareSampler {
     mem_by_name: HashMap<String, (usize, u64)>,
     pid_to_meta: HashMap<u32, (String, u64)>,
     cached_top_procs: Vec<TopProcSample>,
+    last_proc_sample_at: Option<Instant>,
+    last_port_scan_at: Option<Instant>,
+    last_ram_groups_at: Option<Instant>,
     cached_fg_hwnd: isize,
     cached_fg_name: Option<String>,
     last_hw_w: f64,
     /// Cached battery device interface paths (unused/empty on desktops).
     battery_paths: Vec<Vec<u16>>,
-    last_net_time: Instant,
     tick_count: u64,
     /// Whether the previous tick had the System tab open (scan at once when it opens).
     ports_were_wanted: bool,
@@ -434,17 +834,22 @@ pub struct HardwareSampler {
 
 impl HardwareSampler {
     pub fn new(wake_cb: Option<WakeCallback>, probing_allowed: Arc<AtomicBool>) -> Self {
-        // sysinfo only for core count, total memory, and fallback CPU utilization if PDH is absent.
+        // sysinfo only for core count and fallback CPU utilization if NT/PDH both fail.
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
         let num_cores = sys.cpus().len().max(1) as f64;
-        let networks = Networks::new_with_refreshed_list();
+        let cpu_perf = CpuPerfSampler::new();
+        let net_sampler = NetSampler::new();
         let nvml = Nvml::init().ok();
         let nvml_device_count = nvml
             .as_ref()
             .and_then(|n| n.device_count().ok())
             .filter(|&c| c > 0);
+        let nvml_device_name = nvml
+            .as_ref()
+            .and_then(|n| n.device_by_index(0).ok())
+            .and_then(|d| d.name().ok());
 
         let mut pdh_query: isize = 0;
         let mut energy_meter_counter: Option<isize> = None;
@@ -524,29 +929,34 @@ impl HardwareSampler {
             sys,
             num_cores,
             procs: ProcTable::new(),
-            networks,
+            cpu_perf,
+            net_sampler,
             nvml,
             nvml_device_count,
+            nvml_device_name,
+            vendor_gpu: VendorGpuProbe::new(),
             cached_gpu_util: None,
             last_nvml_retry: Instant::now(),
             pdh_query,
             energy_meter_counter,
             rapl_exact_counters: Vec::new(),
             rapl_exact_source: CpuSource::Estimated,
+            rapl_recovery: RaplRecoveryState::new(),
             power_meter_counter,
             util_counter,
             gpu_engine_counter,
-            pdh_probe_ticks: 0,
             pdh_array_buf: Vec::new(),
             cpu_by_name: HashMap::with_capacity(64),
             mem_by_name: HashMap::with_capacity(128),
             pid_to_meta: HashMap::with_capacity(512),
             cached_top_procs: Vec::new(),
+            last_proc_sample_at: None,
+            last_port_scan_at: None,
+            last_ram_groups_at: None,
             cached_fg_hwnd: 0,
             cached_fg_name: None,
             last_hw_w: 0.0,
             battery_paths: Vec::new(),
-            last_net_time: Instant::now(),
             tick_count: 0,
             ports_were_wanted: false,
             port_first_seen: HashMap::new(),
@@ -556,6 +966,36 @@ impl HardwareSampler {
             probing_allowed,
             probe_pool,
             last_sys_view: SysMonView::default(),
+        }
+    }
+
+    /// Resets RAPL discovery backoff after waking from standby/hibernation so EMI counters
+    /// re-attach immediately instead of staying stuck in fallback mode.
+    pub fn notify_wake_from_sleep(&mut self) {
+        self.rapl_recovery.reset_for_wake();
+        self.last_proc_sample_at = None;
+    }
+
+    fn ensure_energy_wildcard(&mut self) {
+        if self.energy_meter_counter.is_some() || !self.rapl_exact_counters.is_empty() {
+            return;
+        }
+        unsafe {
+            if self.pdh_query == 0 && PdhOpenQueryW(PCWSTR::null(), 0, &mut self.pdh_query) != 0 {
+                self.pdh_query = 0;
+                return;
+            }
+            let mut c_energy: isize = 0;
+            if PdhAddEnglishCounterW(
+                self.pdh_query,
+                w!("\\Energy Meter(*)\\Power"),
+                0,
+                &mut c_energy,
+            ) == 0
+            {
+                self.energy_meter_counter = Some(c_energy);
+                let _ = PdhCollectQueryData(self.pdh_query);
+            }
         }
     }
 
@@ -597,6 +1037,16 @@ impl HardwareSampler {
         let mut pdh_util: Option<f64> = None;
         let mut pdh_collected = false;
 
+        let now_sample = Instant::now();
+        // If RAPL previously dropped out (e.g. standby transition), re-open discovery on backoff.
+        if cpu_w.is_none()
+            && self.rapl_exact_counters.is_empty()
+            && self.energy_meter_counter.is_none()
+            && self.rapl_recovery.should_probe(now_sample)
+        {
+            self.ensure_energy_wildcard();
+        }
+
         if self.pdh_query != 0 {
             unsafe {
                 if PdhCollectQueryData(self.pdh_query) == 0 {
@@ -622,51 +1072,59 @@ impl HardwareSampler {
                         if valid_n > 0 && sum_mw > 0.1 {
                             cpu_w = Some((sum_mw / 1000.0 * 100.0).round() / 100.0);
                             cpu_source = self.rapl_exact_source;
+                            self.rapl_recovery.record_success();
+                        } else {
+                            // Stale scalar handles (e.g. post-sleep reset): release and re-discover with backoff.
+                            for c_old in self.rapl_exact_counters.drain(..) {
+                                let _ = PdhRemoveCounter(c_old);
+                            }
+                            self.rapl_recovery.record_miss(now_sample);
                         }
                     } else if let Some(c_energy) = self.energy_meter_counter {
-                        // Discovery path: wildcard `\Energy Meter(*)\Power` (sums RAPL_Package*_PKG,
-                        // falls back to *_PP0 / *_CORE, explicitly ignores _Total).
-                        let items = read_pdh_double_array(c_energy, &mut self.pdh_array_buf);
-                        if let Some((w, src, matched_names)) =
-                            select_rapl_cpu_power_with_names(&items)
-                        {
-                            cpu_w = Some(w);
-                            cpu_source = src;
-                            // Prune unused ACPI Power Meter immediately once EMI RAPL succeeds.
-                            if let Some(c_pm) = self.power_meter_counter.take() {
-                                let _ = PdhRemoveCounter(c_pm);
-                            }
-                            // Replace wildcard with direct scalar counters for discovered RAPL
-                            // instance(s) to avoid per-tick wildcard enumeration & threadpool churn.
-                            let mut exact = Vec::with_capacity(matched_names.len());
-                            for name in &matched_names {
-                                let path_w: Vec<u16> = format!("\\Energy Meter({})\\Power", name)
-                                    .encode_utf16()
-                                    .chain(std::iter::once(0))
-                                    .collect();
-                                let mut h: isize = 0;
-                                if PdhAddEnglishCounterW(
-                                    self.pdh_query,
-                                    PCWSTR(path_w.as_ptr()),
-                                    0,
-                                    &mut h,
-                                ) == 0
-                                {
-                                    exact.push(h);
+                        if self.rapl_recovery.should_probe(now_sample) {
+                            // Discovery path: wildcard `\Energy Meter(*)\Power` (sums RAPL_Package*_PKG,
+                            // falls back to *_PP0 / *_CORE, explicitly ignores _Total).
+                            let items = read_pdh_double_array(c_energy, &mut self.pdh_array_buf);
+                            if let Some((w, src, matched_names)) =
+                                select_rapl_cpu_power_with_names(&items)
+                            {
+                                cpu_w = Some(w);
+                                cpu_source = src;
+                                self.rapl_recovery.record_success();
+                                // Replace wildcard with direct scalar counters for discovered RAPL
+                                // instance(s) to avoid per-tick wildcard enumeration & threadpool churn.
+                                let mut exact = Vec::with_capacity(matched_names.len());
+                                for name in &matched_names {
+                                    let path_w: Vec<u16> = format!("\\Energy Meter({})\\Power", name)
+                                        .encode_utf16()
+                                        .chain(std::iter::once(0))
+                                        .collect();
+                                    let mut h: isize = 0;
+                                    if PdhAddEnglishCounterW(
+                                        self.pdh_query,
+                                        PCWSTR(path_w.as_ptr()),
+                                        0,
+                                        &mut h,
+                                    ) == 0
+                                    {
+                                        exact.push(h);
+                                    }
                                 }
-                            }
-                            if exact.len() == matched_names.len() && !exact.is_empty() {
-                                let _ = PdhRemoveCounter(c_energy);
-                                self.energy_meter_counter = None;
-                                self.rapl_exact_counters = exact;
-                                self.rapl_exact_source = src;
-                                if self.gpu_engine_counter.is_none() {
-                                    self.pdh_array_buf = Vec::new();
+                                if exact.len() == matched_names.len() && !exact.is_empty() {
+                                    let _ = PdhRemoveCounter(c_energy);
+                                    self.energy_meter_counter = None;
+                                    self.rapl_exact_counters = exact;
+                                    self.rapl_exact_source = src;
+                                    if self.gpu_engine_counter.is_none() {
+                                        self.pdh_array_buf = Vec::new();
+                                    }
+                                } else {
+                                    for h in exact {
+                                        let _ = PdhRemoveCounter(h);
+                                    }
                                 }
                             } else {
-                                for h in exact {
-                                    let _ = PdhRemoveCounter(h);
-                                }
+                                self.rapl_recovery.record_miss(now_sample);
                             }
                         }
                     }
@@ -689,26 +1147,6 @@ impl HardwareSampler {
                         }
                     }
 
-                    // After 2 probe ticks, remove any unresponsive energy/power-meter counters so
-                    // PDH never keeps polling absent ACPI/EMI providers every tick.
-                    if self.pdh_probe_ticks < 3 {
-                        self.pdh_probe_ticks += 1;
-                        if self.pdh_probe_ticks >= 2 {
-                            if cpu_source == CpuSource::PowerMeter {
-                                if let Some(c_e) = self.energy_meter_counter.take() {
-                                    let _ = PdhRemoveCounter(c_e);
-                                }
-                            } else if cpu_w.is_none() && self.rapl_exact_counters.is_empty() {
-                                if let Some(c_e) = self.energy_meter_counter.take() {
-                                    let _ = PdhRemoveCounter(c_e);
-                                }
-                                if let Some(c_pm) = self.power_meter_counter.take() {
-                                    let _ = PdhRemoveCounter(c_pm);
-                                }
-                            }
-                        }
-                    }
-
                     if let Some(c_util) = self.util_counter {
                         let mut val = PDH_FMT_COUNTERVALUE::default();
                         if PdhGetFormattedCounterValue(c_util, PDH_FMT_DOUBLE, None, &mut val) == 0
@@ -725,8 +1163,9 @@ impl HardwareSampler {
             }
         }
 
-        // Only refresh sysinfo CPU usage when PDH `% Processor Utility` failed.
-        let util = match pdh_util {
+        // Primary CPU %: Windows Task-Manager-accurate single-syscall `NtQuerySystemInformation`
+        // (zero-admin). Falls back to PDH `% Processor Utility`, then `sysinfo`.
+        let util = match self.cpu_perf.sample().or(pdh_util) {
             Some(u) => u.clamp(0.0, 100.0),
             None => {
                 self.sys.refresh_cpu_usage();
@@ -734,14 +1173,21 @@ impl HardwareSampler {
             }
         };
 
-        // Only refresh memory when System add-on needs it (every tick expanded, every 2nd collapsed).
+        // Direct `GlobalMemoryStatusEx` on EVERY tick when sys_addon wants memory (< 2 µs, zero lag!).
         let need_mem = sys_addon && (port_opts.expanded || port_opts.strip_shows_sys);
-        if need_mem && (port_opts.expanded || self.tick_count.is_multiple_of(2)) {
-            self.sys
-                .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+        if need_mem {
+            if let Some(ram_pct) = query_ram_usage_pct() {
+                self.last_sys_view.ram = ram_pct;
+            } else {
+                self.sys
+                    .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+                let total_mem = self.sys.total_memory().max(1) as f64;
+                let used_mem = self.sys.used_memory() as f64;
+                self.last_sys_view.ram = ((used_mem / total_mem) * 100.0).clamp(0.0, 100.0);
+            }
         }
 
-        // 2. Query GPU: Multi-GPU NVIDIA NVML (with 60 s recovery) -> fallback PDH GPU Engine
+        // 2. Query GPU: Multi-GPU NVIDIA NVML (60 s recovery) -> AMD ADL2 / Intel IGCL -> PDH GPU Engine
         if self.nvml.is_none() && self.last_nvml_retry.elapsed() >= NVML_RETRY_INTERVAL {
             self.last_nvml_retry = Instant::now();
             self.nvml = Nvml::init().ok();
@@ -750,11 +1196,17 @@ impl HardwareSampler {
                 .as_ref()
                 .and_then(|n| n.device_count().ok())
                 .filter(|&c| c > 0);
+            self.nvml_device_name = self
+                .nvml
+                .as_ref()
+                .and_then(|n| n.device_by_index(0).ok())
+                .and_then(|d| d.name().ok());
         }
 
         let mut gpu_w: Option<f64> = None;
         let mut gpu_util: Option<f64> = None;
         let mut gpu_temp: Option<f64> = None;
+        let mut gpu_name: Option<String> = None;
         let mut gpu_source = GpuSource::IdleOnly;
         let mut nvml_alive = false;
         let mut nvml_lost = false;
@@ -776,13 +1228,13 @@ impl HardwareSampler {
             };
 
             if let Some(count) = count {
-                // Collapsed measured mode only needs board power on calm ticks (skip unused
-                // temperature & per-tick utilization IOCTLs until expanded or periodic refresh).
+                // Keep GPU utilization fresh every tick whenever expanded, GPU pill is visible,
+                // or estimated mode needs utilization.
                 let want_power = !port_opts.mode_estimated;
                 let want_util = port_opts.expanded
+                    || port_opts.strip_shows_gpu
                     || port_opts.mode_estimated
-                    || self.tick_count == 0
-                    || self.tick_count.is_multiple_of(COLLAPSED_PROC_TICKS);
+                    || self.tick_count == 0;
                 let want_temp = port_opts.expanded;
 
                 let mut sum_w = 0.0;
@@ -828,6 +1280,7 @@ impl HardwareSampler {
                     }
                     gpu_util = max_util.or(self.cached_gpu_util);
                     gpu_temp = max_temp;
+                    gpu_name = self.nvml_device_name.clone();
                     if any_w {
                         gpu_w = Some((sum_w * 100.0).round() / 100.0);
                         gpu_source = GpuSource::Nvml;
@@ -850,21 +1303,39 @@ impl HardwareSampler {
         if nvml_lost {
             self.nvml = None;
             self.nvml_device_count = None;
+            self.nvml_device_name = None;
             self.cached_gpu_util = None;
             self.last_nvml_retry = Instant::now();
         }
 
-        // Non-NVIDIA fallback: ONLY query PDH `\GPU Engine(*)\Utilization Percentage` when NVML
-        // is NOT alive. This guarantees an integrated APU on a desktop with CPU RAPL PKG +
-        // discrete NVIDIA GPU is never double-counted (and saves PDH overhead on NVIDIA rigs).
+        // Non-NVIDIA zero-admin fallback: try AMD ADL2 / Intel IGCL first, then PDH GPU Engine.
         if !nvml_alive {
-            self.ensure_gpu_engine_counter();
-            if pdh_collected {
-                if let Some(c_gpu) = self.gpu_engine_counter {
-                    let items = unsafe { read_pdh_double_array(c_gpu, &mut self.pdh_array_buf) };
-                    if let Some(u) = aggregate_pdh_gpu_engine(&items) {
-                        gpu_util = Some((u * 10.0).round() / 10.0);
-                        gpu_source = GpuSource::PdhEstimated;
+            let cpu_rapl_active = cpu_source != CpuSource::Estimated && cpu_w.is_some();
+            let vendor_list = self.vendor_gpu.sample_all();
+            if let Some(picked) = select_gpu_reading(None::<VendorGpuReading>, vendor_list, cpu_rapl_active) {
+                gpu_w = picked.power_w;
+                gpu_util = picked.util_pct;
+                gpu_temp = picked.temp_c;
+                gpu_name = picked.name;
+                gpu_source = if picked.power_w.is_some() {
+                    picked.source
+                } else if picked.util_pct.is_some() {
+                    GpuSource::PdhEstimated
+                } else {
+                    GpuSource::IdleOnly
+                };
+            }
+            if gpu_util.is_none() {
+                self.ensure_gpu_engine_counter();
+                if pdh_collected {
+                    if let Some(c_gpu) = self.gpu_engine_counter {
+                        let items = unsafe { read_pdh_double_array(c_gpu, &mut self.pdh_array_buf) };
+                        if let Some(u) = aggregate_pdh_gpu_engine(&items) {
+                            gpu_util = Some((u * 10.0).round() / 10.0);
+                            if gpu_w.is_none() {
+                                gpu_source = GpuSource::PdhEstimated;
+                            }
+                        }
                     }
                 }
             }
@@ -873,9 +1344,7 @@ impl HardwareSampler {
         // 3. Laptop / UPS Battery Sensor (zero overhead on desktops via BatteryFlag & 128)
         let battery = self.poll_battery();
 
-        // 4. Process attribution & collapsed-mode gating
-        // Estimate instantaneous hardware wattage (with util fallback on non-RAPL/non-NVML PCs)
-        // so sudden >40 W jumps while collapsed immediately trigger full process attribution.
+        // 4. Process attribution & collapsed-mode time-based gating
         let approx_hw_w = cpu_w.unwrap_or(util * 1.2)
             + gpu_w.unwrap_or(gpu_util.unwrap_or(0.0) * 2.0);
         let power_jump =
@@ -883,13 +1352,16 @@ impl HardwareSampler {
         self.last_hw_w = approx_hw_w;
 
         let system_tab_open = port_opts.expanded && port_opts.ports_wanted;
+        let proc_due = self
+            .last_proc_sample_at
+            .is_none_or(|t| now_sample.duration_since(t) >= COLLAPSED_PROC_INTERVAL);
         let run_full_procs = port_opts.expanded
-            || self.tick_count == 0
-            || self.tick_count.is_multiple_of(COLLAPSED_PROC_TICKS)
+            || proc_due
             || power_jump
             || (port_opts.expanded && port_opts.scan_web_requested);
 
         let top_vec = if run_full_procs {
+            self.last_proc_sample_at = Some(now_sample);
             self.cpu_by_name.clear();
             self.pid_to_meta.clear();
             if system_tab_open {
@@ -943,47 +1415,35 @@ impl HardwareSampler {
             None
         };
 
-        // 6. System Add-on (RAM, Network, OAuth-Safe Listening TCP Ports & Web UIs)
+        // 6. System Add-on (CPU, RAM, GPU, Hotplug-Safe Network without VPN Double-Count, Ports)
         if sys_addon {
-            let now = Instant::now();
-            let dt = now
-                .duration_since(self.last_net_time)
-                .as_secs_f64()
-                .max(0.2);
-            self.last_net_time = now;
-            self.networks.refresh();
-
-            let mut best_down = 0.0;
-            let mut best_up = 0.0;
-            let mut best_if = None;
-            for (if_name, net_data) in &self.networks {
-                let d = (net_data.received() as f64) / dt;
-                let u = (net_data.transmitted() as f64) / dt;
-                if d + u > best_down + best_up {
-                    best_down = d;
-                    best_up = u;
-                    best_if = Some(if_name);
-                }
-            }
+            let (best_down, best_up, best_if) = self.net_sampler.sample();
             // Keep the last name while idle, so the label does not flicker.
             if let Some(name) = best_if {
-                if self.last_sys_view.net_if != *name {
-                    self.last_sys_view.net_if = name.clone();
+                if self.last_sys_view.net_if != name {
+                    self.last_sys_view.net_if = name;
                 }
             }
 
             self.last_sys_view.cpu = util;
-            if need_mem {
-                let total_mem = self.sys.total_memory().max(1) as f64;
-                let used_mem = self.sys.used_memory() as f64;
-                self.last_sys_view.ram = ((used_mem / total_mem) * 100.0).clamp(0.0, 100.0);
+            self.last_sys_view.gpu = gpu_util;
+            self.last_sys_view.gpu_w = gpu_w;
+            self.last_sys_view.gpu_temp = gpu_temp;
+            if let Some(ref gname) = gpu_name {
+                if self.last_sys_view.gpu_name != *gname {
+                    self.last_sys_view.gpu_name = gname.clone();
+                }
             }
             self.last_sys_view.down = best_down;
             self.last_sys_view.up = best_up;
 
             // Rebuild `sys_view.top` RAM groups ONLY while expanded & viewing the System tab.
             let opened_system_now = system_tab_open && !self.ports_were_wanted;
-            if system_tab_open && (opened_system_now || self.tick_count.is_multiple_of(2)) {
+            let ram_groups_due = self
+                .last_ram_groups_at
+                .is_none_or(|t| now_sample.duration_since(t) >= Duration::from_secs(3));
+            if system_tab_open && (opened_system_now || ram_groups_due) {
+                self.last_ram_groups_at = Some(now_sample);
                 let mut ram_groups: Vec<RamGroup> = self
                     .mem_by_name
                     .iter()
@@ -1004,18 +1464,20 @@ impl HardwareSampler {
             }
 
             // Stage 1 & Stage 2 port discovery: NEVER runs while collapsed!
-            // Runs immediately when System tab opens, on explicit "Scan Web UIs", when worker
-            // probe results arrive, or every ~7 s while the System tab stays open.
             let cur_gen = self.probe_results_gen.load(Ordering::Acquire);
             let new_probe_results = cur_gen != self.last_seen_probe_gen;
+            let port_scan_due = self
+                .last_port_scan_at
+                .is_none_or(|t| now_sample.duration_since(t) >= PORT_SCAN_OPEN_INTERVAL);
             if port_opts.expanded
                 && (port_opts.ports_wanted || port_opts.scan_web_requested)
                 && (opened_system_now
                     || port_opts.scan_web_requested
                     || new_probe_results
-                    || self.tick_count.is_multiple_of(PORT_SCAN_OPEN_TICKS))
+                    || port_scan_due)
             {
                 self.last_seen_probe_gen = cur_gen;
+                self.last_port_scan_at = Some(now_sample);
                 self.refresh_ports_and_web(
                     port_opts.auto_probe_web_uis && port_opts.ports_wanted,
                     port_opts.scan_web_requested,
@@ -1033,7 +1495,10 @@ impl HardwareSampler {
             gpu_util,
             gpu_temp,
             rapl_available: cpu_source != CpuSource::Estimated && cpu_w.is_some(),
-            nv_available: gpu_source == GpuSource::Nvml && gpu_w.is_some(),
+            nv_available: matches!(
+                gpu_source,
+                GpuSource::Nvml | GpuSource::Adl | GpuSource::Igcl
+            ) && gpu_w.is_some(),
             cpu_source,
             gpu_source,
             battery,
@@ -2494,6 +2959,7 @@ mod tests {
                 scan_web_requested: true,
                 expanded: false,
                 strip_shows_sys: false,
+                strip_shows_gpu: false,
                 mode_estimated: false,
             },
         );
@@ -2529,6 +2995,7 @@ mod tests {
                 scan_web_requested: false,
                 expanded: true,
                 strip_shows_sys: false,
+                strip_shows_gpu: false,
                 mode_estimated: false,
             },
         );
@@ -2540,6 +3007,7 @@ mod tests {
                 scan_web_requested: false,
                 expanded: true,
                 strip_shows_sys: false,
+                strip_shows_gpu: false,
                 mode_estimated: false,
             },
         );
@@ -2701,5 +3169,161 @@ mod tests {
             listener.accept(),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn cpu_perf_deltas_match_task_manager_busy_formula() {
+        let prev = vec![
+            CpuPerfRow {
+                idle_time: 700,
+                kernel_time: 800, // includes 700 idle + 100 busy kernel
+                user_time: 200,
+                ..Default::default()
+            },
+            CpuPerfRow {
+                idle_time: 500,
+                kernel_time: 600, // includes 500 idle + 100 busy kernel
+                user_time: 400,
+                ..Default::default()
+            },
+        ];
+        let cur = vec![
+            CpuPerfRow {
+                idle_time: 1400,   // d_idle = 700
+                kernel_time: 1650, // d_kern = 850
+                user_time: 350,    // d_user = 150 -> d_total = 1000, d_busy = 300
+                ..Default::default()
+            },
+            CpuPerfRow {
+                idle_time: 1000,   // d_idle = 500
+                kernel_time: 1100, // d_kern = 500
+                user_time: 900,    // d_user = 500 -> d_total = 1000, d_busy = 500
+                ..Default::default()
+            },
+        ];
+        // Combined: 800 busy / 2000 total = 40.0%
+        assert_eq!(compute_cpu_pct_from_perf_deltas(&prev, &cur), Some(40.0));
+        // Empty or zero-delta inputs return None safely
+        assert_eq!(compute_cpu_pct_from_perf_deltas(&[], &[]), None);
+        assert_eq!(compute_cpu_pct_from_perf_deltas(&cur, &cur), None);
+    }
+
+    #[test]
+    fn aggregate_net_deltas_prevents_vpn_double_counting_and_handles_hotplug_resets() {
+        let mut prev = HashMap::new();
+        let wifi = NetRowSnapshot {
+            luid: 1,
+            alias: "Wi-Fi".into(),
+            description: "RZ616 Wi-Fi 6E 160MHz".into(),
+            if_type: 71, // IEEE 802.11
+            oper_up: true,
+            is_hardware: true,
+            is_filter: false,
+            connector_present: true,
+            has_mac: true,
+            in_octets: 10_000_000,
+            out_octets: 2_000_000,
+        };
+        let vpn = NetRowSnapshot {
+            luid: 2,
+            alias: "ProtonVPN".into(),
+            description: "WireGuard Tunnel".into(),
+            if_type: IF_TYPE_TUNNEL,
+            oper_up: true,
+            is_hardware: false,
+            is_filter: false,
+            connector_present: false,
+            has_mac: false,
+            in_octets: 9_800_000,
+            out_octets: 1_900_000,
+        };
+        let loopback = NetRowSnapshot {
+            luid: 3,
+            alias: "Loopback".into(),
+            description: "Software Loopback".into(),
+            if_type: IF_TYPE_SOFTWARE_LOOPBACK,
+            oper_up: true,
+            is_hardware: false,
+            is_filter: false,
+            connector_present: false,
+            has_mac: false,
+            in_octets: 500_000,
+            out_octets: 500_000,
+        };
+
+        // Tick 0 primes baseline (0 rate, no phantom spike).
+        let (d0, u0, _) = aggregate_net_deltas(&[wifi.clone(), vpn.clone(), loopback.clone()], &mut prev, 1.0);
+        assert_eq!((d0, u0), (0.0, 0.0));
+
+        // Tick 1: both Wi-Fi (+10 MB) and ProtonVPN (+9.8 MB) advance -> MUST NOT double-count!
+        let mut wifi2 = wifi.clone();
+        wifi2.in_octets += 10_000_000;
+        wifi2.out_octets += 1_000_000;
+        let mut vpn2 = vpn.clone();
+        vpn2.in_octets += 9_800_000;
+        vpn2.out_octets += 950_000;
+        let (d1, u1, name1) = aggregate_net_deltas(&[wifi2.clone(), vpn2.clone(), loopback], &mut prev, 1.0);
+        assert!((d1 - 10_000_000.0).abs() < 1.0, "expected 10 MB/s (no VPN double-count), got {d1}");
+        assert!((u1 - 1_000_000.0).abs() < 1.0, "expected 1 MB/s (no VPN double-count), got {u1}");
+        assert_eq!(name1.as_deref(), Some("Wi-Fi"));
+
+        // Counter reset (cur < prev) produces 0 instead of u64 underflow wrap.
+        let mut wifi_reset = wifi2.clone();
+        wifi_reset.in_octets = 100;
+        let (d2, _, _) = aggregate_net_deltas(&[wifi_reset], &mut prev, 1.0);
+        assert_eq!(d2, 0.0);
+
+        // Virtual-only fallback: when zero physical NICs are up, reports VPN tunnel traffic.
+        let mut vpn_only_prev = HashMap::new();
+        let _ = aggregate_net_deltas(std::slice::from_ref(&vpn), &mut vpn_only_prev, 1.0);
+        let (dv, uv, nv) = aggregate_net_deltas(&[vpn2.clone()], &mut vpn_only_prev, 1.0);
+        assert!((dv - 9_800_000.0).abs() < 1.0);
+        assert!((uv - 950_000.0).abs() < 1.0);
+        assert_eq!(nv.as_deref(), Some("ProtonVPN"));
+
+        // USB-Tethering (IF_TYPE_ETHERNET_CSMACD, is_hardware=false) counts as physical and is
+        // NOT double-counted alongside ProtonVPN!
+        let usb_tether = NetRowSnapshot {
+            luid: 4,
+            alias: "Ethernet 3".into(),
+            description: "Remote NDIS based Internet Sharing Device".into(),
+            if_type: 6,
+            oper_up: true,
+            is_hardware: false,
+            is_filter: false,
+            connector_present: true,
+            has_mac: true,
+            in_octets: 1_000_000,
+            out_octets: 200_000,
+        };
+        let mut usb_prev = HashMap::new();
+        let _ = aggregate_net_deltas(&[usb_tether.clone(), vpn.clone()], &mut usb_prev, 1.0);
+        let mut usb2 = usb_tether;
+        usb2.in_octets += 4_000_000;
+        usb2.out_octets += 500_000;
+        let (du, uu, nu) = aggregate_net_deltas(&[usb2, vpn2], &mut usb_prev, 1.0);
+        assert!((du - 4_000_000.0).abs() < 1.0);
+        assert!((uu - 500_000.0).abs() < 1.0);
+        assert_eq!(nu.as_deref(), Some("Ethernet 3"));
+    }
+
+    #[test]
+    fn rapl_recovery_state_backs_off_exponentially_and_resets_on_wake() {
+        let t0 = Instant::now();
+        let mut st = RaplRecoveryState::new();
+        assert!(st.should_probe(t0));
+        st.record_miss(t0);
+        assert!(st.is_backing_off());
+        assert!(!st.should_probe(t0 + Duration::from_secs(4)));
+        assert!(st.should_probe(t0 + Duration::from_secs(5)));
+
+        st.record_miss(t0 + Duration::from_secs(5));
+        assert!(!st.should_probe(t0 + Duration::from_secs(19)));
+        assert!(st.should_probe(t0 + Duration::from_secs(20)));
+
+        // Wake from sleep clears backoff immediately.
+        st.reset_for_wake();
+        assert!(!st.is_backing_off());
+        assert!(st.should_probe(t0 + Duration::from_secs(6)));
     }
 }

@@ -94,9 +94,11 @@ pub struct StripModules {
     pub sparkline: bool,
     /// Stacked running cost per hour (`ct/h`) and session total (`€` / `$`).
     pub cost: bool,
-    /// Stacked `CPU %` and `RAM %` load indicators.
+    /// `CPU` and `RAM` load pills.
     pub cpu_ram: bool,
-    /// Stacked Download (`↓`) and Upload (`↑`) rates.
+    /// `GPU` load pill.
+    pub gpu: bool,
+    /// Download (`↓`) and Upload (`↑`) rate pill.
     pub net: bool,
 }
 
@@ -106,18 +108,20 @@ impl Default for StripModules {
             sparkline: false,
             cost: true,
             cpu_ram: true,
+            gpu: true,
             net: true,
         }
     }
 }
 
 impl StripModules {
-    /// Compact 4-bit mask used in `StripRepaintSig` to trigger immediate repaints on toggle changes.
+    /// Compact 5-bit mask used in `StripRepaintSig` to trigger immediate repaints on toggle changes.
     pub fn bits(self) -> u8 {
         (if self.sparkline { 1 } else { 0 })
             | (if self.cost { 2 } else { 0 })
             | (if self.cpu_ram { 4 } else { 0 })
             | (if self.net { 8 } else { 0 })
+            | (if self.gpu { 16 } else { 0 })
     }
 }
 
@@ -134,6 +138,9 @@ pub fn strip_window_width(id: &str, size_m: bool, mods: StripModules) -> i32 {
     }
     if mods.cpu_ram {
         w += if size_m { 68 } else { 60 };
+    }
+    if mods.gpu {
+        w += if size_m { 58 } else { 52 };
     }
     if mods.net {
         w += if size_m { 84 } else { 74 };
@@ -1329,6 +1336,7 @@ mod tests {
             sparkline: false,
             cost: false,
             cpu_ram: false,
+            gpu: false,
             net: false,
         };
         let default_mods = StripModules::default();
@@ -1336,18 +1344,19 @@ mod tests {
             sparkline: true,
             cost: true,
             cpu_ram: true,
+            gpu: true,
             net: true,
         };
         assert_eq!(strip_window_width("instrument", false, minimal), 78);
         assert_eq!(strip_window_width("rail", false, minimal), 88);
-        assert_eq!(strip_window_width("instrument", false, default_mods), 280);
-        assert_eq!(strip_window_width("cockpit", false, default_mods), 280);
-        assert_eq!(strip_window_width("label", false, default_mods), 280);
-        assert_eq!(strip_window_width("rail", false, default_mods), 290);
-        assert_eq!(strip_window_width("instrument", true, default_mods), 318);
-        assert_eq!(strip_window_width("cockpit", false, all_mods), 330);
-        assert_eq!(strip_window_width("cockpit", true, all_mods), 378);
-        assert_eq!(strip_window_width("rail", true, all_mods), 388);
+        assert_eq!(strip_window_width("instrument", false, default_mods), 332);
+        assert_eq!(strip_window_width("cockpit", false, default_mods), 332);
+        assert_eq!(strip_window_width("label", false, default_mods), 332);
+        assert_eq!(strip_window_width("rail", false, default_mods), 342);
+        assert_eq!(strip_window_width("instrument", true, default_mods), 376);
+        assert_eq!(strip_window_width("cockpit", false, all_mods), 382);
+        assert_eq!(strip_window_width("cockpit", true, all_mods), 436);
+        assert_eq!(strip_window_width("rail", true, all_mods), 446);
 
         // Light vs dark palette flags
         assert!(!ThemePalette::for_id("instrument").is_light);

@@ -95,6 +95,8 @@ fn cpu_source_label(src: CpuSource) -> &'static str {
 fn gpu_source_label(src: GpuSource) -> &'static str {
     match src {
         GpuSource::Nvml => t("GPU: NVML (gemessen)", "GPU: NVML (Measured)"),
+        GpuSource::Adl => t("GPU: AMD ADL (gemessen)", "GPU: AMD ADL (Measured)"),
+        GpuSource::Igcl => t("GPU: Intel IGCL (gemessen)", "GPU: Intel IGCL (Measured)"),
         GpuSource::PdhEstimated => t("GPU: PDH-Last (gesch\u{00e4}tzt)", "GPU: PDH Est."),
         GpuSource::IdleOnly => t("GPU: gesch\u{00e4}tzt", "GPU: Estimated"),
     }
@@ -178,17 +180,26 @@ impl StromWidgetApp {
         }
 
         let cpu_meas = self.reading.cpu_source != CpuSource::Estimated;
-        let gpu_meas = self.reading.gpu_source == GpuSource::Nvml;
+        let gpu_meas = matches!(
+            self.reading.gpu_source,
+            GpuSource::Nvml | GpuSource::Adl | GpuSource::Igcl
+        );
+        let gpu_tag = match self.reading.gpu_source {
+            GpuSource::Adl => "ADL",
+            GpuSource::Igcl => "IGCL",
+            _ => "NVML",
+        };
         match (cpu_meas, gpu_meas) {
             (true, true) => {
-                let lbl = if self.reading.cpu_source == CpuSource::PowerMeter {
-                    "Meter + NVML"
+                let cpu_tag = if self.reading.cpu_source == CpuSource::PowerMeter {
+                    "Meter"
                 } else {
-                    "RAPL + NVML"
+                    "RAPL"
                 };
+                let lbl = format!("{cpu_tag} + {gpu_tag}");
                 (
                     StatusIcon::Check,
-                    lbl.to_string(),
+                    lbl,
                     pal.ok,
                     pal.ok.gamma_multiply(soft_a),
                     pal.ok.gamma_multiply(line_a),
@@ -210,7 +221,7 @@ impl StromWidgetApp {
             }
             (false, true) => (
                 StatusIcon::Check,
-                "NVML".to_string(),
+                gpu_tag.to_string(),
                 pal.ok,
                 pal.ok.gamma_multiply(soft_a),
                 pal.ok.gamma_multiply(line_a),
@@ -1593,12 +1604,13 @@ impl StromWidgetApp {
 
         ui.add_space(if compact { 6.0 } else { 8.0 });
 
-        // 2. Graphic Bar Rows: [7px dot] Name | [rounded horizontal bar] | 34 W | [✓ Measured / ~ Estimated]
+        // 2. Calm single-line breakdown rows below the stacked split bar (no duplicate sub-bars):
+        //    [7px dot] Name | Share % | 34 W | [✓ Measured / ~ Estimated]
         let row_h = if compact { 18.0 } else { 20.0 };
-        let row_gap = if compact { 2.5 } else { 3.5 };
-        let name_col_w = if compact { 96.0 } else { 108.0 };
-        let watt_col_w = 42.0;
-        let src_col_w = 78.0;
+        let row_gap = if compact { 2.0 } else { 3.0 };
+        let watt_col_w = 46.0;
+        let pct_col_w = 38.0;
+        let src_col_w = 80.0;
         let col_gap = 8.0;
 
         for (idx, (name, w, measured, col)) in parts.iter().enumerate() {
@@ -1613,10 +1625,11 @@ impl StromWidgetApp {
             ui.painter()
                 .circle_filled(Pos2::new(row.left() + 3.5, cy), 3.5, *col);
             let name_left = row.left() + 12.0;
-            let name_right = (row.left() + name_col_w).min(row.right() - 120.0);
+            let name_right = (row.right() - src_col_w - watt_col_w - pct_col_w - col_gap * 3.0)
+                .max(name_left + 40.0);
             let name_clip = Rect::from_min_max(
                 Pos2::new(name_left, row.top()),
-                Pos2::new(name_right.max(name_left + 16.0), row.bottom()),
+                Pos2::new(name_right, row.bottom()),
             );
             ui.painter().with_clip_rect(name_clip).text(
                 Pos2::new(name_left, cy),
@@ -1626,20 +1639,20 @@ impl StromWidgetApp {
                 pal.ink,
             );
 
-            // Col 2: Horizontal graphic bar track + category-colored fill
-            let bar_left = name_right + col_gap;
-            let bar_right = (row.right() - src_col_w - watt_col_w - col_gap * 2.0)
-                .max(bar_left + 16.0);
-            let track_rect = Rect::from_min_max(
-                Pos2::new(bar_left, cy - 3.0),
-                Pos2::new(bar_right, cy + 3.0),
-            );
-            let share = if w.is_finite() {
-                (*w / total_w).clamp(0.0, 1.0) as f32
+            // Col 2: Right-aligned percentage share ("29 %")
+            let share_pct = if w.is_finite() {
+                (*w / total_w * 100.0).clamp(0.0, 100.0)
             } else {
                 0.0
             };
-            draw_meter_bar(ui.painter(), track_rect, share, *col, pal.input_ground);
+            let pct_right = row.right() - src_col_w - watt_col_w - col_gap * 2.0;
+            ui.painter().text(
+                Pos2::new(pct_right, cy),
+                egui::Align2::RIGHT_CENTER,
+                format!("{:.0} %", share_pct),
+                FontId::monospace(TYPE_XS),
+                pal.ink_muted,
+            );
 
             // Col 3: Right-aligned tabular watts ("34 W")
             let watt_right = row.right() - src_col_w - col_gap;
@@ -1677,7 +1690,8 @@ impl StromWidgetApp {
         }
     }
 
-    /// Compact 3-cell strip below breakdown in Vertical skins (`Session | Min / Ø / Max | Spikes`).
+    /// Quiet unified 3-column metric strip (`Session | Min / Ø / Max | Spikes`) separated by
+    /// crisp vertical hairlines instead of three competing bordered boxes.
     fn render_vertical_metric_trio(
         &mut self,
         ui: &mut egui::Ui,
@@ -1687,48 +1701,37 @@ impl StromWidgetApp {
         let mut open_spikes = false;
         let mut open_idx: Option<usize> = None;
 
-        ui.columns(3, |cols| {
-            // Cell 1: Session (dur) -> Cost / kWh
-            egui::Frame::none()
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(9.0, 8.0))
-                .show(&mut cols[0], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(tr!(
-                            "Sitzung ({})",
-                            "Session ({})",
-                            fmt_dur(snap.dur_s)
-                        ))
-                        .font(FontId::proportional(TYPE_XS))
-                        .color(pal.ink_muted),
+        egui::Frame::none()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0_f32, pal.rule))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 9.0))
+            .show(ui, |ui| {
+                let container_rect = ui.available_rect_before_wrap();
+                let mut spikes_rect = Rect::NOTHING;
+                ui.columns(3, |cols| {
+                    // Cell 1: Session (dur) -> Cost / kWh
+                    cols[0].spacing_mut().item_spacing.y = 2.0;
+                    cols[0].label(
+                        RichText::new(tr!("Sitzung ({})", "Session ({})", fmt_dur(snap.dur_s)))
+                            .font(FontId::proportional(TYPE_XS))
+                            .color(pal.ink_muted),
                     );
-                    ui.label(
+                    cols[0].label(
                         RichText::new(fmt_euro(snap.cost))
                             .font(FontId::monospace(TYPE_LG))
                             .strong()
                             .color(pal.ink),
                     );
-                    ui.label(
+                    cols[0].label(
                         RichText::new(format!("{} kWh", fmt_dec(snap.wh / 1000.0, 2)))
                             .font(FontId::monospace(TYPE_XS))
                             .color(pal.ink_faint),
                     );
-                });
 
-            // Cell 2: Min / Avg / Max
-            egui::Frame::none()
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(9.0, 8.0))
-                .show(&mut cols[1], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
+                    // Cell 2: Min / Avg / Max
+                    cols[1].spacing_mut().item_spacing.y = 2.0;
+                    cols[1].label(
                         RichText::new(t("Min / \u{00d8} / Max", "Min / Avg / Max"))
                             .font(FontId::proportional(TYPE_XS))
                             .color(pal.ink_muted),
@@ -1737,7 +1740,7 @@ impl StromWidgetApp {
                         .canonical_avg_w
                         .map(|a| format!("{:.0} W", a))
                         .unwrap_or_else(|| "\u{2013}".to_string());
-                    ui.label(
+                    cols[1].label(
                         RichText::new(avg_txt)
                             .font(FontId::monospace(TYPE_LG))
                             .strong()
@@ -1747,23 +1750,16 @@ impl StromWidgetApp {
                         .min_w
                         .map(|m| format!("{:.0}", m))
                         .unwrap_or_else(|| "\u{2013}".to_string());
-                    ui.label(
+                    cols[1].label(
                         RichText::new(format!("{} \u{00b7} {:.0} W", min_s, snap.max_w))
                             .font(FontId::monospace(TYPE_XS))
                             .color(pal.ink_faint),
                     );
-                });
 
-            // Cell 3: Spikes (clickable to open Spikes detail tab)
-            let frame_resp = egui::Frame::none()
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(9.0, 8.0))
-                .show(&mut cols[2], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
+                    // Cell 3: Spikes (clickable to open Spikes detail tab)
+                    let cell_start = cols[2].cursor().min;
+                    cols[2].spacing_mut().item_spacing.y = 2.0;
+                    cols[2].label(
                         RichText::new(t("Spitzen", "Spikes"))
                             .font(FontId::proportional(TYPE_XS))
                             .color(pal.ink_muted),
@@ -1774,43 +1770,60 @@ impl StromWidgetApp {
                         } else {
                             tr!("{} Spikes", "{} spikes", snap.spike_count)
                         };
-                        ui.label(
+                        cols[2].label(
                             RichText::new(cnt_lbl)
                                 .font(FontId::monospace(TYPE_LG))
                                 .strong()
                                 .color(pal.warn),
                         );
-                        ui.label(
+                        cols[2].label(
                             RichText::new(format!("{} +{:.0} W", sp.label, sp.rise_w))
                                 .font(FontId::monospace(TYPE_XS))
                                 .color(pal.ink_faint),
                         );
                     } else {
-                        ui.label(
+                        cols[2].label(
                             RichText::new(t("0 Spikes", "0 spikes"))
                                 .font(FontId::monospace(TYPE_LG))
                                 .strong()
                                 .color(pal.ok),
                         );
-                        ui.label(
+                        cols[2].label(
                             RichText::new(t("Ruhige Last", "Steady load"))
                                 .font(FontId::proportional(TYPE_XS))
                                 .color(pal.ink_faint),
                         );
                     }
+                    spikes_rect = Rect::from_min_max(
+                        cell_start,
+                        Pos2::new(
+                            cols[2].max_rect().right(),
+                            cols[2].min_rect().bottom().max(cell_start.y + 42.0),
+                        ),
+                    );
                 });
-            let click_resp = cols[2]
-                .interact(
-                    frame_resp.response.rect,
-                    egui::Id::new("live_trio_spikes"),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if click_resp.clicked() {
-                open_spikes = true;
-                open_idx = snap.latest_spike.as_ref().map(|s| s.idx);
-            }
-        });
+
+                // Subtle vertical hairline dividers between the 3 columns.
+                let min_r = ui.min_rect();
+                let y0 = container_rect.top() + 2.0;
+                let y1 = min_r.bottom() - 2.0;
+                let w = container_rect.width();
+                for frac in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+                    let dx = container_rect.left() + w * frac - 4.0;
+                    ui.painter().line_segment(
+                        [Pos2::new(dx, y0), Pos2::new(dx, y1)],
+                        Stroke::new(1.0_f32, pal.rule),
+                    );
+                }
+
+                let click_resp = ui
+                    .interact(spikes_rect, egui::Id::new("live_trio_spikes"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if click_resp.clicked() {
+                    open_spikes = true;
+                    open_idx = snap.latest_spike.as_ref().map(|s| s.idx);
+                }
+            });
 
         if open_spikes {
             self.open_spike_idx = open_idx;
