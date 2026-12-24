@@ -1134,10 +1134,99 @@ impl StromWidgetApp {
                 .changed()
             {
                 let want = self.settings.autostart;
-                if !autostart::set(want) {
+                if crate::elevation::is_elevated() && self.settings.admin_mode {
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if !exe.is_empty()
+                        && crate::elevation::install_elevated_task_direct(&exe, want).is_ok()
+                    {
+                        let _ = autostart::set(false);
+                    } else {
+                        self.settings.autostart = crate::elevation::elevated_task_has_logon_trigger();
+                    }
+                } else if self.settings.admin_mode {
+                    // Unelevated instance while admin task is registered: avoid double HKCU Run launch.
+                    self.settings.autostart = crate::elevation::elevated_task_has_logon_trigger();
+                    self.admin_status_note = Some((
+                        t(
+                            "Bitte im Admin-Modus ändern.",
+                            "Please change autostart while running in Admin mode.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
+                } else if !autostart::set(want) {
                     self.settings.autostart = autostart::is_enabled();
                 }
                 self.save_settings_now();
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            let is_admin = crate::elevation::is_elevated();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Admin-Modus (optional)", "Admin mode (optional)"))
+                        .font(FontId::proportional(TYPE_SM))
+                        .strong()
+                        .color(pal.ink),
+                );
+                draw_status_badge(
+                    ui,
+                    if is_admin {
+                        StatusIcon::Shield
+                    } else {
+                        StatusIcon::Check
+                    },
+                    if is_admin {
+                        t("Admin aktiv", "Admin active")
+                    } else {
+                        "Zero-Admin"
+                    },
+                    if is_admin { pal.ok } else { pal.ink_muted },
+                    if is_admin {
+                        pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 })
+                    } else {
+                        pal.input_ground
+                    },
+                    if is_admin {
+                        pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 })
+                    } else {
+                        pal.rule
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if is_admin {
+                        t("Zero-Admin", "Drop Admin")
+                    } else {
+                        t("Aktivieren", "Enable")
+                    };
+                    if ui
+                        .add(toggle_btn(lbl, is_admin, pal))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.toggle_admin_mode(ctx);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(t(
+                    "Schaltet Pro-App-Netzwerk (ETW) & alle App-Icons via Aufgabenplanung frei (ohne Dienst/Treiber).",
+                    "Unlocks per-app network rates (ETW) & all app icons via Task Scheduler (no service or driver).",
+                ))
+                .font(FontId::proportional(TYPE_XS))
+                .color(pal.ink_faint),
+            );
+            if let Some((ref note, is_err)) = self.admin_status_note {
+                ui.label(
+                    RichText::new(note)
+                        .font(FontId::proportional(TYPE_XS))
+                        .color(if is_err { pal.danger } else { pal.ink_muted }),
+                );
             }
         });
     }

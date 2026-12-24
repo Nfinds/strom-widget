@@ -2,12 +2,17 @@
 
 #[macro_use]
 mod i18n;
+mod app_icons;
 mod autostart;
 mod claude;
 mod daybook;
+mod elevation;
 mod endsession;
 mod format;
 mod gpu_vendors;
+mod hover_layout;
+mod hover_render;
+mod net_etw;
 mod power;
 mod procs;
 mod selftest;
@@ -34,7 +39,7 @@ use sensors::{HardwareSampler, PortScanOpts, SysMonView};
 use session::{SessionManager, SessionSummary, Spike};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::{
@@ -197,6 +202,487 @@ fn build_strip_snapshot(
         light_taskbar: false, // resolved live by taskbar_host from Registry / strip_theme_mode
         lang_en: settings.lang == "en",
         usd: settings.currency == "USD",
+    }
+}
+
+struct HoverSparkRings {
+    power: hover_layout::SparkRing,
+    cpu: hover_layout::SparkRing,
+    ram: hover_layout::SparkRing,
+    gpu: hover_layout::SparkRing,
+    net: hover_layout::SparkRing,
+}
+
+impl HoverSparkRings {
+    const fn new() -> Self {
+        Self {
+            power: hover_layout::SparkRing::new(),
+            cpu: hover_layout::SparkRing::new(),
+            ram: hover_layout::SparkRing::new(),
+            gpu: hover_layout::SparkRing::new(),
+            net: hover_layout::SparkRing::new(),
+        }
+    }
+
+    fn push(&mut self, watts: f64, sys: &SysMonView, gpu_fallback: Option<f64>) {
+        self.power.push(watts);
+        self.cpu.push(sys.cpu);
+        self.ram.push(sys.ram);
+        self.gpu.push(sys.gpu.or(gpu_fallback).unwrap_or(0.0));
+        self.net.push(sys.down);
+    }
+}
+
+fn fmt_gb_num(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_073_741_824.0;
+    format::fmt_dec(gb, if gb >= 100.0 { 0 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hover_snapshot(
+    kind: hover_layout::HoverKind,
+    reading: &ComputedReading,
+    sys: &SysMonView,
+    detail: Option<&sensors::HoverDetailData>,
+    rings: &HoverSparkRings,
+    today_cost_ct: f64,
+    session_cost_ct: f64,
+    month_proj_ct: f64,
+    settings: &Settings,
+) -> hover_layout::HoverSnapshot {
+    use hover_layout::{HoverKind, HoverRow, HoverSnapshot};
+
+    let en = settings.lang == "en";
+    let top_lbl = if en { "Top usage" } else { "H\u{00f6}chste Auslastung" };
+    let hist_lbl = if en { "View history" } else { "Verlauf anzeigen" };
+    let other_str = |n: usize| -> String {
+        if en {
+            if n == 1 { "1 other process".into() } else { format!("{n} other processes") }
+        } else if n == 1 {
+            "1 weiterer Prozess".into()
+        } else {
+            format!("{n} weitere Prozesse")
+        }
+    };
+
+    match kind {
+        HoverKind::Power => {
+            let ct_h = if reading.watts.is_finite() && settings.price_ct.is_finite() {
+                (reading.watts / 1000.0) * settings.price_ct
+            } else {
+                0.0
+            };
+            let (cv, cu) = format::fmt_ct_h_brief(ct_h);
+            let total_w = reading.watts.max(1.0);
+            let cpu_w = reading.parts.cpu.w.max(0.0);
+            let gpu_w = reading.parts.gpu.w.max(0.0);
+            let mon_w = reading.parts.mon.w.max(0.0);
+            let sys_psu_w = (reading.parts.rest.w + reading.parts.psu.w).max(0.0);
+            let tag_m = if en { "Measured" } else { "Gemessen" };
+            let tag_e = if en { "Estimated" } else { "Gesch\u{00e4}tzt" };
+            let rows = vec![
+                HoverRow {
+                    name: "CPU".into(),
+                    exe_path: None,
+                    count: 1,
+                    tag: Some(if reading.rapl { tag_m } else { tag_e }.into()),
+                    value_text: format!("{:.0} W", cpu_w),
+                    secondary_text: None,
+                    fraction: (cpu_w / total_w) as f32,
+                    category_icon: 1,
+                    accent_override: None,
+                },
+                HoverRow {
+                    name: "GPU".into(),
+                    exe_path: None,
+                    count: 1,
+                    tag: Some(if reading.nv { tag_m } else { tag_e }.into()),
+                    value_text: format!("{:.0} W", gpu_w),
+                    secondary_text: None,
+                    fraction: (gpu_w / total_w) as f32,
+                    category_icon: 2,
+                    accent_override: None,
+                },
+                HoverRow {
+                    name: if en { "Monitors" } else { "Monitore" }.into(),
+                    exe_path: None,
+                    count: reading
+                        .active_monitor_count
+                        .unwrap_or(settings.monitors.len())
+                        .max(1),
+                    tag: Some(tag_e.into()),
+                    value_text: format!("{:.0} W", mon_w),
+                    secondary_text: None,
+                    fraction: (mon_w / total_w) as f32,
+                    category_icon: 3,
+                    accent_override: None,
+                },
+                HoverRow {
+                    name: if en { "System & PSU" } else { "System & Netzteil" }.into(),
+                    exe_path: None,
+                    count: 1,
+                    tag: Some(tag_e.into()),
+                    value_text: format!("{:.0} W", sys_psu_w),
+                    secondary_text: None,
+                    fraction: (sys_psu_w / total_w) as f32,
+                    category_icon: 4,
+                    accent_override: None,
+                },
+            ];
+            HoverSnapshot {
+                kind,
+                title: if en { "Power" } else { "Strom" }.into(),
+                subtitle: format!("EU {}", power::class_of(reading.watts)),
+                hero_value: format!("{:.0}", reading.watts.max(0.0)),
+                hero_unit: "W".into(),
+                hero_label: format!("{cv} {cu}"),
+                hero_subline: None,
+                spark_samples: rings.power.as_vec(),
+                spark_fixed_100: false,
+                meta: [
+                    (if en { "Today" } else { "Heute" }.into(), format::fmt_euro(today_cost_ct), "".into()),
+                    ("Session".into(), format::fmt_euro(session_cost_ct), "".into()),
+                    (if en { "Month est." } else { "Monatsprogn." }.into(), format::fmt_euro(month_proj_ct), "".into()),
+                ],
+                section_title: if en { "Breakdown" } else { "Verbraucher" }.into(),
+                col1_header: "Watt".into(),
+                col2_header: None,
+                rows,
+                rest_summary: None,
+                rest_secondary: None,
+                cta_text: None,
+                footer_primary_label: if en { "Open Live" } else { "Live \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::Live,
+                footer_primary_sort: None,
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
+        HoverKind::Cpu => {
+            let mut rows = Vec::new();
+            let mut rest = None;
+            if let Some(d) = detail.filter(|x| x.kind == HoverKind::Cpu) {
+                let top_max = d.rows.first().map_or(1.0, |r| r.primary_val.max(0.5));
+                for r in &d.rows {
+                    rows.push(HoverRow {
+                        name: r.name.clone(),
+                        exe_path: r.exe_path.clone(),
+                        count: r.count,
+                        tag: None,
+                        value_text: format!("{}%", format::fmt_dec(r.primary_val, 1)),
+                        secondary_text: None,
+                        fraction: (r.primary_val / top_max).clamp(0.0, 1.0) as f32,
+                        category_icon: 0,
+                        accent_override: None,
+                    });
+                }
+                if d.rest_count > 0 {
+                    rest = Some((
+                        other_str(d.rest_count),
+                        format!("{}%", format::fmt_dec(d.rest_primary, 1)),
+                    ));
+                }
+            }
+            let ghz_str = sys
+                .cpu_ghz
+                .map(|g| format::fmt_dec(g, 2))
+                .unwrap_or_else(|| "\u{2013}".into());
+            let threads_str = if sys.cpu_threads > 0 {
+                sys.cpu_threads.to_string()
+            } else {
+                "\u{2013}".into()
+            };
+            HoverSnapshot {
+                kind,
+                title: "CPU".into(),
+                subtitle: sys.cpu_name.clone(),
+                hero_value: format!("{:.0}", sys.cpu.clamp(0.0, 100.0)),
+                hero_unit: "%".into(),
+                hero_label: if en { "Utilization" } else { "Auslastung" }.into(),
+                hero_subline: None,
+                spark_samples: rings.cpu.as_vec(),
+                spark_fixed_100: true,
+                meta: [
+                    (if en { "Clock" } else { "Takt" }.into(), ghz_str, "GHz".into()),
+                    (if en { "Power" } else { "Leistung" }.into(), format!("{:.0}", reading.parts.cpu.w.max(0.0)), "W".into()),
+                    ("Threads".into(), threads_str, "".into()),
+                ],
+                section_title: top_lbl.into(),
+                col1_header: "CPU".into(),
+                col2_header: None,
+                rows,
+                rest_summary: rest,
+                rest_secondary: None,
+                cta_text: None,
+                footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::System,
+                footer_primary_sort: Some(ProcSort::Cpu),
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
+        HoverKind::Ram => {
+            let mut rows = Vec::new();
+            let mut rest = None;
+            if let Some(d) = detail.filter(|x| x.kind == HoverKind::Ram) {
+                let top_max = d.rows.first().map_or(1.0, |r| r.primary_val.max(1.0));
+                for r in &d.rows {
+                    rows.push(HoverRow {
+                        name: r.name.clone(),
+                        exe_path: r.exe_path.clone(),
+                        count: r.count,
+                        tag: None,
+                        value_text: format::fmt_bytes(r.primary_val as u64),
+                        secondary_text: None,
+                        fraction: (r.primary_val / top_max).clamp(0.0, 1.0) as f32,
+                        category_icon: 0,
+                        accent_override: None,
+                    });
+                }
+                if d.rest_count > 0 {
+                    rest = Some((
+                        other_str(d.rest_count),
+                        format::fmt_bytes(d.rest_primary as u64),
+                    ));
+                }
+            }
+            let total_lbl = if sys.mem_total_b > 0 {
+                format!("{} GB", fmt_gb_num(sys.mem_total_b))
+            } else {
+                String::new()
+            };
+            HoverSnapshot {
+                kind,
+                title: if en { "Memory" } else { "Arbeitsspeicher" }.into(),
+                subtitle: total_lbl,
+                hero_value: format!("{:.0}", sys.ram.clamp(0.0, 100.0)),
+                hero_unit: "%".into(),
+                hero_label: if en { "Used" } else { "Prozent" }.into(),
+                hero_subline: None,
+                spark_samples: rings.ram.as_vec(),
+                spark_fixed_100: true,
+                meta: [
+                    (
+                        if en { "In use" } else { "In Verwendung" }.into(),
+                        if sys.mem_used_b > 0 { fmt_gb_num(sys.mem_used_b) } else { "\u{2013}".into() },
+                        "GB".into(),
+                    ),
+                    (
+                        if en { "Available" } else { "Verf\u{00fc}gbar" }.into(),
+                        if sys.mem_avail_b > 0 { fmt_gb_num(sys.mem_avail_b) } else { "\u{2013}".into() },
+                        "GB".into(),
+                    ),
+                    (
+                        if en { "Committed" } else { "Zugesichert" }.into(),
+                        if sys.mem_commit_b > 0 { fmt_gb_num(sys.mem_commit_b) } else { "\u{2013}".into() },
+                        "GB".into(),
+                    ),
+                ],
+                section_title: top_lbl.into(),
+                col1_header: if en { "Memory" } else { "Speicher" }.into(),
+                col2_header: None,
+                rows,
+                rest_summary: rest,
+                rest_secondary: None,
+                cta_text: None,
+                footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::System,
+                footer_primary_sort: Some(ProcSort::Ram),
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
+        HoverKind::Gpu => {
+            let mut rows = Vec::new();
+            let mut rest = None;
+            if let Some(d) = detail.filter(|x| x.kind == HoverKind::Gpu) {
+                let top_max = d.rows.first().map_or(1.0, |r| r.primary_val.max(0.5));
+                for r in &d.rows {
+                    rows.push(HoverRow {
+                        name: r.name.clone(),
+                        exe_path: r.exe_path.clone(),
+                        count: r.count,
+                        tag: r.tag.clone(),
+                        value_text: format!("{}%", format::fmt_dec(r.primary_val, 1)),
+                        secondary_text: None,
+                        fraction: (r.primary_val / top_max).clamp(0.0, 1.0) as f32,
+                        category_icon: 2,
+                        accent_override: None,
+                    });
+                }
+                if d.rest_count > 0 {
+                    rest = Some((
+                        other_str(d.rest_count),
+                        format!("{}%", format::fmt_dec(d.rest_primary, 1)),
+                    ));
+                }
+            }
+            let gpu_pct = sys.gpu.or(reading.gpu_util).unwrap_or(0.0);
+            let temp_str = sys
+                .gpu_temp
+                .or(reading.gpu_temp)
+                .map(|t| format!("{:.0}", t))
+                .unwrap_or_else(|| "\u{2013}".into());
+            let vram_str = if sys.gpu_vram_total_b > 0 {
+                format!(
+                    "{} / {}",
+                    fmt_gb_num(sys.gpu_vram_used_b),
+                    fmt_gb_num(sys.gpu_vram_total_b)
+                )
+            } else {
+                "\u{2013}".into()
+            };
+            let gpu_w_str = sys
+                .gpu_w
+                .map(|w| format!("{:.0}", w))
+                .unwrap_or_else(|| format!("{:.0}", reading.parts.gpu.w.max(0.0)));
+            HoverSnapshot {
+                kind,
+                title: "GPU".into(),
+                subtitle: sys.gpu_name.clone(),
+                hero_value: format!("{:.0}", gpu_pct.clamp(0.0, 100.0)),
+                hero_unit: "%".into(),
+                hero_label: if en { "Utilization" } else { "Auslastung" }.into(),
+                hero_subline: None,
+                spark_samples: rings.gpu.as_vec(),
+                spark_fixed_100: true,
+                meta: [
+                    (if en { "Temp" } else { "Temperatur" }.into(), temp_str, "\u{00b0}C".into()),
+                    (if en { "VRAM" } else { "Speicher" }.into(), vram_str, "GB".into()),
+                    (if en { "Power" } else { "Leistung" }.into(), gpu_w_str, "W".into()),
+                ],
+                section_title: top_lbl.into(),
+                col1_header: "GPU".into(),
+                col2_header: None,
+                rows,
+                rest_summary: rest,
+                rest_secondary: None,
+                cta_text: None,
+                footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::System,
+                footer_primary_sort: None,
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
+        HoverKind::Net => {
+            let etw_on = detail.is_some_and(|d| d.net_etw_active);
+            let mut rows = Vec::new();
+            let mut rest = None;
+            let mut rest_sec = None;
+            if let Some(d) = detail.filter(|x| x.kind == HoverKind::Net) {
+                let top_max = d
+                    .rows
+                    .first()
+                    .map_or(1.0, |r| (r.primary_val + r.secondary_val).max(1.0));
+                for r in &d.rows {
+                    let (v1, v2) = if etw_on {
+                        (
+                            format::fmt_rate(r.primary_val),
+                            Some(format::fmt_rate(r.secondary_val)),
+                        )
+                    } else {
+                        (format!("{:.0}", r.primary_val.max(0.0)), None)
+                    };
+                    rows.push(HoverRow {
+                        name: r.name.clone(),
+                        exe_path: r.exe_path.clone(),
+                        count: r.count,
+                        tag: None,
+                        value_text: v1,
+                        secondary_text: v2,
+                        fraction: ((r.primary_val + r.secondary_val) / top_max).clamp(0.0, 1.0)
+                            as f32,
+                        category_icon: 0,
+                        accent_override: None,
+                    });
+                }
+                if d.rest_count > 0 {
+                    if etw_on {
+                        rest = Some((other_str(d.rest_count), format::fmt_rate(d.rest_primary)));
+                        rest_sec = Some(format::fmt_rate(d.rest_secondary));
+                    } else {
+                        rest = Some((other_str(d.rest_count), format!("{:.0}", d.rest_primary)));
+                    }
+                }
+            }
+            let (dv, du) = format::fmt_rate_brief(sys.down);
+            let (uv, uu) = format::fmt_rate_brief(sys.up);
+            let if_type = match sys.net_if_type {
+                71 => "Wi-Fi",
+                6 => "Ethernet",
+                _ => {
+                    if sys.net_if.is_empty() { "\u{2013}" } else { &sys.net_if }
+                }
+            };
+            let speed_val = if sys.net_link_bps >= 1_000_000_000 {
+                (format::fmt_dec(sys.net_link_bps as f64 / 1e9, 1), "Gbps")
+            } else if sys.net_link_bps >= 1_000_000 {
+                (format!("{:.0}", sys.net_link_bps as f64 / 1e6), "Mbps")
+            } else {
+                ("\u{2013}".into(), "")
+            };
+            let cta = (!etw_on).then(|| {
+                if en {
+                    "Enable Admin Mode for per-app MB/s (no driver)".into()
+                } else {
+                    "Admin-Modus f\u{00fc}r Pro-App-MB/s aktivieren".into()
+                }
+            });
+            HoverSnapshot {
+                kind,
+                title: if en { "Network" } else { "Netzwerk" }.into(),
+                subtitle: if en { "All adapters" } else { "Alle Netzwerkadapter" }.into(),
+                hero_value: dv,
+                hero_unit: du.into(),
+                hero_label: String::new(),
+                hero_subline: Some(format!("{uv} {uu}")),
+                spark_samples: rings.net.as_vec(),
+                spark_fixed_100: false,
+                meta: [
+                    (
+                        if en { "Connection" } else { "Verbindung" }.into(),
+                        if sys.net_if.is_empty() { "\u{2013}".into() } else { sys.net_if.clone() },
+                        String::new(),
+                    ),
+                    (if en { "Type" } else { "Typ" }.into(), if_type.into(), String::new()),
+                    (
+                        if en { "Speed" } else { "Geschw." }.into(),
+                        speed_val.0,
+                        speed_val.1.into(),
+                    ),
+                ],
+                section_title: if etw_on {
+                    top_lbl.into()
+                } else if en {
+                    "Active sockets".into()
+                } else {
+                    "Aktive Verbindungen".into()
+                },
+                col1_header: if etw_on {
+                    if en { "Down" } else { "Empfangen" }.into()
+                } else if en {
+                    "Sockets".into()
+                } else {
+                    "Verbind.".into()
+                },
+                col2_header: etw_on.then(|| if en { "Up" } else { "Gesendet" }.into()),
+                rows,
+                rest_summary: rest,
+                rest_secondary: rest_sec,
+                cta_text: cta,
+                footer_primary_label: if en { "Open Network" } else { "Netzwerk \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::Net,
+                footer_primary_sort: None,
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
     }
 }
 
@@ -456,6 +942,8 @@ struct StromWidgetApp {
     // Native Win32 WS_CHILD | WS_EX_LAYERED pill strip host (active in normal taskbar mode).
     strip_host: Option<TaskbarStripHandle>,
     flyout_hwnd: isize,
+    /// Brief inline feedback shown next to the optional Admin Mode toggle in Settings.
+    admin_status_note: Option<(String, bool)>,
 
     // Window positioning & timing
     last_rect_sync: Option<Instant>,
@@ -645,11 +1133,26 @@ impl StromWidgetApp {
                     let mut bg_high_watt_alert_active = false;
                     let mut cached_monitor_count: usize =
                         taskbar::detect_active_monitor_count_fast();
+                    let mut hover_rings = HoverSparkRings::new();
+                    if let Some(ref sh) = strip_bg {
+                        let sh_shared = Arc::clone(&shared_bg);
+                        let sh_wake = Arc::clone(&wake_bg);
+                        sh.set_hover_wake_cb(Arc::new(move || {
+                            {
+                                let mut g = sh_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                g.wake_now = true;
+                            }
+                            sh_wake.notify_one();
+                        }));
+                    }
 
                     loop {
                         if shutdown_bg.load(Ordering::Acquire) {
                             break;
                         }
+                        let active_hover_u8 = strip_bg
+                            .as_ref()
+                            .map_or(0u8, |sh| sh.active_hover_kind());
                         let (settings_snap, port_opts, mut active_monitors) = {
                             let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                             let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
@@ -666,6 +1169,7 @@ impl StromWidgetApp {
                                     strip_shows_gpu: guard.settings_snap.sys_addon
                                         && guard.settings_snap.strip_gpu,
                                     mode_estimated: guard.settings_snap.mode == "estimated",
+                                    hover_kind: if expanded { 0 } else { active_hover_u8 },
                                 },
                                 guard.active_monitors.clone(),
                             )
@@ -737,44 +1241,70 @@ impl StromWidgetApp {
                         // Integrate and checkpoint directly on the sampler thread so `current.json`
                         // (~30 s) and `days.json` (~60 s) stay durable even while DPMS is Off or
                         // collapsed repaints are skipped for hours.
-                        let (session_cost_ct, dur_s, unseen_spikes, split_happened, spark_sig, spark_samples) =
-                            if shutdown_bg.load(Ordering::Acquire) {
-                                break;
+                        let (
+                            session_cost_ct,
+                            today_cost_ct,
+                            month_proj_ct,
+                            dur_s,
+                            unseen_spikes,
+                            split_happened,
+                            spark_sig,
+                            spark_samples,
+                        ) = if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        } else {
+                            let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut split = false;
+                            if bg_has_real_reading
+                                && endsession::woke_from_sleep(mgr.last_sample(), at_ms)
+                            {
+                                mgr.split_after_sleep();
+                                sampler.notify_wake_from_sleep();
+                                split = true;
+                            }
+                            bg_has_real_reading = true;
+                            mgr.add_with_timing(
+                                &reading,
+                                settings_snap.price_ct,
+                                net,
+                                at_ms,
+                                dt_s,
+                            );
+                            let spark = if settings_snap.strip_sparkline
+                                || theme::skin_layout(&settings_snap.theme)
+                                    == theme::SkinLayout::Cockpit
+                            {
+                                sparkline_sig_from_deque(&mgr.live)
                             } else {
-                                let mut mgr =
-                                    session_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                let mut split = false;
-                                if bg_has_real_reading
-                                    && endsession::woke_from_sleep(mgr.last_sample(), at_ms)
-                                {
-                                    mgr.split_after_sleep();
-                                    sampler.notify_wake_from_sleep();
-                                    split = true;
-                                }
-                                bg_has_real_reading = true;
-                                mgr.add_with_timing(
-                                    &reading,
-                                    settings_snap.price_ct,
-                                    net,
-                                    at_ms,
-                                    dt_s,
-                                );
-                                let spark = if settings_snap.strip_sparkline
-                                    || theme::skin_layout(&settings_snap.theme)
-                                        == theme::SkinLayout::Cockpit
-                                {
-                                    sparkline_sig_from_deque(&mgr.live)
-                                } else {
-                                    0
-                                };
-                                let samples = if settings_snap.strip_sparkline {
-                                    let skip = mgr.live.len().saturating_sub(24);
-                                    mgr.live.iter().skip(skip).map(|s| s.w).collect::<Vec<f64>>()
-                                } else {
-                                    Vec::new()
-                                };
-                                (mgr.s.cost, mgr.dur_s(), mgr.unseen(), split, spark, samples)
+                                0
                             };
+                            let samples = if settings_snap.strip_sparkline {
+                                let skip = mgr.live.len().saturating_sub(24);
+                                mgr.live.iter().skip(skip).map(|s| s.w).collect::<Vec<f64>>()
+                            } else {
+                                Vec::new()
+                            };
+                            let today = daybook::today();
+                            let t_cost = mgr.days.day(today).map_or(0.0, |d| d.cost);
+                            let m_proj = if active_hover_u8 == hover_layout::HoverKind::Power.to_u8()
+                            {
+                                daybook::month_projection(&mgr.days, today)
+                            } else {
+                                0.0
+                            };
+                            (
+                                mgr.s.cost,
+                                t_cost,
+                                m_proj,
+                                mgr.dur_s(),
+                                mgr.unseen(),
+                                split,
+                                spark,
+                                samples,
+                            )
+                        };
+
+                        hover_rings.push(reading.watts, &sampler.last_sys_view, reading.gpu_util);
 
                         let strip_sig = compute_strip_sig(
                             &reading,
@@ -802,6 +1332,21 @@ impl StromWidgetApp {
                                     spark_samples,
                                 );
                                 handle.push_snapshot(snap);
+                                if let Some(hk) = hover_layout::HoverKind::from_u8(active_hover_u8)
+                                {
+                                    let hsnap = build_hover_snapshot(
+                                        hk,
+                                        &reading,
+                                        &sys_snapshot,
+                                        sampler.last_hover_detail.as_ref(),
+                                        &hover_rings,
+                                        today_cost_ct,
+                                        session_cost_ct,
+                                        month_proj_ct,
+                                        &settings_snap,
+                                    );
+                                    handle.push_hover_snapshot(hsnap);
+                                }
                             }
                         }
 
@@ -852,7 +1397,7 @@ impl StromWidgetApp {
                             let base_ms = guard.settings_snap.strip_interval_ms.clamp(500, 5000);
                             let interval = if !display_on {
                                 DPMS_OFF_SAMPLE_INTERVAL
-                            } else if guard.expanded {
+                            } else if guard.expanded || active_hover_u8 != 0 {
                                 Duration::from_millis(base_ms.clamp(500, 1000))
                             } else {
                                 Duration::from_millis(base_ms)
@@ -967,6 +1512,7 @@ impl StromWidgetApp {
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host,
             flyout_hwnd: 0,
+            admin_status_note: None,
             last_rect_sync: None,
             initial_style_applied: false,
             strip_drag: None,
@@ -1118,6 +1664,86 @@ impl StromWidgetApp {
         }
     }
 
+    pub(crate) fn toggle_admin_mode(&mut self, ctx: &egui::Context) {
+        if !elevation::is_elevated() {
+            let helper_args = if self.settings.autostart {
+                "--install-elevated-task --autostart"
+            } else {
+                "--install-elevated-task"
+            };
+            match elevation::run_elevated_helper(helper_args) {
+                Ok(true) => {
+                    // Manage HKCU Run in the invoking user's process (safe for over-the-shoulder UAC).
+                    if self.settings.autostart {
+                        let _ = autostart::set(false);
+                    }
+                    self.settings.admin_mode = true;
+                    self.save_settings_now();
+                    release_single_instance();
+                    if elevation::launch_via_scheduled_task() {
+                        self.shutdown_cleanly();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        std::process::exit(0);
+                    }
+                    // Launch failed: re-claim mutex and keep the current Zero-Admin instance alive.
+                    let _ = claim_single_instance();
+                    self.admin_status_note = Some((
+                        t(
+                            "Aufgabe angelegt – bitte einmal neu starten.",
+                            "Task registered – please restart once.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
+                }
+                Ok(false) => {
+                    self.admin_status_note = Some((
+                        t(
+                            "UAC abgebrochen – weiter im Zero-Admin-Modus.",
+                            "UAC cancelled – staying in Zero-Admin mode.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    self.admin_status_note = Some((e, true));
+                }
+            }
+        } else {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let had_logon_trigger = elevation::elevated_task_has_logon_trigger();
+            if let Err(e) = elevation::remove_elevated_task_direct() {
+                self.admin_status_note = Some((e, true));
+                return;
+            }
+            if had_logon_trigger {
+                let _ = autostart::set(true);
+            }
+            self.settings.admin_mode = false;
+            self.settings.autostart = autostart::is_enabled();
+            self.save_settings_now();
+            release_single_instance();
+            if !exe.is_empty() && elevation::spawn_unelevated_exe(&exe, "--no-relaunch") {
+                self.shutdown_cleanly();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                std::process::exit(0);
+            }
+            // Launch failed: keep the current elevated instance alive cleanly.
+            let _ = claim_single_instance();
+            self.admin_status_note = Some((
+                t(
+                    "Admin-Aufgabe entfernt – beim nächsten Start Zero-Admin.",
+                    "Admin task removed – Zero-Admin on next launch.",
+                )
+                .to_string(),
+                false,
+            ));
+        }
+    }
+
     fn process_strip_commands(&mut self, ctx: &egui::Context) {
         let Some(handle) = self.strip_host.clone() else {
             return;
@@ -1134,6 +1760,18 @@ impl StromWidgetApp {
                             self.toggle_expand(ctx, Some(true));
                         }
                     }
+                }
+                StripCommand::OpenTabWithSort(tab, sort_opt) => {
+                    if let Some(s) = sort_opt {
+                        self.proc_sort = s;
+                    }
+                    self.switch_tab(tab);
+                    if !self.expanded {
+                        self.toggle_expand(ctx, Some(true));
+                    }
+                }
+                StripCommand::RequestEnableAdminMode => {
+                    self.toggle_admin_mode(ctx);
                 }
                 StripCommand::OffsetChanged(ofs) => {
                     self.settings.taskbar_offset_x = ofs;
@@ -1192,6 +1830,7 @@ impl StromWidgetApp {
         if let Some(ref handle) = self.strip_host {
             handle.shutdown();
         }
+        net_etw::stop_session_if_running();
         claude::cancel_active();
         if self.self_test_dir.is_none() {
             self.flush_settings_if_dirty(true);
@@ -1572,6 +2211,19 @@ impl eframe::App for StromWidgetApp {
     }
 }
 
+/// Holds the single-instance mutex handle so elevated/unelevated relaunches can release it cleanly.
+static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn release_single_instance() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    let raw = SINGLE_INSTANCE_MUTEX.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(raw as *mut _));
+        }
+    }
+}
+
 /// Only one widget per user session: two instances share the window title and would move
 /// each other's windows. Returns false if another instance already runs.
 fn claim_single_instance() -> bool {
@@ -1586,7 +2238,7 @@ fn claim_single_instance() -> bool {
                 }
                 false
             } else {
-                // Intentionally kept open until process exit so the named mutex remains held.
+                SINGLE_INSTANCE_MUTEX.store(handle.0 as isize, Ordering::Release);
                 true
             }
         }
@@ -1598,23 +2250,52 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut self_test_dir: Option<String> = None;
     let mut demo_data = false;
+    let mut install_elevated = false;
+    let mut remove_elevated = false;
+    let mut flag_autostart = false;
+    let mut elevated_launch = false;
+    let mut no_relaunch = false;
     // --zoom 2: render everything at 2x (sharper screenshots)
     let mut zoom: Option<f32> = None;
     for i in 0..args.len() {
-        if args[i] == "--self-test-screenshots" && i + 1 < args.len() {
-            self_test_dir = Some(args[i + 1].clone());
-        }
-        if args[i] == "--demo-data" {
-            demo_data = true;
-        }
-        if args[i] == "--zoom" && i + 1 < args.len() {
-            zoom = args[i + 1]
-                .parse::<f32>()
-                .ok()
-                .filter(|z| z.is_finite())
-                .map(|z| z.clamp(1.0, 4.0));
+        match args[i].as_str() {
+            "--self-test-screenshots" if i + 1 < args.len() => {
+                self_test_dir = Some(args[i + 1].clone());
+            }
+            "--demo-data" => demo_data = true,
+            "--install-elevated-task" => install_elevated = true,
+            "--remove-elevated-task" => remove_elevated = true,
+            "--autostart" => flag_autostart = true,
+            "--elevated-launch" => elevated_launch = true,
+            "--no-relaunch" => no_relaunch = true,
+            "--zoom" if i + 1 < args.len() => {
+                zoom = args[i + 1]
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|z| z.is_finite())
+                    .map(|z| z.clamp(1.0, 4.0));
+            }
+            _ => {}
         }
     }
+
+    // One-shot elevated helper invocations (triggered via UAC RunAs from Settings / Net hover card).
+    if install_elevated {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if exe.is_empty() || elevation::install_elevated_task_direct(&exe, flag_autostart).is_err() {
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if remove_elevated {
+        if elevation::remove_elevated_task_direct().is_err() {
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     // Auto-isolate %APPDATA% before loading settings or spawning any threads so
     // `--self-test-screenshots` NEVER reads or modifies the user's real %APPDATA%\Strom-Widget.
     let isolated_appdata = if self_test_dir.is_some() {
@@ -1636,8 +2317,25 @@ fn main() -> eframe::Result<()> {
     } else {
         Settings::load()
     };
+
+    // If user opted into Admin Mode and the scheduled task exists, transparently relaunch elevated.
+    if self_test_dir.is_none()
+        && !elevated_launch
+        && !no_relaunch
+        && settings.admin_mode
+        && !elevation::is_elevated()
+        && elevation::is_elevated_task_installed()
+    {
+        release_single_instance();
+        if elevation::launch_via_scheduled_task() {
+            return Ok(());
+        }
+        let _ = claim_single_instance();
+    }
+
     if self_test_dir.is_none() {
-        settings.autostart = autostart::is_enabled();
+        settings.autostart = autostart::is_enabled()
+            || (settings.admin_mode && elevation::elevated_task_has_logon_trigger());
     }
     i18n::set_en(settings.lang == "en");
     i18n::set_usd(settings.currency == "USD");
@@ -2007,6 +2705,7 @@ mod tests {
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host: None,
             flyout_hwnd: 0,
+            admin_status_note: None,
             last_rect_sync: None,
             initial_style_applied: true,
             strip_drag: None,
@@ -2188,6 +2887,7 @@ mod tests {
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host: None,
             flyout_hwnd: 0,
+            admin_status_note: None,
             last_rect_sync: None,
             initial_style_applied: true,
             strip_drag: None,

@@ -641,6 +641,29 @@ impl StromWidgetApp {
                     std::process::exit(1);
                 }
             }
+            // Generate and validate all 6 native Direct2D hover popover card previews.
+            let hover_specs = [
+                ("hover-power-dark", crate::hover_layout::HoverKind::Power, false),
+                ("hover-cpu-dark", crate::hover_layout::HoverKind::Cpu, false),
+                ("hover-ram-dark", crate::hover_layout::HoverKind::Ram, false),
+                ("hover-gpu-dark", crate::hover_layout::HoverKind::Gpu, false),
+                ("hover-net-dark", crate::hover_layout::HoverKind::Net, false),
+                ("hover-cpu-light", crate::hover_layout::HoverKind::Cpu, true),
+            ];
+            for (name, kind, is_light) in hover_specs {
+                let hsnap = demo_hover_snapshot(kind, is_light, crate::i18n::is_en());
+                let p = Path::new(&out_dir).join(format!("{name}.png"));
+                if let Err(e) = crate::hover_render::render_hover_to_png(&hsnap, 2.0, &p) {
+                    eprintln!("Self-test hover D2D render failed for {name}.png: {e}");
+                    cleanup_isolated_appdata(&self.self_test_isolated_appdata);
+                    std::process::exit(1);
+                }
+                if let Err(reason) = validate_saved_png(&p, 480, 400, None) {
+                    eprintln!("Self-test hover D2D validation failed for {name}.png: {reason}");
+                    cleanup_isolated_appdata(&self.self_test_isolated_appdata);
+                    std::process::exit(1);
+                }
+            }
             cleanup_isolated_appdata(&self.self_test_isolated_appdata);
             std::process::exit(0);
         }
@@ -830,6 +853,219 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
         })
         .collect(),
     );
+}
+
+/// Deterministic demo snapshots for all 5 native Direct2D hover popover cards.
+pub(crate) fn demo_hover_snapshot(
+    kind: crate::hover_layout::HoverKind,
+    light_taskbar: bool,
+    en: bool,
+) -> crate::hover_layout::HoverSnapshot {
+    use crate::hover_layout::{HoverKind, HoverRow, HoverSnapshot};
+    use crate::strip_layout::PillColors;
+
+    let pal = PillColors::for_taskbar(light_taskbar);
+    let top_lbl = if en { "Top usage" } else { "H\u{00f6}chste Auslastung" };
+    let hist_lbl = if en { "View history" } else { "Verlauf anzeigen" };
+
+    match kind {
+        HoverKind::Power => HoverSnapshot {
+            kind,
+            title: if en { "Power" } else { "Strom" }.into(),
+            subtitle: "EU B".into(),
+            hero_value: "201".into(),
+            hero_unit: "W".into(),
+            hero_label: "7.0 ct/h".into(),
+            hero_subline: None,
+            spark_samples: vec![
+                148.0, 155.0, 162.0, 178.0, 210.0, 232.0, 205.0, 192.0, 188.0, 201.0, 215.0, 201.0,
+            ],
+            spark_fixed_100: false,
+            meta: [
+                (if en { "Today" } else { "Heute" }.into(), if en { "0.84 \u{20ac}" } else { "0,84 \u{20ac}" }.into(), "".into()),
+                ("Session".into(), if en { "0.15 \u{20ac}" } else { "0,15 \u{20ac}" }.into(), "".into()),
+                (if en { "Month est." } else { "Monatsprogn." }.into(), if en { "26.40 \u{20ac}" } else { "26,40 \u{20ac}" }.into(), "".into()),
+            ],
+            section_title: if en { "Breakdown" } else { "Verbraucher" }.into(),
+            col1_header: "Watt".into(),
+            col2_header: None,
+            rows: vec![
+                HoverRow {
+                    name: "CPU".into(), exe_path: None, count: 1,
+                    tag: Some(if en { "Measured" } else { "Gemessen" }.into()),
+                    value_text: "50 W".into(), secondary_text: None, fraction: 0.25,
+                    category_icon: 1, accent_override: Some(pal.cpu),
+                },
+                HoverRow {
+                    name: "GPU".into(), exe_path: None, count: 1,
+                    tag: Some(if en { "Measured" } else { "Gemessen" }.into()),
+                    value_text: "37 W".into(), secondary_text: None, fraction: 0.18,
+                    category_icon: 2, accent_override: Some(pal.gpu),
+                },
+                HoverRow {
+                    name: if en { "Monitors" } else { "Monitore" }.into(), exe_path: None, count: 2,
+                    tag: Some(if en { "Estimated" } else { "Gesch\u{00e4}tzt" }.into()),
+                    value_text: "81 W".into(), secondary_text: None, fraction: 0.40,
+                    category_icon: 3, accent_override: Some(pal.warn),
+                },
+                HoverRow {
+                    name: if en { "System & PSU" } else { "System & Netzteil" }.into(), exe_path: None, count: 1,
+                    tag: Some(if en { "Estimated" } else { "Gesch\u{00e4}tzt" }.into()),
+                    value_text: "33 W".into(), secondary_text: None, fraction: 0.16,
+                    category_icon: 4, accent_override: Some(pal.ok),
+                },
+            ],
+            rest_summary: None,
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: if en { "Open Live" } else { "Live \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::Live,
+            footer_primary_sort: None,
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+        HoverKind::Cpu => HoverSnapshot {
+            kind,
+            title: "CPU".into(),
+            subtitle: "AMD Ryzen 7 7700X 8-Core".into(),
+            hero_value: "18".into(),
+            hero_unit: "%".into(),
+            hero_label: if en { "Utilization" } else { "Auslastung" }.into(),
+            hero_subline: None,
+            spark_samples: vec![
+                6.0, 9.0, 7.0, 14.0, 22.0, 12.0, 8.0, 11.0, 26.0, 18.0, 15.0, 18.0,
+            ],
+            spark_fixed_100: true,
+            meta: [
+                (if en { "Clock" } else { "Takt" }.into(), "4.92".into(), "GHz".into()),
+                (if en { "Power" } else { "Leistung" }.into(), "50".into(), "W".into()),
+                ("Threads".into(), "16".into(), "".into()),
+            ],
+            section_title: top_lbl.into(),
+            col1_header: "CPU".into(),
+            col2_header: None,
+            rows: vec![
+                HoverRow { name: "Brave Browser".into(), exe_path: None, count: 16, tag: None, value_text: "4.2%".into(), secondary_text: None, fraction: 1.0, category_icon: 0, accent_override: None },
+                HoverRow { name: "VS Code".into(), exe_path: None, count: 11, tag: None, value_text: "2.8%".into(), secondary_text: None, fraction: 0.67, category_icon: 0, accent_override: None },
+                HoverRow { name: "Discord".into(), exe_path: None, count: 6, tag: None, value_text: "1.4%".into(), secondary_text: None, fraction: 0.33, category_icon: 0, accent_override: None },
+                HoverRow { name: "Explorer".into(), exe_path: None, count: 1, tag: None, value_text: "0.7%".into(), secondary_text: None, fraction: 0.17, category_icon: 0, accent_override: None },
+                HoverRow { name: "Steam".into(), exe_path: None, count: 5, tag: None, value_text: "0.5%".into(), secondary_text: None, fraction: 0.12, category_icon: 0, accent_override: None },
+            ],
+            rest_summary: Some((if en { "76 other processes" } else { "76 weitere Prozesse" }.into(), "2.4%".into())),
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: Some(crate::ProcSort::Cpu),
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+        HoverKind::Ram => HoverSnapshot {
+            kind,
+            title: if en { "Memory" } else { "Arbeitsspeicher" }.into(),
+            subtitle: "31.1 GB".into(),
+            hero_value: "46".into(),
+            hero_unit: "%".into(),
+            hero_label: if en { "Used" } else { "Prozent" }.into(),
+            hero_subline: None,
+            spark_samples: vec![44.0, 44.5, 45.0, 45.2, 46.0, 45.8, 46.1, 46.0],
+            spark_fixed_100: true,
+            meta: [
+                (if en { "In use" } else { "In Verwendung" }.into(), "14.2".into(), "GB".into()),
+                (if en { "Available" } else { "Verf\u{00fc}gbar" }.into(), "16.9".into(), "GB".into()),
+                (if en { "Committed" } else { "Zugesichert" }.into(), "20.6".into(), "GB".into()),
+            ],
+            section_title: top_lbl.into(),
+            col1_header: if en { "Memory" } else { "Speicher" }.into(),
+            col2_header: None,
+            rows: vec![
+                HoverRow { name: "Brave Browser".into(), exe_path: None, count: 16, tag: None, value_text: "2.2 GB".into(), secondary_text: None, fraction: 1.0, category_icon: 0, accent_override: None },
+                HoverRow { name: "VS Code".into(), exe_path: None, count: 12, tag: None, value_text: "1.4 GB".into(), secondary_text: None, fraction: 0.64, category_icon: 0, accent_override: None },
+                HoverRow { name: "Discord".into(), exe_path: None, count: 6, tag: None, value_text: "640 MB".into(), secondary_text: None, fraction: 0.29, category_icon: 0, accent_override: None },
+                HoverRow { name: "Steam".into(), exe_path: None, count: 5, tag: None, value_text: "455 MB".into(), secondary_text: None, fraction: 0.21, category_icon: 0, accent_override: None },
+                HoverRow { name: "Proton VPN".into(), exe_path: None, count: 1, tag: None, value_text: "398 MB".into(), secondary_text: None, fraction: 0.18, category_icon: 0, accent_override: None },
+            ],
+            rest_summary: Some((if en { "248 other processes" } else { "248 weitere Prozesse" }.into(), "2.9 GB".into())),
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: Some(crate::ProcSort::Ram),
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+        HoverKind::Gpu => HoverSnapshot {
+            kind,
+            title: "GPU".into(),
+            subtitle: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+            hero_value: "19".into(),
+            hero_unit: "%".into(),
+            hero_label: if en { "Utilization" } else { "Auslastung" }.into(),
+            hero_subline: None,
+            spark_samples: vec![12.0, 28.0, 34.0, 16.0, 22.0, 14.0, 19.0, 15.0, 21.0, 19.0],
+            spark_fixed_100: true,
+            meta: [
+                (if en { "Temp" } else { "Temperatur" }.into(), "32".into(), "\u{00b0}C".into()),
+                (if en { "VRAM" } else { "Speicher" }.into(), "2.1 / 15.7".into(), "GB".into()),
+                (if en { "Power" } else { "Leistung" }.into(), "37".into(), "W".into()),
+            ],
+            section_title: top_lbl.into(),
+            col1_header: "GPU".into(),
+            col2_header: None,
+            rows: vec![
+                HoverRow { name: "Brave Browser".into(), exe_path: None, count: 16, tag: Some("Video Decode".into()), value_text: "5.6%".into(), secondary_text: None, fraction: 1.0, category_icon: 2, accent_override: None },
+                HoverRow { name: "Desktop Window Mgr".into(), exe_path: None, count: 1, tag: Some("3D".into()), value_text: "2.4%".into(), secondary_text: None, fraction: 0.43, category_icon: 2, accent_override: None },
+                HoverRow { name: "System".into(), exe_path: None, count: 1, tag: Some("Copy".into()), value_text: "1.1%".into(), secondary_text: None, fraction: 0.20, category_icon: 2, accent_override: None },
+                HoverRow { name: "VS Code".into(), exe_path: None, count: 4, tag: Some("3D".into()), value_text: "0.4%".into(), secondary_text: None, fraction: 0.08, category_icon: 2, accent_override: None },
+            ],
+            rest_summary: Some((if en { "2 other processes" } else { "2 weitere Prozesse" }.into(), "0.1%".into())),
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: None,
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+        HoverKind::Net => HoverSnapshot {
+            kind,
+            title: if en { "Network" } else { "Netzwerk" }.into(),
+            subtitle: if en { "All adapters" } else { "Alle Netzwerkadapter" }.into(),
+            hero_value: "31.2".into(),
+            hero_unit: "MB/s".into(),
+            hero_label: String::new(),
+            hero_subline: Some("283 KB/s".into()),
+            spark_samples: vec![0.4, 18.0, 2.0, 24.0, 0.8, 0.5, 0.6, 12.0, 31.2, 26.0],
+            spark_fixed_100: false,
+            meta: [
+                (if en { "Connection" } else { "Verbindung" }.into(), "Wi-Fi".into(), String::new()),
+                (if en { "Type" } else { "Typ" }.into(), "Wi-Fi".into(), String::new()),
+                (if en { "Speed" } else { "Geschw." }.into(), "1.2".into(), "Gbps".into()),
+            ],
+            section_title: top_lbl.into(),
+            col1_header: if en { "Down" } else { "Empfangen" }.into(),
+            col2_header: Some(if en { "Up" } else { "Gesendet" }.into()),
+            rows: vec![
+                HoverRow { name: "Proton VPN".into(), exe_path: None, count: 1, tag: None, value_text: "2.5 MB/s".into(), secondary_text: Some("19 KB/s".into()), fraction: 1.0, category_icon: 0, accent_override: None },
+                HoverRow { name: "Brave Browser".into(), exe_path: None, count: 16, tag: None, value_text: "2.4 MB/s".into(), secondary_text: Some("7 KB/s".into()), fraction: 0.96, category_icon: 0, accent_override: None },
+                HoverRow { name: "VS Code".into(), exe_path: None, count: 8, tag: None, value_text: "14 KB/s".into(), secondary_text: Some("6 KB/s".into()), fraction: 0.03, category_icon: 0, accent_override: None },
+                HoverRow { name: "Discord".into(), exe_path: None, count: 6, tag: None, value_text: "2 KB/s".into(), secondary_text: Some("1 KB/s".into()), fraction: 0.01, category_icon: 0, accent_override: None },
+            ],
+            rest_summary: Some((if en { "3 other processes" } else { "3 weitere Prozesse" }.into(), "2 KB/s".into())),
+            rest_secondary: Some("1 KB/s".into()),
+            cta_text: None,
+            footer_primary_label: if en { "Open Network" } else { "Netzwerk \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::Net,
+            footer_primary_sort: None,
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+    }
 }
 
 /// Seeds deterministic 28-day history, network volume, and archived sessions into the isolated

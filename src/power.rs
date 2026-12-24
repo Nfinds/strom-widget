@@ -93,6 +93,10 @@ pub struct Settings {
     /// Optional high-wattage alert threshold in watts (0.0 = disabled).
     #[serde(default)]
     pub high_watt_alert_w: f64,
+    /// Optional 1-click elevated mode via Windows Task Scheduler (`\Strom-Widget\Elevated`).
+    /// Default `false` (100% Zero-Admin). When enabled, unlocks ETW per-app network rates & all icons.
+    #[serde(default)]
+    pub admin_mode: bool,
 }
 
 /// Supported PSU efficiency rating identifiers.
@@ -192,6 +196,7 @@ impl Default for Settings {
             auto_probe_web_uis: false,
             psu_rating: default_psu_rating(),
             high_watt_alert_w: 0.0,
+            admin_mode: false,
         }
     }
 }
@@ -427,6 +432,9 @@ impl Settings {
                     .filter(|v| v.is_finite())
                 {
                     s.high_watt_alert_w = v.clamp(0.0, 5000.0);
+                }
+                if let Some(v) = obj.get("adminMode").and_then(|x| x.as_bool()) {
+                    s.admin_mode = v;
                 }
             }
         }

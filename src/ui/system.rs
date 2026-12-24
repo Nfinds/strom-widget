@@ -33,7 +33,7 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
 
 fn open_safe_url(url: &str) {
     if is_safe_http_url(url) {
-        let _ = open::that_detached(url);
+        crate::elevation::open_url_unelevated(url);
     }
 }
 
