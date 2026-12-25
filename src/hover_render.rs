@@ -174,7 +174,14 @@ impl HoverRenderer {
                 .map_err(|e| format!("Hover D2D1CreateFactory failed: {e}"))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("Hover DWriteCreateFactory failed: {e}"))?;
+            Self::with_factories(d2d, dwrite)
+        }
+    }
 
+    /// Creates a `HoverRenderer` reusing the existing `StripRenderer` Direct2D & DirectWrite
+    /// factories (avoids duplicate COM factory initialization on first hover).
+    pub fn with_factories(d2d: ID2D1Factory, dwrite: IDWriteFactory) -> Result<Self, String> {
+        unsafe {
             let make_fmt = |size: f32, weight, right: bool, trim: bool| -> Result<IDWriteTextFormat, String> {
                 let try_f = |name: PCWSTR| {
                     dwrite.CreateTextFormat(
@@ -341,21 +348,20 @@ impl HoverRenderer {
         let w_px = (layout.win_w * sf).ceil().max(1.0) as i32;
         let h_px = (layout.win_h * sf).ceil().max(1.0) as i32;
 
+        // Grow-only DIB capacity: never destroy/recreate DC+DIB when switching to a shorter card!
         if self
             .dib
             .as_ref()
-            .is_none_or(|d| d.w_px != w_px || d.h_px != h_px)
+            .is_none_or(|d| d.w_px != w_px || h_px > d.h_px)
         {
             self.dib = Some(HoverDib::new(w_px, h_px)?);
         }
 
-        // Pre-resolve icon pixels for visible rows (at most 5 entries, cached up to 32 total).
-        let mut row_icons: Vec<Option<Vec<u8>>> = Vec::with_capacity(layout.row_count);
+        // Pre-warm icon cache for visible rows (at most 5 entries, cached up to 32 total) so
+        // `draw_card` borrows `&[u8]` directly from `self.icons` with zero per-frame Vec clones.
         for row in snap.rows.iter().take(layout.row_count) {
             if let Some(ref exe) = row.exe_path {
-                row_icons.push(self.icons.get_or_extract(exe).map(|b| b.to_vec()));
-            } else {
-                row_icons.push(None);
+                self.icons.warm(exe);
             }
         }
 
@@ -365,7 +371,7 @@ impl HoverRenderer {
                 self.recreate_target()?;
             }
             let rt = self.rt.as_ref().unwrap();
-            match self.draw_card(rt, hdc, w_px, h_px, sf, snap, &layout, &row_icons, hover_target) {
+            match self.draw_card(rt, hdc, w_px, h_px, sf, snap, &layout, hover_target) {
                 Ok(()) => break,
                 Err(hr) if hr == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.rt = None;
@@ -393,7 +399,6 @@ impl HoverRenderer {
         sf: f32,
         snap: &HoverSnapshot,
         layout: &HoverLayoutRects,
-        row_icons: &[Option<Vec<u8>>],
         hover_target: HoverHitTarget,
     ) -> Result<(), i32> {
         let base: ID2D1RenderTarget = rt.cast().map_err(|e| e.code().0)?;
@@ -675,11 +680,15 @@ impl HoverRenderer {
                         accent
                     }
                 });
+                let icon_px = row
+                    .exe_path
+                    .as_deref()
+                    .and_then(|exe| self.icons.get_cached(exe));
                 self.draw_row(
                     base,
                     &brush,
                     row,
-                    row_icons.get(idx).and_then(|o| o.as_deref()),
+                    icon_px,
                     inner_l,
                     inner_r,
                     ry,
@@ -1368,7 +1377,8 @@ pub fn render_hover_to_png(snap: &HoverSnapshot, scale_factor: f32, path: &Path)
         .ok_or_else(|| "Hover DIB missing after render".to_string())?;
     let w = res.w_px as u32;
     let h = res.h_px as u32;
-    let bgra = dib.pixels();
+    let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let bgra = &dib.pixels()[..byte_len.min(dib.pixels().len())];
     let mut rgba = vec![0u8; bgra.len()];
     for (src, dst) in bgra
         .as_chunks::<4>()
@@ -1446,7 +1456,25 @@ mod tests {
         let mut r = HoverRenderer::new().expect("HoverRenderer init");
         let res = r.render(&snap, 1.0, HoverHitTarget::None).expect("render");
         assert!(res.w_px > 300 && res.h_px > 200);
-        assert!(r.dib.is_some());
+        let initial_cap_h = r.dib.as_ref().unwrap().h_px;
+        let initial_hdc = r.dib.as_ref().unwrap().hdc;
+
+        // Grow-only DIB check: switching to a taller card (5 rows) grows capacity; switching back
+        // to a shorter card (1 row) reuses the exact same DC/DIB handle without reallocation!
+        let mut tall = snap.clone();
+        tall.rows = vec![snap.rows[0].clone(); 5];
+        let res_tall = r.render(&tall, 1.0, HoverHitTarget::None).expect("render tall");
+        assert!(res_tall.h_px > res.h_px);
+        let tall_hdc = r.dib.as_ref().unwrap().hdc;
+        let tall_cap_h = r.dib.as_ref().unwrap().h_px;
+        assert!(tall_cap_h > initial_cap_h);
+        assert_ne!(tall_hdc, initial_hdc);
+
+        let res_short = r.render(&snap, 1.0, HoverHitTarget::None).expect("render short");
+        assert_eq!(res_short.h_px, res.h_px);
+        assert_eq!(r.dib.as_ref().unwrap().hdc, tall_hdc, "shorter card must reuse DIB without realloc");
+        assert_eq!(r.dib.as_ref().unwrap().h_px, tall_cap_h);
+
         r.release_surface();
         assert!(r.dib.is_none());
     }

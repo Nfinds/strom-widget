@@ -2,27 +2,38 @@
 //! (`"taskbar-strip"`).
 //!
 //! Architecture (strictly documented Microsoft Win32 APIs, clean-room MIT):
+//! - Permanent hidden top-level (`WS_POPUP`, NOT `HWND_MESSAGE`) `watcher_hwnd` receives
+//!   `HWND_BROADCAST` messages (`TaskbarCreated`, `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`),
+//!   allows them through UIPI (`ChangeWindowMessageFilterEx`), and owns `TIMER_WATCH_ID` so
+//!   Explorer crashes/restarts can never kill the watchdog or deadlock `GetMessageW`.
 //! - Child window inside `Shell_TrayWnd` or `Shell_SecondaryTrayWnd` so Windows Explorer manages
 //!   taskbar Z-order, fullscreen covering, and auto-hide natively with zero OpenGL wakeups.
 //! - Calls `AttachThreadInput(our_tid, shell_tid, FALSE)` immediately after creation so Explorer
 //!   and our thread never share an input queue (prevents UIPI freezes).
 //! - Renders through `StripRenderer` (Software Direct2D + DirectWrite Grayscale + premultiplied
-//!   BGRA) and commits via `UpdateLayeredWindow(..., ULW_ALPHA)`.
-//! - Handles `WM_MOUSEACTIVATE` -> `MA_NOACTIVATE`, hover tracking, smooth horizontal dragging,
-//!   per-pill clicks to open the matching `egui` flyout tab, native Win32 right-click menu,
-//!   `SystemUsesLightTheme` live sync, and `TaskbarCreated` Explorer-restart recovery.
+//!   BGRA) and commits via `UpdateLayeredWindow(..., ULW_ALPHA)`, rolling back `prev_frame` on any
+//!   ULW failure so the strip can never freeze invisible.
+//! - Instant hover cards (`<= 90 ms` initial open via 75 ms timer + 6-slot warm `hover_cache`,
+//!   `0 ms` pill-to-pill switch, shared D2D/DWrite factories, STA COM for `SHGetFileInfoW`).
 
-use crate::hover_layout::{hit_test_hover, HoverHitTarget, HoverKind, HoverLayoutRects, HoverSnapshot};
+use crate::app_icons::ComStaGuard;
+use crate::hover_layout::{
+    hit_test_hover, HoverHitTarget, HoverKind, HoverLayoutRects, HoverSnapshot, HOVER_CACHE_SLOTS,
+};
 use crate::hover_render::HoverRenderer;
 use crate::i18n::t;
 use crate::strip_layout::{hit_test_pill, LayoutPill, StripSnapshot};
 use crate::strip_render::{RenderOutcome, StripRenderer};
-use crate::taskbar::{query_taskbar_geometry, resolve_tray_hwnd};
+use crate::taskbar::{
+    compute_strip_child_x_pure, eq_utf16_ascii, offset_dip_from_child_x_pure,
+    query_taskbar_geometry, resolve_tray_hwnd, set_window_cloaked, StripPlacementInput,
+};
 use crate::{ActiveTab, ProcSort};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -39,46 +50,57 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetParent,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, UpdateLayeredWindow,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GW_HWNDPREV, HCURSOR, HWND_TOP,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 pub const STRIP_CLASS_NAME: PCWSTR = w!("StromWidgetTaskbarStrip");
 pub const HOVER_CLASS_NAME: PCWSTR = w!("StromWidgetHoverCard");
+pub const WATCHER_CLASS_NAME: PCWSTR = w!("StromWidgetTaskbarWatcher");
 
 const WM_APP_SYNC: u32 = WM_APP + 101;
 const WM_APP_CONFIG: u32 = WM_APP + 102;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 103;
 const WM_APP_HOVER_SYNC: u32 = WM_APP + 104;
+const WM_APP_REATTACH: u32 = WM_APP + 105;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CANCELMODE: u32 = 0x001F;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+
 const TIMER_WATCH_ID: usize = 1;
-const TIMER_WATCH_MS: u32 = 2000;
+const TIMER_WATCH_BOOT_MS: u32 = 500;
+const TIMER_WATCH_STEADY_MS: u32 = 2000;
+const BOOT_SETTLE_DURATION: Duration = Duration::from_secs(15);
+
 const TIMER_HOVER_OPEN: usize = 2;
-const TIMER_HOVER_OPEN_MS: u32 = 220;
+pub(crate) const TIMER_HOVER_OPEN_MS: u32 = 75;
 const TIMER_HOVER_CLOSE: usize = 3;
-const TIMER_HOVER_CLOSE_MS: u32 = 180;
+pub(crate) const TIMER_HOVER_CLOSE_MS: u32 = 200;
 const TIMER_HOVER_TRIM: usize = 4;
 const TIMER_HOVER_TRIM_MS: u32 = 10_000;
 const DRAG_THRESHOLD_PX: i32 = 5;
+
+const REATTACH_BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
+const TASKBAR_CREATED_SETTLE_MS: u64 = 350;
 
 // Context menu command IDs
 const CMD_OPEN: u32 = 1001;
 const CMD_PRESET_ALL: u32 = 1002;
 const CMD_PRESET_COMPACT: u32 = 1003;
 const CMD_PRESET_MINIMAL: u32 = 1004;
+const CMD_AUTO_POS: u32 = 1008;
 const CMD_SETTINGS: u32 = 1005;
 const CMD_GOODNIGHT: u32 = 1006;
 const CMD_QUIT: u32 = 1007;
@@ -89,6 +111,7 @@ pub enum StripCommand {
     OpenTabWithSort(ActiveTab, Option<ProcSort>),
     RequestEnableAdminMode,
     OffsetChanged(i32),
+    ResetAutoPos,
     ApplyPreset(&'static str),
     TriggerGoodNight,
     Quit,
@@ -99,6 +122,7 @@ pub struct StripHostConfig {
     pub visible: bool,
     pub secondary: bool,
     pub offset_x: i32,
+    pub auto_pos: bool,
     pub theme_mode: String, // "auto" | "dark" | "light"
     pub preset_active: Option<&'static str>,
 }
@@ -109,6 +133,7 @@ impl Default for StripHostConfig {
             visible: true,
             secondary: false,
             offset_x: 0,
+            auto_pos: true,
             theme_mode: "auto".to_string(),
             preset_active: Some("all"),
         }
@@ -117,7 +142,7 @@ impl Default for StripHostConfig {
 
 struct StripShared {
     snapshot: StripSnapshot,
-    hover_snapshot: Option<HoverSnapshot>,
+    hover_cache: [Option<HoverSnapshot>; HOVER_CACHE_SLOTS],
     hover_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     config: StripHostConfig,
     commands: VecDeque<StripCommand>,
@@ -127,10 +152,13 @@ struct StripShared {
 #[derive(Clone)]
 pub struct TaskbarStripHandle {
     shared: Arc<Mutex<StripShared>>,
+    watcher_hwnd: Arc<AtomicIsize>,
     strip_hwnd: Arc<AtomicIsize>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind: Arc<AtomicU8>,
+    displayed_offset_dip: Arc<AtomicI32>,
+    failed: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 }
@@ -139,22 +167,28 @@ impl TaskbarStripHandle {
     pub fn spawn(initial_cfg: StripHostConfig, egui_ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(StripShared {
             snapshot: StripSnapshot::default(),
-            hover_snapshot: None,
+            hover_cache: std::array::from_fn(|_| None),
             hover_wake_cb: None,
             config: initial_cfg,
             commands: VecDeque::new(),
         }));
+        let watcher_hwnd = Arc::new(AtomicIsize::new(0));
         let strip_hwnd = Arc::new(AtomicIsize::new(0));
         let flyout_hwnd = Arc::new(AtomicIsize::new(0));
         let flyout_open = Arc::new(AtomicBool::new(false));
         let hover_kind = Arc::new(AtomicU8::new(0));
+        let displayed_offset_dip = Arc::new(AtomicI32::new(i32::MIN));
+        let failed = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let shared_bg = Arc::clone(&shared);
+        let watcher_bg = Arc::clone(&watcher_hwnd);
         let strip_bg = Arc::clone(&strip_hwnd);
         let flyout_bg = Arc::clone(&flyout_hwnd);
         let flyout_open_bg = Arc::clone(&flyout_open);
         let hover_kind_bg = Arc::clone(&hover_kind);
+        let displayed_ofs_bg = Arc::clone(&displayed_offset_dip);
+        let failed_bg = Arc::clone(&failed);
         let shutdown_bg = Arc::clone(&shutdown);
         let ctx_bg = egui_ctx.clone();
 
@@ -163,10 +197,13 @@ impl TaskbarStripHandle {
             .spawn(move || {
                 run_strip_thread(
                     shared_bg,
+                    watcher_bg,
                     strip_bg,
                     flyout_bg,
                     flyout_open_bg,
                     hover_kind_bg,
+                    displayed_ofs_bg,
+                    failed_bg,
                     shutdown_bg,
                     ctx_bg,
                 );
@@ -174,12 +211,64 @@ impl TaskbarStripHandle {
 
         Self {
             shared,
+            watcher_hwnd,
             strip_hwnd,
             flyout_hwnd,
             flyout_open,
             hover_kind,
+            displayed_offset_dip,
+            failed,
             shutdown,
             egui_ctx,
+        }
+    }
+
+    /// Returns `true` if the native strip thread exited fatally (e.g., D2D/watcher init failure),
+    /// signaling `StromWidgetApp` to fall back cleanly to the compact egui window (`P1-4`).
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently rendered horizontal offset (DIP relative to tray), if known (`P2-8`).
+    pub fn current_displayed_offset_dip(&self) -> Option<i32> {
+        let v = self.displayed_offset_dip.load(Ordering::Acquire);
+        (v != i32::MIN).then_some(v)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_failed(failed_init: bool, egui_ctx: egui::Context) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(StripShared {
+                snapshot: StripSnapshot::default(),
+                hover_cache: std::array::from_fn(|_| None),
+                hover_wake_cb: None,
+                config: StripHostConfig::default(),
+                commands: VecDeque::new(),
+            })),
+            watcher_hwnd: Arc::new(AtomicIsize::new(0)),
+            strip_hwnd: Arc::new(AtomicIsize::new(0)),
+            flyout_hwnd: Arc::new(AtomicIsize::new(0)),
+            flyout_open: Arc::new(AtomicBool::new(false)),
+            hover_kind: Arc::new(AtomicU8::new(0)),
+            displayed_offset_dip: Arc::new(AtomicI32::new(i32::MIN)),
+            failed: Arc::new(AtomicBool::new(failed_init)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            egui_ctx,
+        }
+    }
+
+    fn post_to_thread(&self, msg: u32) {
+        // Prefer the permanent top-level watcher_hwnd so messages never drop during Explorer restart.
+        let raw = self.watcher_hwnd.load(Ordering::Acquire);
+        let target = if raw != 0 {
+            raw
+        } else {
+            self.strip_hwnd.load(Ordering::Acquire)
+        };
+        if target != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), msg, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -192,17 +281,34 @@ impl TaskbarStripHandle {
         self.hover_kind.load(Ordering::Acquire)
     }
 
-    pub fn push_hover_snapshot(&self, snap: HoverSnapshot) {
+    /// Updates all warm per-kind hover snapshots in one lock (zero Win32 message unless a card is open).
+    pub fn update_hover_cache(
+        &self,
+        cache_updates: [Option<HoverSnapshot>; HOVER_CACHE_SLOTS],
+        notify_active: bool,
+    ) {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            g.hover_snapshot = Some(snap);
-        }
-        let raw = self.strip_hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_HOVER_SYNC, WPARAM(0), LPARAM(0));
+            for (slot, maybe_snap) in g.hover_cache.iter_mut().zip(cache_updates) {
+                if let Some(snap) = maybe_snap {
+                    *slot = Some(snap);
+                }
             }
         }
+        if notify_active && self.hover_kind.load(Ordering::Acquire) != 0 {
+            self.post_to_thread(WM_APP_HOVER_SYNC);
+        }
+    }
+
+    pub fn push_hover_snapshot(&self, snap: HoverSnapshot) {
+        let idx = snap.kind.cache_idx();
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if idx < g.hover_cache.len() {
+                g.hover_cache[idx] = Some(snap);
+            }
+        }
+        self.post_to_thread(WM_APP_HOVER_SYNC);
     }
 
     pub fn set_flyout_hwnd(&self, hwnd_raw: isize) {
@@ -218,12 +324,7 @@ impl TaskbarStripHandle {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.snapshot = snap;
         }
-        let raw = self.strip_hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SYNC, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.post_to_thread(WM_APP_SYNC);
     }
 
     pub fn update_config(&self, cfg: StripHostConfig) {
@@ -231,12 +332,7 @@ impl TaskbarStripHandle {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.config = cfg;
         }
-        let raw = self.strip_hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_CONFIG, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.post_to_thread(WM_APP_CONFIG);
     }
 
     pub fn drain_commands(&self) -> Vec<StripCommand> {
@@ -246,12 +342,7 @@ impl TaskbarStripHandle {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let raw = self.strip_hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.post_to_thread(WM_APP_SHUTDOWN);
         let _ = &self.egui_ctx;
     }
 }
@@ -287,19 +378,64 @@ fn resolve_is_light(mode: &str, win_light: bool) -> bool {
     }
 }
 
+/// Pure, unit-testable hover transition decision used by both `strip_wnd_proc` and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoverTransition {
+    NoChange,
+    ArmOpenTimer(usize, u32),
+    SwitchImmediately(usize),
+    ScheduleClose(u32),
+    CancelPendingOpen,
+}
+
+pub(crate) fn evaluate_pill_hover_transition(
+    prev_hover_idx: Option<usize>,
+    next_hover_idx: Option<usize>,
+    hover_card_visible: bool,
+    flyout_open: bool,
+) -> HoverTransition {
+    if next_hover_idx == prev_hover_idx {
+        return HoverTransition::NoChange;
+    }
+    match next_hover_idx {
+        Some(idx) => {
+            if hover_card_visible && !flyout_open {
+                HoverTransition::SwitchImmediately(idx)
+            } else if !flyout_open {
+                HoverTransition::ArmOpenTimer(idx, TIMER_HOVER_OPEN_MS)
+            } else {
+                HoverTransition::CancelPendingOpen
+            }
+        }
+        None => {
+            if hover_card_visible {
+                HoverTransition::ScheduleClose(TIMER_HOVER_CLOSE_MS)
+            } else {
+                HoverTransition::CancelPendingOpen
+            }
+        }
+    }
+}
+
 struct StripWinState {
     shared: Arc<Mutex<StripShared>>,
+    strip_hwnd_out: Arc<AtomicIsize>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind_out: Arc<AtomicU8>,
+    displayed_offset_out: Arc<AtomicI32>,
+    shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
     hinst: HINSTANCE,
     renderer: StripRenderer,
     hover_renderer: Option<HoverRenderer>,
     self_cell_ptr: *const RefCell<StripWinState>,
+    watcher_hwnd: HWND,
     hwnd: HWND,
     hover_hwnd: HWND,
     parent_hwnd: HWND,
+    hcur_arrow: HCURSOR,
+    hcur_hand: HCURSOR,
     secondary: bool,
     visible: bool,
     win_light: bool,
@@ -309,8 +445,9 @@ struct StripWinState {
     h_px: i32,
     tb_h_dip: f32,
     scale_factor: f32,
-    last_tb_sig: (i32, i32, i32, i32, i32, i32),
+    last_tb_sig: (i32, i32, i32, i32, i32, i32, bool),
     last_child_pos: (i32, i32),
+    last_hover_rect: (i32, i32, i32, i32),
     hover_idx: Option<usize>,
     pending_hover_idx: Option<usize>,
     active_hover_kind: Option<HoverKind>,
@@ -326,10 +463,18 @@ struct StripWinState {
     drag_start_x: i32,
     drag_start_offset: i32,
     need_reattach: bool,
+    reattach_delay_ms: u64,
+    backoff_idx: usize,
+    boot_settle_until: Instant,
+    watch_interval_ms: u32,
+    invisible_strikes: u8,
+    last_present_failed: bool,
     menu_open: bool,
     pending_shutdown: bool,
 }
 
+/// Pushes a command to the UI thread and wakes `eframe`/`winit` cleanly without ever flashing a
+/// stale or compact framebuffer (`F-08`).
 fn push_cmd_and_wake_ctx(
     shared: &Arc<Mutex<StripShared>>,
     flyout_hwnd: &Arc<AtomicIsize>,
@@ -338,19 +483,34 @@ fn push_cmd_and_wake_ctx(
     cmd: StripCommand,
     want_show_flyout: bool,
 ) {
+    if want_show_flyout {
+        // Lift Windows Efficiency Mode FIRST so the UI thread wakes at full clock speed.
+        crate::set_eco_qos(false);
+    }
+    let is_quit = matches!(cmd, StripCommand::Quit);
     {
         let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
         g.commands.push_back(cmd);
     }
-    // Only show/focus the flyout when opening — never re-show or steal focus while closing!
-    if want_show_flyout && !flyout_open.load(Ordering::Acquire) {
-        let fraw = flyout_hwnd.load(Ordering::Acquire);
-        if fraw != 0 {
-            let fhwnd = HWND(fraw as *mut _);
-            unsafe {
-                let _ = ShowWindow(fhwnd, SW_SHOW);
-                let _ = SetForegroundWindow(fhwnd);
+
+    let fraw = flyout_hwnd.load(Ordering::Acquire);
+    if fraw != 0 {
+        let fhwnd = HWND(fraw as *mut _);
+        unsafe {
+            if is_quit {
+                let _ = PostMessageW(fhwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            } else if want_show_flyout
+                && !flyout_open.load(Ordering::Acquire)
+                && !IsWindowVisible(fhwnd).as_bool()
+            {
+                // P1-5: Only call `SW_SHOWNOACTIVATE` for `want_show_flyout` commands AND only
+                // when DWM cloaking succeeded (`DWMWA_CLOAK = 1`), so non-show commands never
+                // touch window visibility and non-DWM environments never flash uncloaked!
+                if set_window_cloaked(fhwnd, true) {
+                    let _ = ShowWindow(fhwnd, SW_SHOWNOACTIVATE);
+                }
             }
+            let _ = PostMessageW(fhwnd, WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
     egui_ctx.request_repaint();
@@ -365,9 +525,9 @@ unsafe fn run_context_menu_unborrowed(
     flyout_open: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
-    let preset_active = {
+    let (preset_active, auto_pos) = {
         let g = shared.lock().unwrap_or_else(|e| e.into_inner());
-        g.config.preset_active
+        (g.config.preset_active, g.config.auto_pos)
     };
     let Ok(menu) = CreatePopupMenu() else {
         return;
@@ -396,6 +556,11 @@ unsafe fn run_context_menu_unborrowed(
         preset_active == Some("minimal"),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(
+        CMD_AUTO_POS,
+        t("Auto-Position", "Auto-Position"),
+        auto_pos,
+    );
     add_item(CMD_SETTINGS, t("Einstellungen", "Settings"), false);
     add_item(CMD_GOODNIGHT, t("Gute Nacht (Beleg)", "Good night (receipt)"), false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -448,6 +613,14 @@ unsafe fn run_context_menu_unborrowed(
             StripCommand::ApplyPreset("minimal"),
             false,
         ),
+        CMD_AUTO_POS => push_cmd_and_wake_ctx(
+            &shared,
+            &flyout_hwnd,
+            &flyout_open,
+            &egui_ctx,
+            StripCommand::ResetAutoPos,
+            false,
+        ),
         CMD_SETTINGS => push_cmd_and_wake_ctx(
             &shared,
             &flyout_hwnd,
@@ -476,17 +649,22 @@ unsafe fn run_context_menu_unborrowed(
     }
 }
 
-/// Raises `hwnd` to `HWND_TOP` if Explorer's Win11 XAML taskbar surface sits above it in sibling
-/// Z-order, avoiding Z-order ping-pong with other third-party taskbar child widgets.
+/// Raises `hwnd` to `HWND_TOP` if Explorer's Win11 XAML taskbar surface (`DesktopWindowContentBridge`
+/// or `InputSiteWindowClass`) sits above it in sibling Z-order. Zero heap allocations.
 unsafe fn ensure_above_xaml_bridge(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
     let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
     let mut buf = [0u16; 96];
     let mut steps = 0;
-    while !cur.0.is_null() && steps < 16 {
+    while !cur.0.is_null() && steps < 32 {
         let len = (GetClassNameW(cur, &mut buf).max(0) as usize).min(buf.len());
         if len > 0 {
-            let cls = String::from_utf16_lossy(&buf[..len]);
-            if cls == "Windows.UI.Composition.DesktopWindowContentBridge" {
+            let slice = &buf[..len];
+            if eq_utf16_ascii(slice, "Windows.UI.Composition.DesktopWindowContentBridge")
+                || eq_utf16_ascii(slice, "InputSiteWindowClass")
+            {
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -526,15 +704,126 @@ impl StripWinState {
         }
     }
 
+    fn set_watch_timer_interval(&mut self, interval_ms: u32) {
+        if self.watch_interval_ms == interval_ms || self.watcher_hwnd.0.is_null() {
+            return;
+        }
+        self.watch_interval_ms = interval_ms;
+        unsafe {
+            let _ = SetTimer(self.watcher_hwnd, TIMER_WATCH_ID, interval_ms, None);
+        }
+    }
+
+    /// 6-point self-healing health invariant run on `TIMER_WATCH_ID` and `WM_DISPLAYCHANGE`.
+    fn verify_strip_health(&mut self) {
+        if self.menu_open || self.pending_shutdown {
+            return;
+        }
+
+        // Transition watch timer from 500 ms boot-settle to 2000 ms steady-state after 15 s.
+        if self.watch_interval_ms == TIMER_WATCH_BOOT_MS && Instant::now() >= self.boot_settle_until {
+            self.set_watch_timer_interval(TIMER_WATCH_STEADY_MS);
+        }
+
+        let cfg_visible = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.config.visible
+        };
+
+        unsafe {
+            // 1. Strip child HWND must exist.
+            if self.hwnd.0.is_null() || !IsWindow(self.hwnd).as_bool() {
+                self.hide_hover_card(true);
+                self.need_reattach = true;
+                return;
+            }
+            // 2. Parent taskbar HWND must exist.
+            if self.parent_hwnd.0.is_null() || !IsWindow(self.parent_hwnd).as_bool() {
+                self.hide_hover_card(true);
+                self.need_reattach = true;
+                return;
+            }
+            // 3. Expected taskbar HWND must match (auto-upgrades from Shell_TrayWnd fallback
+            //    to Shell_SecondaryTrayWnd as soon as the secondary taskbar appears after boot!).
+            let expected = resolve_tray_hwnd(self.secondary);
+            if expected.0.is_null() || expected != self.parent_hwnd {
+                self.hide_hover_card(true);
+                self.need_reattach = true;
+                return;
+            }
+            // 4. Child must still be parented to our expected taskbar HWND.
+            let cur_parent = GetParent(self.hwnd).unwrap_or_default();
+            if cur_parent != self.parent_hwnd {
+                self.hide_hover_card(true);
+                self.need_reattach = true;
+                return;
+            }
+            // 5. Visibility invariant with 1 inline recovery attempt and 2-strike reattach.
+            if cfg_visible && !IsWindowVisible(self.hwnd).as_bool() {
+                self.invisible_strikes = self.invisible_strikes.saturating_add(1);
+                if self.invisible_strikes >= 2 {
+                    self.invisible_strikes = 0;
+                    self.hide_hover_card(true);
+                    self.need_reattach = true;
+                    return;
+                }
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                ensure_above_xaml_bridge(self.hwnd);
+                self.visible = false;
+                self.render_and_present(true);
+                return;
+            } else if cfg_visible {
+                self.invisible_strikes = 0;
+            }
+        }
+
+        // Theme change check + retry any previously failed UpdateLayeredWindow commit.
+        let next_light = read_windows_taskbar_is_light();
+        if next_light != self.win_light {
+            self.win_light = next_light;
+            self.render_and_present(true);
+            if self.hover_card_visible {
+                self.render_and_present_hover();
+            }
+        } else if self.last_present_failed {
+            self.render_and_present(true);
+        } else {
+            self.render_and_present(false);
+        }
+
+        // 6. Keep strip above Win11 XAML bridge.
+        if self.visible {
+            unsafe {
+                ensure_above_xaml_bridge(self.hwnd);
+            }
+        }
+        if self.hover_card_visible && self.flyout_open.load(Ordering::Acquire) {
+            self.hide_hover_card(true);
+        }
+    }
+
     fn hide_hover_card(&mut self, clear_pending: bool) {
         if clear_pending {
             self.pending_hover_idx = None;
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_HOVER_OPEN);
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_HOVER_OPEN);
+                }
             }
         }
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+            }
         }
         let was_active = self.hover_card_visible || self.active_hover_kind.is_some();
         self.hover_card_visible = false;
@@ -542,25 +831,26 @@ impl StripWinState {
         self.active_hover_kind = None;
         self.active_hover_pill_idx = None;
         self.hover_hit_target = HoverHitTarget::None;
+        self.last_hover_rect = (0, 0, 0, 0);
         self.hover_kind_out.store(0, Ordering::Release);
         if !self.hover_hwnd.0.is_null() {
             unsafe {
                 let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
             }
         }
-        if was_active {
+        if was_active && !self.hwnd.0.is_null() {
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_HOVER_TRIM, TIMER_HOVER_TRIM_MS, None);
             }
         }
     }
 
+    /// Pre-creates hidden `hover_hwnd` + `HoverRenderer` sharing `StripRenderer`'s D2D/DWrite
+    /// factories (zero DIB allocation until first render!).
     fn ensure_hover_window(&mut self) -> bool {
-        if !self.hover_hwnd.0.is_null() && unsafe { IsWindow(self.hover_hwnd).as_bool() } {
-            return true;
-        }
         if self.hover_renderer.is_none() {
-            match HoverRenderer::new() {
+            let (d2d, dwrite) = self.renderer.factories();
+            match HoverRenderer::with_factories(d2d, dwrite) {
                 Ok(r) => self.hover_renderer = Some(r),
                 Err(_e) => {
                     #[cfg(debug_assertions)]
@@ -568,6 +858,9 @@ impl StripWinState {
                     return false;
                 }
             }
+        }
+        if !self.hover_hwnd.0.is_null() && unsafe { IsWindow(self.hover_hwnd).as_bool() } {
+            return true;
         }
         let raw_ptr = self.self_cell_ptr;
         let hwnd = unsafe {
@@ -608,12 +901,16 @@ impl StripWinState {
         self.hover_card_visible = true;
         self.hover_hit_target = HoverHitTarget::None;
         self.hover_kind_out.store(next_kind.to_u8(), Ordering::Release);
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_HOVER_TRIM);
-            let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_TRIM);
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_CLOSE);
+            }
         }
-        self.fire_hover_wake();
+        // Frame 0 (< 5 ms): render & present immediately from warm `hover_cache[next_kind]`.
         self.render_and_present_hover();
+        // Trigger async live row refresh on sampler thread (hover-detail-only fast path).
+        self.fire_hover_wake();
     }
 
     fn render_and_present_hover(&mut self) {
@@ -623,19 +920,26 @@ impl StripWinState {
         let Some(want_kind) = self.active_hover_kind else {
             return;
         };
-        let snap_opt = {
+        let (snap_opt, theme_mode) = {
             let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            g.hover_snapshot
-                .as_ref()
+            let slot = g
+                .hover_cache
+                .get(want_kind.cache_idx())
+                .and_then(|o| o.as_ref())
                 .filter(|s| s.kind == want_kind)
-                .cloned()
+                .cloned();
+            (slot, g.config.theme_mode.clone())
         };
         let Some(mut snap) = snap_opt else {
+            // P2-3: hide stale previous card when switching to an uncached pill while keeping
+            // `active_hover_kind` active so the incoming live `WM_APP_HOVER_SYNC` opens it cleanly.
+            if !self.hover_hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
+                }
+            }
+            self.last_hover_rect = (0, 0, 0, 0);
             return;
-        };
-        let theme_mode = {
-            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            g.config.theme_mode.clone()
         };
         snap.light_taskbar = resolve_is_light(&theme_mode, self.win_light);
         if !self.ensure_hover_window() {
@@ -653,6 +957,9 @@ impl StripWinState {
             }
         };
         let (x_px, y_px) = self.compute_hover_screen_pos(res.w_px, res.h_px);
+        let next_rect = (x_px, y_px, res.w_px, res.h_px);
+        let geom_changed = next_rect != self.last_hover_rect;
+        self.last_hover_rect = next_rect;
         self.last_hover_layout = Some(res.layout);
         self.last_hover_snap = Some(snap);
 
@@ -680,16 +987,74 @@ impl StripWinState {
                 Some(&blend),
                 ULW_ALPHA,
             );
-            let _ = SetWindowPos(
+            if geom_changed || !IsWindowVisible(self.hover_hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    self.hover_hwnd,
+                    HWND_TOPMOST,
+                    x_px,
+                    y_px,
+                    res.w_px,
+                    res.h_px,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(self.hover_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    /// Fast in-place re-render on hover card button highlight changes (`WM_MOUSEMOVE`/`WM_MOUSELEAVE`):
+    /// uses `self.last_hover_snap` directly without locking `shared` or calling `SetWindowPos`/`ShowWindow`.
+    fn rerender_hover_in_place(&mut self) {
+        if !self.hover_card_visible || self.hover_hwnd.0.is_null() {
+            return;
+        }
+        let Some(ref snap) = self.last_hover_snap else {
+            return;
+        };
+        let Some(ref mut hr) = self.hover_renderer else {
+            return;
+        };
+        let Ok(res) = hr.render(snap, self.scale_factor, self.hover_hit_target) else {
+            return;
+        };
+        self.last_hover_layout = Some(res.layout);
+        let (x_px, y_px, prev_w, prev_h) = self.last_hover_rect;
+        unsafe {
+            let dst = POINT { x: x_px, y: y_px };
+            let sz = SIZE {
+                cx: res.w_px,
+                cy: res.h_px,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
                 self.hover_hwnd,
-                HWND_TOPMOST,
-                x_px,
-                y_px,
-                res.w_px,
-                res.h_px,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                HDC::default(),
+                Some(&dst),
+                Some(&sz),
+                res.hdc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
             );
-            let _ = ShowWindow(self.hover_hwnd, SW_SHOWNOACTIVATE);
+            if res.w_px != prev_w || res.h_px != prev_h {
+                self.last_hover_rect = (x_px, y_px, res.w_px, res.h_px);
+                let _ = SetWindowPos(
+                    self.hover_hwnd,
+                    HWND_TOPMOST,
+                    x_px,
+                    y_px,
+                    res.w_px,
+                    res.h_px,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
     }
 
@@ -738,16 +1103,10 @@ impl StripWinState {
         (x, y)
     }
 
-    fn compute_child_x(&self, tb_left: i32, tb_right: i32, tray_left: i32, offset_x: i32) -> i32 {
-        let sf = self.scale_factor.clamp(1.0, 4.0);
-        let offset_px = (offset_x as f32 * sf).round() as i32;
-        let gap_px = (8.0 * sf).round() as i32;
-        let min_x = (40.0 * sf).round() as i32;
-        let max_x = ((tb_right - tb_left) - self.w_px - (12.0 * sf).round() as i32).max(min_x);
-        ((tray_left - tb_left) - gap_px + offset_px - self.w_px).clamp(min_x, max_x)
-    }
-
     fn render_and_present(&mut self, force: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
         let (mut snap, cfg) = {
             let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (g.snapshot.clone(), g.config.clone())
@@ -770,6 +1129,12 @@ impl StripWinState {
         let Some(tb) = query_taskbar_geometry(self.secondary) else {
             return;
         };
+        if tb.tray_hwnd != self.parent_hwnd {
+            // Parent taskbar diverged (e.g. secondary taskbar just appeared) -> reattach cleanly.
+            self.need_reattach = true;
+            return;
+        }
+
         let sf = tb.scale_factor.clamp(1.0, 4.0);
         let tb_h_dip = (tb.height() as f32 / sf).clamp(36.0, 72.0);
         let tb_sig = (
@@ -779,12 +1144,13 @@ impl StripWinState {
             tb.taskbar_bottom,
             tb.tray_left,
             (sf * 100.0) as i32,
+            tb.centered,
         );
         self.scale_factor = sf;
         self.tb_h_dip = tb_h_dip;
 
         snap.light_taskbar = resolve_is_light(&cfg.theme_mode, self.win_light);
-        let geometry_changed = tb_sig != self.last_tb_sig || force;
+        let geometry_changed = tb_sig != self.last_tb_sig || force || self.last_present_failed;
         self.last_tb_sig = tb_sig;
 
         let prev_w = self.w_px;
@@ -814,17 +1180,31 @@ impl StripWinState {
         self.w_px = w_px;
         self.h_px = h_px;
 
-        let child_x = self.compute_child_x(tb.taskbar_left, tb.taskbar_right, tb.tray_left, cfg.offset_x);
+        let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
+        let child_x = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: (tb.taskbar_right - tb.taskbar_left).max(200),
+            tray_rel_left_px: tray_rel,
+            strip_w_px: w_px,
+            scale_factor: sf,
+            is_secondary: tb.is_secondary,
+            taskbar_centered: tb.centered,
+            auto_pos: cfg.auto_pos,
+            manual_offset_dip: cfg.offset_x,
+        });
+        let disp_ofs = offset_dip_from_child_x_pure(child_x, w_px, tray_rel, sf);
+        self.displayed_offset_out.store(disp_ofs, Ordering::Release);
         let tb_h_px = tb.height().max(h_px);
         let child_y = ((tb_h_px - h_px) / 2).max(0);
         let pos_changed = self.last_child_pos != (child_x, child_y);
 
         unsafe {
-            if !self.visible || geometry_changed || prev_w != w_px || prev_h != h_px || pos_changed {
+            let need_geom =
+                !self.visible || geometry_changed || prev_w != w_px || prev_h != h_px || pos_changed;
+            if need_geom {
                 let size_flag = if prev_w == w_px && prev_h == h_px {
                     SWP_NOSIZE
                 } else {
-                    windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+                    SET_WINDOW_POS_FLAGS(0)
                 };
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -835,7 +1215,8 @@ impl StripWinState {
                     h_px,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | size_flag,
                 );
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                ensure_above_xaml_bridge(self.hwnd);
                 self.last_child_pos = (child_x, child_y);
                 self.visible = true;
             }
@@ -851,7 +1232,7 @@ impl StripWinState {
                     SourceConstantAlpha: 255,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-                if let Err(_e) = UpdateLayeredWindow(
+                match UpdateLayeredWindow(
                     self.hwnd,
                     HDC::default(),
                     None,
@@ -862,8 +1243,18 @@ impl StripWinState {
                     Some(&blend),
                     ULW_ALPHA,
                 ) {
-                    #[cfg(debug_assertions)]
-                    eprintln!("Strom-Widget UpdateLayeredWindow failed: {_e}");
+                    Ok(()) => {
+                        self.last_present_failed = false;
+                        self.backoff_idx = 0;
+                    }
+                    Err(_e) => {
+                        // F-03: roll back `prev_frame` so next tick retries ULW instead of
+                        // permanently freezing invisible on a single transient logon/DWM error!
+                        self.renderer.invalidate_frame();
+                        self.last_present_failed = true;
+                        #[cfg(debug_assertions)]
+                        eprintln!("Strom-Widget UpdateLayeredWindow failed: {_e}");
+                    }
                 }
             }
         }
@@ -882,7 +1273,7 @@ unsafe fn detach_shell_input_queue(parent_hwnd: HWND) {
     }
 }
 
-unsafe fn register_strip_class(hinst: HINSTANCE) -> u16 {
+unsafe fn register_strip_classes(hinst: HINSTANCE) {
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -892,7 +1283,8 @@ unsafe fn register_strip_class(hinst: HINSTANCE) -> u16 {
         lpszClassName: STRIP_CLASS_NAME,
         ..Default::default()
     };
-    let atom = RegisterClassExW(&wc);
+    let _ = RegisterClassExW(&wc);
+
     let hover_wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -903,14 +1295,164 @@ unsafe fn register_strip_class(hinst: HINSTANCE) -> u16 {
         ..Default::default()
     };
     let _ = RegisterClassExW(&hover_wc);
-    #[cfg(debug_assertions)]
-    if atom == 0 {
-        eprintln!(
-            "Strom-Widget RegisterClassExW failed: {:?}",
-            windows::Win32::Foundation::GetLastError()
-        );
+
+    let watcher_wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(watcher_wnd_proc),
+        hInstance: hinst,
+        lpszClassName: WATCHER_CLASS_NAME,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&watcher_wc);
+}
+
+/// Top-level hidden watcher WndProc: survives Explorer crashes/restarts, receives `HWND_BROADCAST`
+/// (`TaskbarCreated`, `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`), owns `TIMER_WATCH_ID`, and handles
+/// cross-thread `WM_APP_*` control messages cleanly.
+unsafe extern "system" fn watcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = lparam.0 as *const CREATESTRUCTW;
+        if !cs.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    atom
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<StripWinState>;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*state_ptr;
+
+    if msg == WM_APP_SHUTDOWN || msg == WM_CLOSE {
+        let (menu_open, child_hwnd) = {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            let was_shutdown = st.shutdown.swap(true, Ordering::AcqRel);
+            st.pending_shutdown = true;
+            if msg == WM_CLOSE && !was_shutdown {
+                st.push_cmd_and_wake(StripCommand::Quit, false);
+            }
+            if st.menu_open {
+                (true, HWND::default())
+            } else {
+                st.hide_hover_card(true);
+                (false, st.hwnd)
+            }
+        };
+        if menu_open {
+            return LRESULT(0);
+        }
+        let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+        if !child_hwnd.0.is_null() && IsWindow(child_hwnd).as_bool() {
+            let _ = DestroyWindow(child_hwnd);
+        }
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
+
+    let is_taskbar_created = cell
+        .try_borrow()
+        .is_ok_and(|st| st.msg_taskbar_created != 0 && msg == st.msg_taskbar_created);
+    if is_taskbar_created {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.hide_hover_card(true);
+            st.need_reattach = true;
+            st.reattach_delay_ms = TASKBAR_CREATED_SETTLE_MS;
+            st.backoff_idx = 0;
+        }
+        return LRESULT(0);
+    }
+
+    if !matches!(
+        msg,
+        WM_APP_SYNC
+            | WM_APP_CONFIG
+            | WM_APP_HOVER_SYNC
+            | WM_APP_REATTACH
+            | WM_SETTINGCHANGE
+            | WM_DISPLAYCHANGE
+            | WM_TIMER
+            | WM_DESTROY
+            | WM_NCDESTROY
+    ) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let Ok(mut st) = cell.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    match msg {
+        WM_APP_SYNC | WM_APP_CONFIG => {
+            if msg == WM_APP_CONFIG {
+                st.backoff_idx = 0;
+            }
+            if !st.menu_open {
+                st.render_and_present(msg == WM_APP_CONFIG);
+                if st.flyout_open.load(Ordering::Acquire) {
+                    st.hide_hover_card(true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_HOVER_SYNC => {
+            if !st.menu_open && st.hover_card_visible {
+                st.render_and_present_hover();
+            }
+            LRESULT(0)
+        }
+        WM_APP_REATTACH => {
+            // Wakeup signal posted when child strip is destroyed by Explorer crash/restart.
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let next_light = read_windows_taskbar_is_light();
+            st.win_light = next_light;
+            // Also invalidate tb_sig so TaskbarAl (centered <-> left-aligned) changes apply immediately.
+            st.last_tb_sig = (0, 0, 0, 0, 0, 0, false);
+            if !st.menu_open {
+                st.render_and_present(true);
+                if st.hover_card_visible {
+                    st.render_and_present_hover();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            st.last_tb_sig = (0, 0, 0, 0, 0, 0, false);
+            st.backoff_idx = 0;
+            st.verify_strip_health();
+            if !st.need_reattach && !st.menu_open {
+                st.render_and_present(true);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_WATCH_ID {
+                st.verify_strip_health();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if st.watcher_hwnd == hwnd {
+                st.watcher_hwnd = HWND::default();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 unsafe extern "system" fn hover_wnd_proc(
@@ -919,18 +1461,13 @@ unsafe extern "system" fn hover_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+    if msg == WM_NCCREATE {
+        let cs = lparam.0 as *const CREATESTRUCTW;
         if !cs.is_null() {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA,
-                (*cs).lpCreateParams as isize,
-            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    // Only borrow RefCell for messages we actually handle — never on synchronous layout/pos messages.
     if !matches!(
         msg,
         WM_MOUSEACTIVATE | WM_SETCURSOR | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_NCDESTROY
@@ -948,13 +1485,13 @@ unsafe extern "system" fn hover_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
-            let cur_id = if st.hover_hit_target == HoverHitTarget::None {
-                IDC_ARROW
+            let cur = if st.hover_hit_target == HoverHitTarget::None {
+                st.hcur_arrow
             } else {
-                IDC_HAND
+                st.hcur_hand
             };
             drop(st);
-            if let Ok(cur) = LoadCursorW(None, cur_id) {
+            if !cur.0.is_null() {
                 let _ = SetCursor(cur);
             }
             LRESULT(1)
@@ -970,10 +1507,9 @@ unsafe extern "system" fn hover_wnd_proc(
                 (Some(lay), Some(sn)) => hit_test_hover(x_px / sf, y_px / sf, lay, sn),
                 _ => HoverHitTarget::None,
             };
-            let target_changed = next_target != st.hover_hit_target;
-            if target_changed {
+            if next_target != st.hover_hit_target {
                 st.hover_hit_target = next_target;
-                st.render_and_present_hover();
+                st.rerender_hover_in_place();
             }
             drop(st);
             if need_track {
@@ -995,7 +1531,7 @@ unsafe extern "system" fn hover_wnd_proc(
             let strip_hwnd = st.hwnd;
             if st.hover_hit_target != HoverHitTarget::None {
                 st.hover_hit_target = HoverHitTarget::None;
-                st.render_and_present_hover();
+                st.rerender_hover_in_place();
             }
             drop(st);
             if !strip_hwnd.0.is_null() {
@@ -1029,7 +1565,7 @@ unsafe extern "system" fn hover_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if st.hover_hwnd == hwnd {
                 st.hover_hwnd = HWND::default();
             }
@@ -1037,6 +1573,29 @@ unsafe extern "system" fn hover_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe fn create_watcher_window(
+    hinst: HINSTANCE,
+    state_ptr: *const RefCell<StripWinState>,
+) -> HWND {
+    // MUST be a real top-level WS_POPUP window (NOT HWND_MESSAGE!), because Windows only
+    // delivers HWND_BROADCAST (TaskbarCreated / WM_SETTINGCHANGE / WM_DISPLAYCHANGE) to top-level windows.
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WATCHER_CLASS_NAME,
+        w!("Strom-Widget Watcher"),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        HWND::default(),
+        None,
+        hinst,
+        Some(state_ptr.cast()),
+    )
+    .unwrap_or_default()
 }
 
 unsafe fn create_strip_child(
@@ -1079,14 +1638,10 @@ unsafe extern "system" fn strip_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+    if msg == WM_NCCREATE {
+        let cs = lparam.0 as *const CREATESTRUCTW;
         if !cs.is_null() {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA,
-                (*cs).lpCreateParams as isize,
-            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -1118,66 +1673,64 @@ unsafe extern "system" fn strip_wnd_proc(
             )
         };
         run_context_menu_unborrowed(hwnd, shared, flyout_hwnd, flyout_open, egui_ctx);
-        let should_destroy = {
+        let (should_destroy, watcher) = {
             let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<StripWinState>;
             if !cur_ptr.is_null() {
                 if let Ok(mut st) = (*cur_ptr).try_borrow_mut() {
                     st.menu_open = false;
                     let p = st.pending_shutdown;
-                    st.pending_shutdown = false;
-                    p
+                    (p, st.watcher_hwnd)
                 } else {
-                    false
+                    (false, HWND::default())
                 }
             } else {
-                false
+                (false, HWND::default())
             }
         };
         if should_destroy {
-            let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+            if let Ok(st) = cell.try_borrow() {
+                st.shutdown.store(true, Ordering::Release);
+            }
+            if !watcher.0.is_null() && IsWindow(watcher).as_bool() {
+                let _ = KillTimer(watcher, TIMER_WATCH_ID);
+                let _ = DestroyWindow(watcher);
+            }
             let _ = DestroyWindow(hwnd);
             PostQuitMessage(0);
         }
         return LRESULT(0);
     }
 
-    // Drop any borrow BEFORE calling DestroyWindow on shutdown/close so WM_DESTROY/WM_NCDESTROY
-    // can safely borrow the RefCell without re-entrancy conflicts.
+    // Drop any borrow BEFORE calling DestroyWindow on shutdown/close.
     if msg == WM_APP_SHUTDOWN || msg == WM_CLOSE {
-        let menu_open = {
+        let (menu_open, watcher) = {
             let Ok(mut st) = cell.try_borrow_mut() else {
                 return LRESULT(0);
             };
+            let was_shutdown = st.shutdown.swap(true, Ordering::AcqRel);
+            st.pending_shutdown = true;
+            if msg == WM_CLOSE && !was_shutdown {
+                st.push_cmd_and_wake(StripCommand::Quit, false);
+            }
             if st.menu_open {
-                st.pending_shutdown = true;
-                true
+                (true, HWND::default())
             } else {
                 st.hide_hover_card(true);
-                false
+                (false, st.watcher_hwnd)
             }
         };
         if menu_open {
             return LRESULT(0);
         }
-        let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+        if !watcher.0.is_null() && IsWindow(watcher).as_bool() {
+            let _ = KillTimer(watcher, TIMER_WATCH_ID);
+            let _ = DestroyWindow(watcher);
+        }
         let _ = DestroyWindow(hwnd);
         PostQuitMessage(0);
         return LRESULT(0);
     }
 
-    let mut is_taskbar_created = false;
-    if let Ok(st) = cell.try_borrow() {
-        is_taskbar_created = st.msg_taskbar_created != 0 && msg == st.msg_taskbar_created;
-    }
-    if is_taskbar_created {
-        if let Ok(mut st) = cell.try_borrow_mut() {
-            st.hide_hover_card(true);
-            st.need_reattach = true;
-        }
-        return LRESULT(0);
-    }
-
-    // Fast path: do not borrow RefCell for unhandled Win32 messages (WM_NCCALCSIZE, WM_WINDOWPOS*, etc.).
     if !matches!(
         msg,
         WM_MOUSEACTIVATE
@@ -1185,7 +1738,6 @@ unsafe extern "system" fn strip_wnd_proc(
             | WM_APP_SYNC
             | WM_APP_CONFIG
             | WM_APP_HOVER_SYNC
-            | WM_SETTINGCHANGE
             | WM_TIMER
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
@@ -1206,7 +1758,9 @@ unsafe extern "system" fn strip_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
-            if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+            let cur = st.hcur_hand;
+            drop(st);
+            if !cur.0.is_null() {
                 let _ = SetCursor(cur);
             }
             LRESULT(1)
@@ -1226,41 +1780,8 @@ unsafe extern "system" fn strip_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
-            let next_light = read_windows_taskbar_is_light();
-            if next_light != st.win_light {
-                st.win_light = next_light;
-                if !st.menu_open {
-                    st.render_and_present(true);
-                }
-            }
-            LRESULT(0)
-        }
         WM_TIMER => {
             match wparam.0 {
-                TIMER_WATCH_ID if !st.menu_open => {
-                    if st.parent_hwnd.0.is_null() || !IsWindow(st.parent_hwnd).as_bool() {
-                        st.hide_hover_card(true);
-                        st.need_reattach = true;
-                    } else {
-                        let next_light = read_windows_taskbar_is_light();
-                        if next_light != st.win_light {
-                            st.win_light = next_light;
-                            st.render_and_present(true);
-                            if st.hover_card_visible {
-                                st.render_and_present_hover();
-                            }
-                        } else {
-                            st.render_and_present(false);
-                        }
-                        if st.visible {
-                            ensure_above_xaml_bridge(hwnd);
-                        }
-                        if st.hover_card_visible && st.flyout_open.load(Ordering::Acquire) {
-                            st.hide_hover_card(true);
-                        }
-                    }
-                }
                 TIMER_HOVER_OPEN => {
                     let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
                     if let Some(pidx) = st.pending_hover_idx {
@@ -1311,20 +1832,16 @@ unsafe extern "system" fn strip_wnd_proc(
                     let mut clamped_ofs = next_ofs;
                     if let Some(tb) = query_taskbar_geometry(st.secondary) {
                         let gap_px = (8.0 * sf).round() as i32;
-                        let min_x = (40.0 * sf).round() as i32;
-                        let max_x = ((tb.taskbar_right - tb.taskbar_left)
-                            - st.w_px
-                            - (12.0 * sf).round() as i32)
-                            .max(min_x);
-                        let raw_x = (tb.tray_left - tb.taskbar_left)
-                            - gap_px
-                            + (next_ofs as f32 * sf).round() as i32
-                            - st.w_px;
-                        let cx = raw_x.clamp(min_x, max_x);
-                        clamped_ofs = (((cx + st.w_px + gap_px) - (tb.tray_left - tb.taskbar_left))
-                            as f32
-                            / sf)
-                            .round() as i32;
+                        let edge_pad = (8.0 * sf).round() as i32;
+                        let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
+                        let tray_safe_max_x = (tray_rel - gap_px - st.w_px).max(edge_pad);
+                        let abs_max_x = ((tb.taskbar_right - tb.taskbar_left) - st.w_px - edge_pad)
+                            .min(tray_safe_max_x)
+                            .max(edge_pad);
+                        let raw_x = tray_rel - gap_px + (next_ofs as f32 * sf).round() as i32 - st.w_px;
+                        let cx = raw_x.clamp(edge_pad, abs_max_x);
+                        clamped_ofs =
+                            (((cx + st.w_px + gap_px) - tray_rel) as f32 / sf).round() as i32;
                         let tb_h_px = tb.height().max(st.h_px);
                         let cy = ((tb_h_px - st.h_px) / 2).max(0);
                         let _ = SetWindowPos(
@@ -1337,36 +1854,54 @@ unsafe extern "system" fn strip_wnd_proc(
                             SWP_NOACTIVATE | SWP_NOSIZE,
                         );
                         st.last_child_pos = (cx, cy);
+                        st.displayed_offset_out.store(clamped_ofs, Ordering::Release);
                     }
                     {
                         let mut g = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                         g.config.offset_x = clamped_ofs;
+                        g.config.auto_pos = false;
                     }
                 }
                 return LRESULT(0);
             }
             let sf = st.scale_factor.clamp(1.0, 4.0);
-            let next_hover = hit_test_pill(x_px / sf, y_px / sf, &st.pills, st.tb_h_dip).map(|(i, _)| i);
+            let next_hover =
+                hit_test_pill(x_px / sf, y_px / sf, &st.pills, st.tb_h_dip).map(|(i, _)| i);
             if next_hover.is_some() {
                 let _ = KillTimer(hwnd, TIMER_HOVER_CLOSE);
             }
+            let flyout_open = st.flyout_open.load(Ordering::Acquire);
+            let transition = evaluate_pill_hover_transition(
+                st.hover_idx,
+                next_hover,
+                st.hover_card_visible,
+                flyout_open,
+            );
             if next_hover != st.hover_idx {
                 st.hover_idx = next_hover;
                 st.render_and_present(false);
-                if let Some(idx) = next_hover {
-                    if st.hover_card_visible {
-                        // Instant 0 ms switch across sibling pills while card is open.
+                match transition {
+                    HoverTransition::SwitchImmediately(idx) => {
+                        // Instant 0 ms switch across sibling pills while card is visible.
                         st.open_or_switch_hover(idx);
-                    } else if !st.flyout_open.load(Ordering::Acquire) {
+                    }
+                    HoverTransition::ArmOpenTimer(idx, ms) => {
                         st.pending_hover_idx = Some(idx);
-                        let _ = SetTimer(hwnd, TIMER_HOVER_OPEN, TIMER_HOVER_OPEN_MS, None);
+                        // Pre-create hidden hover_hwnd + shared D2D/DWrite HoverRenderer now
+                        // (zero DIB allocation yet) so t = 75 ms has 0 ms factory init latency.
+                        st.ensure_hover_window();
+                        let _ = SetTimer(hwnd, TIMER_HOVER_OPEN, ms, None);
                     }
-                } else {
-                    st.pending_hover_idx = None;
-                    let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
-                    if st.hover_card_visible {
-                        let _ = SetTimer(hwnd, TIMER_HOVER_CLOSE, TIMER_HOVER_CLOSE_MS, None);
+                    HoverTransition::ScheduleClose(ms) => {
+                        st.pending_hover_idx = None;
+                        let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
+                        let _ = SetTimer(hwnd, TIMER_HOVER_CLOSE, ms, None);
                     }
+                    HoverTransition::CancelPendingOpen => {
+                        st.pending_hover_idx = None;
+                        let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
+                    }
+                    HoverTransition::NoChange => {}
                 }
             }
             LRESULT(0)
@@ -1391,7 +1926,22 @@ unsafe extern "system" fn strip_wnd_proc(
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             st.drag_start_x = pt.x;
-            st.drag_start_offset = {
+            // F-05: derive drag_start_offset from currently clamped rendered `last_child_pos.0`
+            // so stale offsets (e.g. -1728 on a narrower display) have ZERO drag deadzone!
+            st.drag_start_offset = if st.last_child_pos.0 != i32::MIN {
+                if let Some(tb) = query_taskbar_geometry(st.secondary) {
+                    let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
+                    offset_dip_from_child_x_pure(
+                        st.last_child_pos.0,
+                        st.w_px,
+                        tray_rel,
+                        tb.scale_factor,
+                    )
+                } else {
+                    let g = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.config.offset_x
+                }
+            } else {
                 let g = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                 g.config.offset_x
             };
@@ -1435,13 +1985,27 @@ unsafe extern "system" fn strip_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // F-20: kill all 4 timers cleanly on destroy.
             let _ = KillTimer(hwnd, TIMER_WATCH_ID);
+            let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
+            let _ = KillTimer(hwnd, TIMER_HOVER_CLOSE);
+            let _ = KillTimer(hwnd, TIMER_HOVER_TRIM);
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if st.hwnd == hwnd {
                 st.hwnd = HWND::default();
+            }
+            st.strip_hwnd_out.store(0, Ordering::Release);
+            // F-01: if Explorer crashed or restarted (not our own shutdown), signal the permanent
+            // watcher window immediately so `GetMessageW` breaks out and self-heals!
+            if !st.pending_shutdown && !st.shutdown.load(Ordering::Acquire) {
+                st.hide_hover_card(true);
+                st.need_reattach = true;
+                if !st.watcher_hwnd.0.is_null() {
+                    let _ = PostMessageW(st.watcher_hwnd, WM_APP_REATTACH, WPARAM(0), LPARAM(0));
+                }
             }
             LRESULT(0)
         }
@@ -1449,27 +2013,65 @@ unsafe extern "system" fn strip_wnd_proc(
     }
 }
 
+/// Sleeps up to `total_ms` in 50 ms chunks so shutdown exits promptly (`P2-7`).
+fn sleep_interruptible(total_ms: u64, shutdown: &AtomicBool) {
+    let mut rem = total_ms;
+    while rem > 0 && !shutdown.load(Ordering::Acquire) {
+        let step = rem.min(50);
+        std::thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+}
+
+fn signal_strip_init_failed(
+    failed: &AtomicBool,
+    flyout_hwnd: &AtomicIsize,
+    egui_ctx: &egui::Context,
+) {
+    failed.store(true, Ordering::Release);
+    let fraw = flyout_hwnd.load(Ordering::Acquire);
+    if fraw != 0 {
+        unsafe {
+            let fhwnd = HWND(fraw as *mut _);
+            let _ = set_window_cloaked(fhwnd, false);
+            let _ = ShowWindow(fhwnd, SW_SHOWNOACTIVATE);
+            let _ = PostMessageW(fhwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+    egui_ctx.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_strip_thread(
     shared: Arc<Mutex<StripShared>>,
+    watcher_hwnd_out: Arc<AtomicIsize>,
     strip_hwnd_out: Arc<AtomicIsize>,
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind_out: Arc<AtomicU8>,
+    displayed_offset_out: Arc<AtomicI32>,
+    failed_out: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
+    // F-19: STA COM initialization required by Microsoft for `SHGetFileInfoW` on this thread.
+    let _com_guard = ComStaGuard::init();
+
     let renderer = match StripRenderer::new() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Strom-Widget native strip renderer init failed: {e}");
+            signal_strip_init_failed(&failed_out, &flyout_hwnd, &egui_ctx);
             return;
         }
     };
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
     unsafe {
-        register_strip_class(hinst);
+        register_strip_classes(hinst);
     }
+    let hcur_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+    let hcur_hand = unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() };
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let init_secondary = {
         let g = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1478,17 +2080,23 @@ fn run_strip_thread(
 
     let state = Box::new(RefCell::new(StripWinState {
         shared,
-        flyout_hwnd,
+        strip_hwnd_out: Arc::clone(&strip_hwnd_out),
+        flyout_hwnd: Arc::clone(&flyout_hwnd),
         flyout_open,
         hover_kind_out,
-        egui_ctx,
+        displayed_offset_out,
+        shutdown: Arc::clone(&shutdown),
+        egui_ctx: egui_ctx.clone(),
         hinst,
         renderer,
         hover_renderer: None,
         self_cell_ptr: std::ptr::null(),
+        watcher_hwnd: HWND::default(),
         hwnd: HWND::default(),
         hover_hwnd: HWND::default(),
         parent_hwnd: HWND::default(),
+        hcur_arrow,
+        hcur_hand,
         secondary: init_secondary,
         visible: false,
         win_light: read_windows_taskbar_is_light(),
@@ -1498,8 +2106,9 @@ fn run_strip_thread(
         h_px: 0,
         tb_h_dip: 48.0,
         scale_factor: 1.0,
-        last_tb_sig: (0, 0, 0, 0, 0, 0),
+        last_tb_sig: (0, 0, 0, 0, 0, 0, false),
         last_child_pos: (i32::MIN, i32::MIN),
+        last_hover_rect: (0, 0, 0, 0),
         hover_idx: None,
         pending_hover_idx: None,
         active_hover_kind: None,
@@ -1515,22 +2124,53 @@ fn run_strip_thread(
         drag_start_x: 0,
         drag_start_offset: 0,
         need_reattach: true,
+        reattach_delay_ms: 0,
+        backoff_idx: 0,
+        boot_settle_until: Instant::now() + BOOT_SETTLE_DURATION,
+        watch_interval_ms: 0,
+        invisible_strikes: 0,
+        last_present_failed: false,
         menu_open: false,
         pending_shutdown: false,
     }));
     let cell_ptr: *const RefCell<StripWinState> = &*state;
     state.borrow_mut().self_cell_ptr = cell_ptr;
 
+    // Create the permanent hidden top-level watcher window ONCE for the entire thread lifetime.
+    let watcher_hwnd = unsafe { create_watcher_window(hinst, cell_ptr) };
+    if watcher_hwnd.0.is_null() {
+        eprintln!("Strom-Widget watcher window init failed");
+        signal_strip_init_failed(&failed_out, &flyout_hwnd, &egui_ctx);
+        return;
+    }
+    state.borrow_mut().watcher_hwnd = watcher_hwnd;
+    watcher_hwnd_out.store(watcher_hwnd.0 as isize, Ordering::Release);
+    unsafe {
+        // UIPI allowlist on top-level watcher_hwnd (critical in Admin Mode!).
+        if msg_taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(
+                watcher_hwnd,
+                msg_taskbar_created,
+                MSGFLT_ALLOW,
+                None,
+            );
+        }
+        let _ = ChangeWindowMessageFilterEx(watcher_hwnd, WM_SETTINGCHANGE, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(watcher_hwnd, WM_DISPLAYCHANGE, MSGFLT_ALLOW, None);
+    }
+    state.borrow_mut().set_watch_timer_interval(TIMER_WATCH_BOOT_MS);
+
     while !shutdown.load(Ordering::Acquire) {
         let do_reattach = state.borrow().need_reattach;
         if do_reattach {
-            let (old_hover, old_strip, secondary) = {
+            let (old_hover, old_strip, secondary, settle_delay_ms) = {
                 let mut st = state.borrow_mut();
                 st.need_reattach = false;
                 st.hide_hover_card(true);
+                let delay = std::mem::take(&mut st.reattach_delay_ms);
                 let oh = std::mem::take(&mut st.hover_hwnd);
                 let os = std::mem::take(&mut st.hwnd);
-                (oh, os, st.secondary)
+                (oh, os, st.secondary, delay)
             };
             unsafe {
                 if !old_hover.0.is_null() && IsWindow(old_hover).as_bool() {
@@ -1538,48 +2178,72 @@ fn run_strip_thread(
                 }
                 if !old_strip.0.is_null() {
                     strip_hwnd_out.store(0, Ordering::Release);
-                    let _ = KillTimer(old_strip, TIMER_WATCH_ID);
                     let _ = KillTimer(old_strip, TIMER_HOVER_OPEN);
                     let _ = KillTimer(old_strip, TIMER_HOVER_CLOSE);
                     let _ = KillTimer(old_strip, TIMER_HOVER_TRIM);
-                    let _ = DestroyWindow(old_strip);
+                    if IsWindow(old_strip).as_bool() {
+                        let _ = DestroyWindow(old_strip);
+                    }
                 }
             }
-            let parent = resolve_tray_hwnd(secondary);
-            if parent.0.is_null() {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                state.borrow_mut().need_reattach = true;
-                continue;
+            if settle_delay_ms > 0 {
+                sleep_interruptible(settle_delay_ms, &shutdown);
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
             }
+
+            // Require non-degenerate taskbar geometry so boot-transient 0x0 taskbars wait cleanly.
+            let Some(tb) = query_taskbar_geometry(secondary) else {
+                let wait_ms = {
+                    let mut st = state.borrow_mut();
+                    let ms = REATTACH_BACKOFF_MS[st.backoff_idx.min(REATTACH_BACKOFF_MS.len() - 1)];
+                    st.backoff_idx = (st.backoff_idx + 1).min(REATTACH_BACKOFF_MS.len() - 1);
+                    st.need_reattach = true;
+                    ms
+                };
+                sleep_interruptible(wait_ms, &shutdown);
+                continue;
+            };
+            let parent = tb.tray_hwnd;
             {
                 let mut st = state.borrow_mut();
                 st.parent_hwnd = parent;
                 st.visible = false;
-                st.last_tb_sig = (0, 0, 0, 0, 0, 0);
+                st.invisible_strikes = 0;
+                st.last_present_failed = false;
+                st.last_tb_sig = (0, 0, 0, 0, 0, 0, false);
                 st.last_child_pos = (i32::MIN, i32::MIN);
+                st.boot_settle_until = Instant::now() + BOOT_SETTLE_DURATION;
+                st.set_watch_timer_interval(TIMER_WATCH_BOOT_MS);
             }
             let hwnd = unsafe { create_strip_child(parent, hinst, cell_ptr) };
             if hwnd.0.is_null() {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                state.borrow_mut().need_reattach = true;
+                let wait_ms = {
+                    let mut st = state.borrow_mut();
+                    let ms = REATTACH_BACKOFF_MS[st.backoff_idx.min(REATTACH_BACKOFF_MS.len() - 1)];
+                    st.backoff_idx = (st.backoff_idx + 1).min(REATTACH_BACKOFF_MS.len() - 1);
+                    st.need_reattach = true;
+                    ms
+                };
+                sleep_interruptible(wait_ms, &shutdown);
                 continue;
             }
             state.borrow_mut().hwnd = hwnd;
             strip_hwnd_out.store(hwnd.0 as isize, Ordering::Release);
-            unsafe {
-                if msg_taskbar_created != 0 {
-                    let _ = ChangeWindowMessageFilterEx(hwnd, msg_taskbar_created, MSGFLT_ALLOW, None);
-                }
-                let _ = SetTimer(hwnd, TIMER_WATCH_ID, TIMER_WATCH_MS, None);
-            }
             state.borrow_mut().render_and_present(true);
         }
 
-        // Standard Win32 message loop for the strip window.
+        // Standard Win32 message loop covering watcher_hwnd, strip hwnd, and hover_hwnd.
         let mut msg = MSG::default();
         unsafe {
-            while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, HWND::default(), 0, 0)
-                .as_bool()
+            while windows::Win32::UI::WindowsAndMessaging::GetMessageW(
+                &mut msg,
+                HWND::default(),
+                0,
+                0,
+            )
+            .as_bool()
             {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1590,24 +2254,135 @@ fn run_strip_thread(
         }
     }
 
+    watcher_hwnd_out.store(0, Ordering::Release);
     strip_hwnd_out.store(0, Ordering::Release);
-    let (final_hover, final_strip) = {
+    let (final_hover, final_strip, final_watcher) = {
         let mut st = state.borrow_mut();
+        st.pending_shutdown = true;
         st.hover_kind_out.store(0, Ordering::Release);
-        (std::mem::take(&mut st.hover_hwnd), std::mem::take(&mut st.hwnd))
+        (
+            std::mem::take(&mut st.hover_hwnd),
+            std::mem::take(&mut st.hwnd),
+            std::mem::take(&mut st.watcher_hwnd),
+        )
     };
-    if !final_hover.0.is_null() && unsafe { IsWindow(final_hover).as_bool() } {
-        unsafe {
+    unsafe {
+        if !final_hover.0.is_null() && IsWindow(final_hover).as_bool() {
             let _ = DestroyWindow(final_hover);
         }
-    }
-    if !final_strip.0.is_null() && unsafe { IsWindow(final_strip).as_bool() } {
-        unsafe {
-            let _ = KillTimer(final_strip, TIMER_WATCH_ID);
+        if !final_strip.0.is_null() && IsWindow(final_strip).as_bool() {
             let _ = KillTimer(final_strip, TIMER_HOVER_OPEN);
             let _ = KillTimer(final_strip, TIMER_HOVER_CLOSE);
             let _ = KillTimer(final_strip, TIMER_HOVER_TRIM);
             let _ = DestroyWindow(final_strip);
         }
+        if !final_watcher.0.is_null() && IsWindow(final_watcher).as_bool() {
+            let _ = KillTimer(final_watcher, TIMER_WATCH_ID);
+            let _ = DestroyWindow(final_watcher);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_open_timer_meets_instant_latency_budget() {
+        const { assert!(TIMER_HOVER_OPEN_MS <= 90) };
+        const { assert!(TIMER_HOVER_CLOSE_MS >= 180) };
+    }
+
+    #[test]
+    fn hover_state_machine_arms_open_timer_and_switches_pills_at_zero_ms() {
+        // Initial enter on pill 0 while closed -> arms <= 90 ms open timer.
+        assert_eq!(
+            evaluate_pill_hover_transition(None, Some(0), false, false),
+            HoverTransition::ArmOpenTimer(0, TIMER_HOVER_OPEN_MS)
+        );
+        // Same pill -> no-op.
+        assert_eq!(
+            evaluate_pill_hover_transition(Some(0), Some(0), true, false),
+            HoverTransition::NoChange
+        );
+        // Pill-to-pill move while hover card is visible -> 0 ms immediate switch!
+        assert_eq!(
+            evaluate_pill_hover_transition(Some(0), Some(2), true, false),
+            HoverTransition::SwitchImmediately(2)
+        );
+        // Moving into inter-pill gap while card visible -> grace close timer (not instant hide).
+        assert_eq!(
+            evaluate_pill_hover_transition(Some(2), None, true, false),
+            HoverTransition::ScheduleClose(TIMER_HOVER_CLOSE_MS)
+        );
+        // Leaving before open timer fires -> cancels pending open.
+        assert_eq!(
+            evaluate_pill_hover_transition(Some(0), None, false, false),
+            HoverTransition::CancelPendingOpen
+        );
+        // Flyout open suppresses hover card opening.
+        assert_eq!(
+            evaluate_pill_hover_transition(None, Some(1), false, true),
+            HoverTransition::CancelPendingOpen
+        );
+    }
+
+    #[test]
+    fn warm_hover_cache_hits_immediately_by_hover_kind_slot() {
+        let mut cache: [Option<HoverSnapshot>; HOVER_CACHE_SLOTS] = std::array::from_fn(|_| None);
+        let mk = |kind: HoverKind, title: &str| HoverSnapshot {
+            kind,
+            title: title.into(),
+            subtitle: String::new(),
+            hero_value: "10".into(),
+            hero_unit: "%".into(),
+            hero_label: String::new(),
+            hero_subline: None,
+            spark_samples: vec![10.0],
+            spark_fixed_100: true,
+            meta: [
+                (String::new(), String::new(), String::new()),
+                (String::new(), String::new(), String::new()),
+                (String::new(), String::new(), String::new()),
+            ],
+            section_title: String::new(),
+            col1_header: String::new(),
+            col2_header: None,
+            rows: vec![],
+            rest_summary: None,
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: String::new(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: None,
+            footer_secondary_label: String::new(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar: false,
+        };
+        cache[HoverKind::Power.cache_idx()] = Some(mk(HoverKind::Power, "Power"));
+        cache[HoverKind::Cpu.cache_idx()] = Some(mk(HoverKind::Cpu, "CPU"));
+        cache[HoverKind::Net.cache_idx()] = Some(mk(HoverKind::Net, "Net"));
+
+        // Direct O(1) Frame-0 lookup succeeds for every populated kind without overwriting siblings.
+        assert_eq!(cache[HoverKind::Power.cache_idx()].as_ref().unwrap().title, "Power");
+        assert_eq!(cache[HoverKind::Cpu.cache_idx()].as_ref().unwrap().title, "CPU");
+        assert_eq!(cache[HoverKind::Net.cache_idx()].as_ref().unwrap().title, "Net");
+        assert!(cache[HoverKind::Gpu.cache_idx()].is_none());
+        assert_eq!(cache.len(), 6);
+    }
+
+    #[test]
+    fn strip_handle_reports_fatal_init_failure_for_egui_fallback() {
+        let ctx = egui::Context::default();
+        let healthy = TaskbarStripHandle::new_for_test_with_failed(false, ctx.clone());
+        assert!(!healthy.has_failed());
+        let failed = TaskbarStripHandle::new_for_test_with_failed(true, ctx.clone());
+        assert!(failed.has_failed());
+
+        // Signal helper flips failed flag cleanly even with null flyout HWND.
+        let flag = AtomicBool::new(false);
+        let null_hwnd = AtomicIsize::new(0);
+        signal_strip_init_failed(&flag, &null_hwnd, &ctx);
+        assert!(flag.load(Ordering::Acquire));
     }
 }

@@ -294,6 +294,17 @@ impl StripRenderer {
         }
     }
 
+    /// Clears cached frame bytes so the next render is forced to commit via `UpdateLayeredWindow`.
+    /// Must be called whenever `UpdateLayeredWindow` fails to prevent a permanent invisible freeze.
+    pub fn invalidate_frame(&mut self) {
+        self.prev_frame.clear();
+    }
+
+    /// Clones the shared Direct2D and DirectWrite COM factories for reuse by `HoverRenderer`.
+    pub fn factories(&self) -> (ID2D1Factory, IDWriteFactory) {
+        (self.d2d.clone(), self.dwrite.clone())
+    }
+
     fn recreate_target(&mut self) -> Result<(), String> {
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -890,13 +901,22 @@ impl StripRenderer {
         samples: &[f64],
         col: PillRgba,
     ) {
-        let clean: Vec<f64> = samples
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .collect();
+        let mut count: usize = 0;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = 0.0_f64;
+        for &v in samples {
+            if v.is_finite() && v >= 0.0 {
+                count += 1;
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+        }
         let stroke = self.round_stroke.as_ref();
-        if clean.len() < 2 {
+        if count < 2 {
             brush.SetColor(&d2d_color(col.with_alpha(0.55)));
             rt.DrawLine(
                 D2D_POINT_2F { x: x0, y: y0 + h * 0.5 },
@@ -910,25 +930,27 @@ impl StripRenderer {
             );
             return;
         }
-        let min_v = clean.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_v = clean.iter().copied().fold(0.0_f64, f64::max);
         let lo = (min_v * 0.85).max(0.0);
         let hi = max_v.max(lo + 10.0);
         let span = (hi - lo).max(1.0);
-        let denom = (clean.len() - 1).max(1) as f32;
+        let denom = (count - 1).max(1) as f32;
 
         brush.SetColor(&d2d_color(col));
-        let mut prev = D2D_POINT_2F {
-            x: x0,
-            y: y0 + h - ((clean[0] - lo) / span).clamp(0.0, 1.0) as f32 * h,
-        };
-        for (i, &val) in clean.iter().enumerate().skip(1) {
+        let mut prev: Option<D2D_POINT_2F> = None;
+        let mut idx: usize = 0;
+        for &val in samples {
+            if !val.is_finite() || val < 0.0 {
+                continue;
+            }
             let cur = D2D_POINT_2F {
-                x: x0 + (i as f32 / denom) * w,
+                x: x0 + (idx as f32 / denom) * w,
                 y: y0 + h - ((val - lo) / span).clamp(0.0, 1.0) as f32 * h,
             };
-            rt.DrawLine(prev, cur, brush, 1.55, stroke);
-            prev = cur;
+            if let Some(p) = prev {
+                rt.DrawLine(p, cur, brush, 1.55, stroke);
+            }
+            prev = Some(cur);
+            idx += 1;
         }
     }
 }
@@ -1069,6 +1091,17 @@ mod tests {
             RenderOutcome::Unchanged { .. }
         ));
         // Hover state change MUST redraw immediately.
+        assert!(matches!(
+            renderer.render(&snap, 1.0, 48.0, Some(0), false).unwrap(),
+            RenderOutcome::Changed { .. }
+        ));
+        assert!(matches!(
+            renderer.render(&snap, 1.0, 48.0, Some(0), false).unwrap(),
+            RenderOutcome::Unchanged { .. }
+        ));
+        // F-03: After an UpdateLayeredWindow error calls `invalidate_frame()`, the very next
+        // identical render MUST return `Changed` so ULW is retried instead of freezing invisible.
+        renderer.invalidate_frame();
         assert!(matches!(
             renderer.render(&snap, 1.0, 48.0, Some(0), false).unwrap(),
             RenderOutcome::Changed { .. }

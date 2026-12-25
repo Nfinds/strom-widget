@@ -190,6 +190,12 @@ impl StromWidgetApp {
                 });
                 ui.add_space(4.0);
                 let ofs = self.settings.taskbar_offset_x;
+                let auto_pos = self.settings.strip_auto_pos;
+                let ofs_label = if auto_pos {
+                    t("Auto", "Auto").to_string()
+                } else {
+                    format!("{} px", ofs)
+                };
                 let small_btn = |s: &str| {
                     egui::Button::new(
                         RichText::new(s)
@@ -214,10 +220,10 @@ impl StromWidgetApp {
                             .on_hover_text(t("10 px nach links", "10 px to the left"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, ofs - 10);
+                            self.nudge_taskbar_offset_by(ctx, -10);
                         }
                         ui.label(
-                            RichText::new(format!("{} px", ofs))
+                            RichText::new(&ofs_label)
                                 .font(FontId::monospace(TYPE_SM))
                                 .color(pal.ink),
                         );
@@ -227,14 +233,18 @@ impl StromWidgetApp {
                             .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, ofs + 10);
+                            self.nudge_taskbar_offset_by(ctx, 10);
                         }
                         if ui
-                            .add(small_btn(t("Zur\u{00fc}cksetzen", "Reset")))
+                            .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
                             .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t(
+                                "Automatisch in freie Taskleisten-Zone setzen",
+                                "Automatically dock in widest free taskbar zone",
+                            ))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, 0);
+                            self.reset_taskbar_auto_pos(ctx);
                         }
                     });
                 } else {
@@ -249,11 +259,15 @@ impl StromWidgetApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add(small_btn(t("Zur\u{00fc}cksetzen", "Reset")))
+                                .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
                                 .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(t(
+                                    "Automatisch in freie Taskleisten-Zone setzen",
+                                    "Automatically dock in widest free taskbar zone",
+                                ))
                                 .clicked()
                             {
-                                self.nudge_taskbar_offset(ctx, 0);
+                                self.reset_taskbar_auto_pos(ctx);
                             }
                             if ui
                                 .add(small_btn("10 \u{25b6}"))
@@ -261,10 +275,10 @@ impl StromWidgetApp {
                                 .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                                 .clicked()
                             {
-                                self.nudge_taskbar_offset(ctx, ofs + 10);
+                                self.nudge_taskbar_offset_by(ctx, 10);
                             }
                             ui.label(
-                                RichText::new(format!("{} px", ofs))
+                                RichText::new(&ofs_label)
                                     .font(FontId::monospace(TYPE_SM))
                                     .color(pal.ink),
                             );
@@ -274,7 +288,7 @@ impl StromWidgetApp {
                                 .on_hover_text(t("10 px nach links", "10 px to the left"))
                                 .clicked()
                             {
-                                self.nudge_taskbar_offset(ctx, ofs - 10);
+                                self.nudge_taskbar_offset_by(ctx, -10);
                             }
                         });
                     });

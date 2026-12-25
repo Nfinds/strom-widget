@@ -50,12 +50,13 @@ pub struct DayBook {
     /// Key: local date. BTreeMap keeps the days in order for ranges.
     days: BTreeMap<NaiveDate, DayStats>,
     last_save: u64,
-    dirty: bool,
     /// True when an existing `days.json` failed to load (and had no usable `.bak`):
     /// never overwrite the file on disk so user network history is never silently wiped.
     load_failed: bool,
     /// Monotonic counter incremented whenever day statistics change (for UI view caching).
     generation: u64,
+    /// Highest `generation` confirmed written to disk (`Ok(())` from `atomic_write_bytes`).
+    persisted_gen: u64,
 }
 
 /// Local date and hour of a timestamp in ms.
@@ -71,9 +72,9 @@ impl DayBook {
             path: dir.join("days.json"),
             days: BTreeMap::new(),
             last_save: u64::MAX,
-            dirty: false,
             load_failed: false,
             generation: 0,
+            persisted_gen: 0,
         }
     }
 
@@ -86,18 +87,18 @@ impl DayBook {
                 path,
                 days,
                 last_save: 0,
-                dirty: false,
                 load_failed: false,
                 generation: 1,
+                persisted_gen: 1,
             },
             Ok(None) => {
                 let mut book = Self {
                     path,
                     days: BTreeMap::new(),
                     last_save: 0,
-                    dirty: false,
                     load_failed: false,
                     generation: 1,
+                    persisted_gen: 0,
                 };
                 book.backfill(sessions_dir);
                 book.flush();
@@ -108,9 +109,9 @@ impl DayBook {
                     path,
                     days: BTreeMap::new(),
                     last_save: 0,
-                    dirty: false,
                     load_failed: true,
                     generation: 1,
+                    persisted_gen: 1,
                 };
                 book.backfill(sessions_dir);
                 book
@@ -146,10 +147,19 @@ impl DayBook {
         }
     }
 
-    /// Adds one sample: `dt_s` seconds at `watts`, priced at `price_ct` per kWh, with the
-    /// network rates in bytes/s.
-    pub fn add(&mut self, now_ms: u64, dt_s: f64, watts: f64, price_ct: f64, rx_rate: f64, tx_rate: f64) {
-        let Some((day, hour)) = local_day_hour(now_ms) else { return };
+    /// Adds one sample without performing disk I/O; returns serialized `(path, gen, bytes)` when a
+    /// periodic checkpoint is due so the caller can write outside any mutex lock (`F-11`) and call
+    /// `mark_persisted(gen)` strictly AFTER the disk write succeeds (`P1-2`).
+    pub fn add_deferred(
+        &mut self,
+        now_ms: u64,
+        dt_s: f64,
+        watts: f64,
+        price_ct: f64,
+        rx_rate: f64,
+        tx_rate: f64,
+    ) -> Option<(PathBuf, u64, Vec<u8>)> {
+        let (day, hour) = local_day_hour(now_ms)?;
         let wh = watts * dt_s / 3600.0;
         let d = self.days.entry(day).or_default();
         d.wh += wh;
@@ -163,26 +173,62 @@ impl DayBook {
             d.peak_rx = rx_rate;
             d.peak_rx_t = now_ms;
         }
-        self.dirty = true;
         self.generation = self.generation.wrapping_add(1);
         if now_ms.saturating_sub(self.last_save) > SAVE_EVERY_MS {
             self.last_save = now_ms;
-            self.flush();
+            return self.prepare_flush_bytes();
+        }
+        None
+    }
+
+    /// Adds one sample: `dt_s` seconds at `watts`, priced at `price_ct` per kWh, with the
+    /// network rates in bytes/s.
+    pub fn add(
+        &mut self,
+        now_ms: u64,
+        dt_s: f64,
+        watts: f64,
+        price_ct: f64,
+        rx_rate: f64,
+        tx_rate: f64,
+    ) {
+        if let Some((path, gen, bytes)) =
+            self.add_deferred(now_ms, dt_s, watts, price_ct, rx_rate, tx_rate)
+        {
+            if storage::atomic_write_bytes(&path, &bytes).is_ok() {
+                self.mark_persisted(gen);
+            }
+        }
+    }
+
+    /// Serializes `days.json` to bytes in memory WITHOUT clearing dirty state (`P1-2`).
+    /// Callers MUST invoke `mark_persisted(gen)` strictly after `atomic_write_bytes` returns `Ok(())`.
+    pub fn prepare_flush_bytes(&self) -> Option<(PathBuf, u64, Vec<u8>)> {
+        if self.load_failed {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&self.days).ok()?;
+        Some((self.path.clone(), self.generation, bytes))
+    }
+
+    /// Advances `persisted_gen` monotonically after a confirmed successful write of `gen`.
+    pub fn mark_persisted(&mut self, gen: u64) {
+        if gen > self.persisted_gen {
+            self.persisted_gen = gen;
         }
     }
 
     /// Writes the file atomically and durably if anything changed.
     pub fn flush(&mut self) {
-        if self.load_failed {
-            return;
-        }
-        if storage::atomic_write_json(&self.path, &self.days).is_ok() {
-            self.dirty = false;
+        if let Some((path, gen, bytes)) = self.prepare_flush_bytes() {
+            if storage::atomic_write_bytes(&path, &bytes).is_ok() {
+                self.mark_persisted(gen);
+            }
         }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        !self.load_failed && self.generation != self.persisted_gen
     }
 
     /// Monotonic generation counter for UI caching of PeriodView and heatmap cells.
@@ -342,7 +388,7 @@ mod tests {
     }
 
     fn book_with(days: &[(NaiveDate, f64, [f64; 24])]) -> DayBook {
-        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
+        let mut b = DayBook { path: PathBuf::new(), days: BTreeMap::new(), last_save: u64::MAX, load_failed: false, generation: 0, persisted_gen: 0 };
         for (d, cost, hours) in days {
             b.days.insert(*d, DayStats { cost: *cost, on_s: 3600.0, wh: hours.iter().sum(), hours: *hours, ..Default::default() });
         }
@@ -387,7 +433,7 @@ mod tests {
     fn add_splits_into_days_and_hours() {
         let dir = std::env::temp_dir().join(format!("sw-daybook-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, dirty: false, load_failed: false, generation: 0 };
+        let mut b = DayBook { path: dir.join("days.json"), days: BTreeMap::new(), last_save: u64::MAX, load_failed: false, generation: 0, persisted_gen: 0 };
         let t = Local.with_ymd_and_hms(2026, 11, 24, 21, 30, 0).single().unwrap().timestamp_millis() as u64;
         b.add(t, 3600.0, 200.0, 35.0, 1000.0, 10.0);
         let d = b.day(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()).unwrap();
@@ -454,9 +500,9 @@ mod tests {
             path: PathBuf::new(),
             days: BTreeMap::new(),
             last_save: u64::MAX,
-            dirty: false,
             load_failed: false,
             generation: 0,
+            persisted_gen: 0,
         };
         let d1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
@@ -529,6 +575,43 @@ mod tests {
         assert!((d.hours[14] - 6.0).abs() < 1e-6);
         assert_eq!(d.peak_w, 240.0);
         assert!(dir.join("days.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daybook_stays_dirty_until_mark_persisted_confirms_write() {
+        let dir = std::env::temp_dir().join(format!("sw-daybook-dirty-gen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let mut b = DayBook::empty(&dir);
+        assert!(!b.is_dirty());
+        let t = Local
+            .with_ymd_and_hms(2026, 12, 25, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let _ = b.add_deferred(t, 60.0, 200.0, 35.0, 0.0, 0.0);
+        assert!(b.is_dirty(), "new sample must mark DayBook dirty");
+
+        // Serializing bytes (before disk write) MUST NOT clear dirty state!
+        let (path, gen1, bytes) = b.prepare_flush_bytes().expect("flush payload");
+        assert!(b.is_dirty(), "prepare_flush_bytes must keep dirty until disk write succeeds");
+
+        // Simulated transient write failure (no mark_persisted call): stays dirty.
+        assert!(b.is_dirty());
+
+        // Confirmed write -> mark_persisted clears dirty.
+        storage::atomic_write_bytes(&path, &bytes).expect("write succeeds");
+        b.mark_persisted(gen1);
+        assert!(!b.is_dirty(), "confirmed write clears dirty state");
+
+        // Subsequent sample bumps generation again; stale older gen cannot clear it.
+        let _ = b.add_deferred(t + 1000, 60.0, 210.0, 35.0, 0.0, 0.0);
+        assert!(b.is_dirty());
+        b.mark_persisted(gen1);
+        assert!(b.is_dirty(), "older gen must not clear newer dirty generation");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -872,16 +872,29 @@ pub struct HardwareSampler {
     /// Optional real-time per-app ETW network monitor (started ONLY when elevated).
     net_etw: Option<NetEtwMonitor>,
     last_etw_rates: HashMap<u32, (f64, f64)>,
-    /// Temporary per-PID PDH `\GPU Engine(*)` query opened ONLY while hovering the GPU card.
+    /// Temporary per-PID PDH `\GPU Engine(*)` query kept warm across the hover session (closed
+    /// automatically once GPU hover has been idle for > 10 s).
     hover_gpu_pdh: Option<(isize, isize, Vec<u64>)>,
+    hover_gpu_primed_at: Option<Instant>,
+    hover_gpu_last_used: Option<Instant>,
+    gpu_needs_reprime_wake: bool,
     /// Non-NVIDIA universal GPU utilization `\GPU Engine(*)\Utilization Percentage` (opened only when NVML absent).
     gpu_engine_counter: Option<isize>,
     /// Reusable 8-byte aligned buffer for `PdhGetFormattedCounterArrayW`.
     pdh_array_buf: Vec<u64>,
     /// Reusable maps to eliminate per-tick heap churn.
-    cpu_by_name: HashMap<String, f64>,
+    cpu_by_name: HashMap<String, (usize, f64)>,
     mem_by_name: HashMap<String, (usize, u64)>,
+    rep_pid_by_name: HashMap<String, (u32, u64)>,
     pid_to_meta: HashMap<u32, (String, u64)>,
+    /// Small bounded cache `(pid, create_time) -> exe_path` so warming top-5 hover rows avoids
+    /// repeating `OpenProcess`/`QueryFullProcessImageNameW` on unchanged PIDs.
+    exe_path_cache: HashMap<(u32, u64), Option<String>>,
+    /// Warm per-kind hover detail caches so Frame 0 on hover open / pill switch is always instant.
+    cached_cpu_detail: Option<HoverDetailData>,
+    cached_ram_detail: Option<HoverDetailData>,
+    cached_gpu_detail: Option<HoverDetailData>,
+    cached_net_detail: Option<HoverDetailData>,
     cached_top_procs: Vec<TopProcSample>,
     last_proc_sample_at: Option<Instant>,
     last_port_scan_at: Option<Instant>,
@@ -1037,11 +1050,20 @@ impl HardwareSampler {
             net_etw,
             last_etw_rates: HashMap::new(),
             hover_gpu_pdh: None,
+            hover_gpu_primed_at: None,
+            hover_gpu_last_used: None,
+            gpu_needs_reprime_wake: false,
             gpu_engine_counter,
             pdh_array_buf: Vec::new(),
             cpu_by_name: HashMap::with_capacity(64),
             mem_by_name: HashMap::with_capacity(128),
+            rep_pid_by_name: HashMap::with_capacity(64),
             pid_to_meta: HashMap::with_capacity(512),
+            exe_path_cache: HashMap::with_capacity(64),
+            cached_cpu_detail: None,
+            cached_ram_detail: None,
+            cached_gpu_detail: None,
+            cached_net_detail: None,
             cached_top_procs: Vec::new(),
             last_proc_sample_at: None,
             last_port_scan_at: None,
@@ -1072,6 +1094,148 @@ impl HardwareSampler {
     pub fn notify_wake_from_sleep(&mut self) {
         self.rapl_recovery.reset_for_wake();
         self.last_proc_sample_at = None;
+    }
+
+    /// Returns the warm cached `HoverDetailData` for `kind` (zero syscalls).
+    pub fn cached_hover_detail(&self, kind: HoverKind) -> Option<&HoverDetailData> {
+        match kind {
+            HoverKind::Power => None,
+            HoverKind::Cpu => self.cached_cpu_detail.as_ref(),
+            HoverKind::Ram => self.cached_ram_detail.as_ref(),
+            HoverKind::Gpu => self.cached_gpu_detail.as_ref(),
+            HoverKind::Net => self.cached_net_detail.as_ref(),
+        }
+    }
+
+    /// Returns `true` once after opening/priming `\GPU Engine(*)` PDH so the sampler schedules a
+    /// single 200 ms re-wake to collect sample 2 without blocking on back-to-back PDH calls.
+    pub fn take_gpu_reprime_wake(&mut self) -> bool {
+        std::mem::take(&mut self.gpu_needs_reprime_wake)
+    }
+
+    /// Hover-detail-only fast path invoked when `hover_wake_cb` wakes the sampler `< 250 ms`
+    /// after the last regular tick. NEVER calls `NetSampler::sample()`, `NetEtwMonitor::drain_rates()`,
+    /// `CpuPerfSampler::sample()`, or `ProcTable::sample()`, preventing rate corruption.
+    pub fn sample_hover_detail_only(&mut self, kind: HoverKind) -> Option<HoverDetailData> {
+        let detail = match kind {
+            HoverKind::Power => None,
+            HoverKind::Cpu => {
+                if self.cached_cpu_detail.is_none() && !self.cpu_by_name.is_empty() {
+                    self.cached_cpu_detail = Some(self.build_cpu_hover_detail());
+                }
+                self.cached_cpu_detail.clone()
+            }
+            HoverKind::Ram => {
+                if self.cached_ram_detail.is_none() && !self.mem_by_name.is_empty() {
+                    self.cached_ram_detail = Some(self.build_ram_hover_detail());
+                }
+                self.cached_ram_detail.clone()
+            }
+            HoverKind::Gpu => {
+                let d = self.sample_gpu_hover_detail();
+                Some(d)
+            }
+            HoverKind::Net => {
+                let d = self.sample_net_hover_detail();
+                self.cached_net_detail = Some(d.clone());
+                Some(d)
+            }
+        };
+        self.last_hover_detail = detail.clone();
+        detail
+    }
+
+    fn resolve_exe_path_cached(&mut self, pid: u32) -> Option<String> {
+        if pid <= 4 {
+            return None;
+        }
+        let ct = self.pid_to_meta.get(&pid).map_or(0, |(_, c)| *c);
+        let key = (pid, ct);
+        if let Some(cached) = self.exe_path_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.exe_path_cache.len() >= 128 {
+            self.exe_path_cache.clear();
+        }
+        let resolved = resolve_process_exe_path(pid);
+        self.exe_path_cache.insert(key, resolved.clone());
+        resolved
+    }
+
+    fn build_cpu_hover_detail(&mut self) -> HoverDetailData {
+        let mut grouped = Vec::with_capacity(self.cpu_by_name.len());
+        for (n, &(cnt, pct)) in &self.cpu_by_name {
+            if pct < 0.05 {
+                continue;
+            }
+            let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+            grouped.push(GroupedAppItem {
+                name: friendly_process_title(n),
+                count: cnt.max(1),
+                rep_pid,
+                primary_val: (pct * 10.0).round() / 10.0,
+                secondary_val: 0.0,
+                tag: None,
+            });
+        }
+        let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+        let rows = top
+            .into_iter()
+            .map(|g| HoverProcessRow {
+                exe_path: self.resolve_exe_path_cached(g.rep_pid),
+                name: g.name,
+                count: g.count,
+                primary_val: g.primary_val,
+                secondary_val: 0.0,
+                tag: g.tag,
+            })
+            .collect();
+        HoverDetailData {
+            kind: HoverKind::Cpu,
+            rows,
+            rest_count: rc,
+            rest_primary: (rp * 10.0).round() / 10.0,
+            rest_secondary: rs,
+            net_etw_active: self.net_etw.is_some(),
+        }
+    }
+
+    fn build_ram_hover_detail(&mut self) -> HoverDetailData {
+        let mut grouped = Vec::with_capacity(self.mem_by_name.len());
+        for (n, &(cnt, mem)) in &self.mem_by_name {
+            if mem == 0 {
+                continue;
+            }
+            let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+            grouped.push(GroupedAppItem {
+                name: friendly_process_title(n),
+                count: cnt.max(1),
+                rep_pid,
+                primary_val: mem as f64,
+                secondary_val: 0.0,
+                tag: None,
+            });
+        }
+        let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
+        let rows = top
+            .into_iter()
+            .map(|g| HoverProcessRow {
+                exe_path: self.resolve_exe_path_cached(g.rep_pid),
+                name: g.name,
+                count: g.count,
+                primary_val: g.primary_val,
+                secondary_val: 0.0,
+                tag: g.tag,
+            })
+            .collect();
+        HoverDetailData {
+            kind: HoverKind::Ram,
+            rows,
+            rest_count: rc,
+            rest_primary: rp,
+            rest_secondary: rs,
+            net_etw_active: self.net_etw.is_some(),
+        }
     }
 
     fn ensure_energy_wildcard(&mut self) {
@@ -1525,15 +1689,8 @@ impl HardwareSampler {
             self.last_proc_sample_at = Some(now_sample);
             self.cpu_by_name.clear();
             self.pid_to_meta.clear();
-            if system_tab_open || want_hover_ram {
-                self.mem_by_name.clear();
-            }
-
-            let mut rep_pid_by_name: HashMap<String, (u32, u64)> = if hover_kind_opt.is_some() {
-                HashMap::with_capacity(64)
-            } else {
-                HashMap::new()
-            };
+            self.mem_by_name.clear();
+            self.rep_pid_by_name.clear();
 
             for proc_info in self.procs.sample() {
                 if proc_info.name.is_empty() {
@@ -1544,13 +1701,12 @@ impl HardwareSampler {
                 self.pid_to_meta
                     .insert(proc_info.pid, (clean_name.clone(), proc_info.create_time));
 
-                if hover_kind_opt.is_some() {
-                    let e = rep_pid_by_name
-                        .entry(clean_name.clone())
-                        .or_insert((proc_info.pid, 0));
-                    if proc_info.mem >= e.1 {
-                        *e = (proc_info.pid, proc_info.mem);
-                    }
+                let rep = self
+                    .rep_pid_by_name
+                    .entry(clean_name.clone())
+                    .or_insert((proc_info.pid, 0));
+                if proc_info.mem >= rep.1 {
+                    *rep = (proc_info.pid, proc_info.mem);
                 }
 
                 if is_skip_proc(&clean_name) {
@@ -1558,103 +1714,35 @@ impl HardwareSampler {
                 }
                 let c = proc_info.cpu / self.num_cores;
                 if c > 0.05 || want_hover_cpu {
-                    *self.cpu_by_name.entry(clean_name.clone()).or_insert(0.0) += c;
+                    let e = self.cpu_by_name.entry(clean_name.clone()).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += c;
                 }
-                if (system_tab_open || want_hover_ram) && proc_info.mem > 0 {
+                if proc_info.mem > 0 {
                     let entry = self.mem_by_name.entry(clean_name).or_insert((0, 0));
                     entry.0 += 1;
                     entry.1 += proc_info.mem;
                 }
             }
 
-            // Build on-demand hover detail card ONLY for the active hovered pill (zero cost otherwise).
+            // Keep warm CPU & RAM top-5 hover details updated from this process sample (zero extra syscalls
+            // thanks to `exe_path_cache`), so Frame 0 on hover open / pill switch is always populated.
+            let cpu_detail = self.build_cpu_hover_detail();
+            let ram_detail = self.build_ram_hover_detail();
+            self.cached_cpu_detail = Some(cpu_detail);
+            self.cached_ram_detail = Some(ram_detail);
+
             self.last_hover_detail = match hover_kind_opt {
-                Some(HoverKind::Cpu) => {
-                    let mut grouped = Vec::with_capacity(self.cpu_by_name.len());
-                    for (n, &pct) in &self.cpu_by_name {
-                        if pct < 0.05 {
-                            continue;
-                        }
-                        let cnt = self
-                            .pid_to_meta
-                            .values()
-                            .filter(|(pn, _)| pn == n)
-                            .count()
-                            .max(1);
-                        let rep_pid = rep_pid_by_name.get(n).map_or(0, |x| x.0);
-                        grouped.push(GroupedAppItem {
-                            name: friendly_process_title(n),
-                            count: cnt,
-                            rep_pid,
-                            primary_val: (pct * 10.0).round() / 10.0,
-                            secondary_val: 0.0,
-                            tag: None,
-                        });
-                    }
-                    let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
-                    Some(HoverDetailData {
-                        kind: HoverKind::Cpu,
-                        rows: top
-                            .into_iter()
-                            .map(|g| HoverProcessRow {
-                                exe_path: resolve_process_exe_path(g.rep_pid),
-                                name: g.name,
-                                count: g.count,
-                                primary_val: g.primary_val,
-                                secondary_val: 0.0,
-                                tag: g.tag,
-                            })
-                            .collect(),
-                        rest_count: rc,
-                        rest_primary: (rp * 10.0).round() / 10.0,
-                        rest_secondary: rs,
-                        net_etw_active: self.net_etw.is_some(),
-                    })
-                }
-                Some(HoverKind::Ram) => {
-                    let mut grouped = Vec::with_capacity(self.mem_by_name.len());
-                    for (n, &(cnt, mem)) in &self.mem_by_name {
-                        if mem == 0 {
-                            continue;
-                        }
-                        let rep_pid = rep_pid_by_name.get(n).map_or(0, |x| x.0);
-                        grouped.push(GroupedAppItem {
-                            name: friendly_process_title(n),
-                            count: cnt,
-                            rep_pid,
-                            primary_val: mem as f64,
-                            secondary_val: 0.0,
-                            tag: None,
-                        });
-                    }
-                    let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
-                    Some(HoverDetailData {
-                        kind: HoverKind::Ram,
-                        rows: top
-                            .into_iter()
-                            .map(|g| HoverProcessRow {
-                                exe_path: resolve_process_exe_path(g.rep_pid),
-                                name: g.name,
-                                count: g.count,
-                                primary_val: g.primary_val,
-                                secondary_val: 0.0,
-                                tag: g.tag,
-                            })
-                            .collect(),
-                        rest_count: rc,
-                        rest_primary: rp,
-                        rest_secondary: rs,
-                        net_etw_active: self.net_etw.is_some(),
-                    })
-                }
+                Some(HoverKind::Cpu) => self.cached_cpu_detail.clone(),
+                Some(HoverKind::Ram) => self.cached_ram_detail.clone(),
                 _ => self.last_hover_detail.take().filter(|d| Some(d.kind) == hover_kind_opt),
             };
 
             let mut top: Vec<TopProcSample> = self
                 .cpu_by_name
                 .iter()
-                .filter(|(_, &v)| v > 0.2)
-                .map(|(k, &v)| TopProcSample {
+                .filter(|(_, &(_, v))| v > 0.2)
+                .map(|(k, &(_, v))| TopProcSample {
                     n: k.clone(),
                     c: (v * 10.0).round() / 10.0,
                 })
@@ -1682,19 +1770,31 @@ impl HardwareSampler {
             } else {
                 self.last_etw_rates.clear();
             }
+            // Keep warm Net hover detail populated when ETW is active.
+            self.cached_net_detail = Some(self.sample_net_hover_detail());
         }
 
-        // Open per-PID PDH `\GPU Engine(*)` ONLY while hovering the GPU card; close immediately on leave!
+        // Keep per-PID PDH `\GPU Engine(*)` warm across the hover session; close after > 10 s idle!
         if want_hover_gpu {
             self.last_hover_detail = Some(self.sample_gpu_hover_detail());
-        } else if let Some((q, _, _)) = self.hover_gpu_pdh.take() {
-            unsafe {
-                let _ = PdhCloseQuery(q);
+        } else if self
+            .hover_gpu_last_used
+            .is_some_and(|t| now_sample.duration_since(t) >= Duration::from_secs(10))
+        {
+            if let Some((q, _, _)) = self.hover_gpu_pdh.take() {
+                unsafe {
+                    let _ = PdhCloseQuery(q);
+                }
             }
+            self.hover_gpu_primed_at = None;
+            self.hover_gpu_last_used = None;
+            self.gpu_needs_reprime_wake = false;
         }
 
         if want_hover_net {
-            self.last_hover_detail = Some(self.sample_net_hover_detail());
+            let d = self.sample_net_hover_detail();
+            self.cached_net_detail = Some(d.clone());
+            self.last_hover_detail = Some(d);
         } else if !want_hover_cpu && !want_hover_ram && !want_hover_gpu {
             self.last_hover_detail = None;
         }
@@ -1733,7 +1833,7 @@ impl HardwareSampler {
                     .mem_by_name
                     .iter()
                     .map(|(n, &(count, mem))| {
-                        let c = self.cpu_by_name.get(n).copied().unwrap_or(0.0);
+                        let c = self.cpu_by_name.get(n).map_or(0.0, |&(_, pct)| pct);
                         RamGroup {
                             title: friendly_process_title(n),
                             n: n.clone(),
@@ -2035,6 +2135,9 @@ impl HardwareSampler {
     }
 
     fn sample_gpu_hover_detail(&mut self) -> HoverDetailData {
+        let now = Instant::now();
+        self.hover_gpu_last_used = Some(now);
+        let mut just_primed = false;
         if self.hover_gpu_pdh.is_none() {
             let mut q: isize = 0;
             let mut c: isize = 0;
@@ -2046,15 +2149,36 @@ impl HardwareSampler {
                         0,
                         &mut c,
                     ) == 0
+                        && PdhCollectQueryData(q) == 0
                     {
-                        let _ = PdhCollectQueryData(q);
                         self.hover_gpu_pdh = Some((q, c, Vec::new()));
+                        self.hover_gpu_primed_at = Some(now);
+                        self.gpu_needs_reprime_wake = true;
+                        just_primed = true;
                     } else {
                         let _ = PdhCloseQuery(q);
                     }
                 }
             }
         }
+        // Avoid back-to-back 0.1 ms `PdhCollectQueryData` (which always returns 0% for rate counters).
+        // Keep warm cached GPU rows visible during the initial 150 ms prime window!
+        let still_priming = just_primed
+            || self
+                .hover_gpu_primed_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(150));
+        if still_priming {
+            return self.cached_gpu_detail.clone().unwrap_or(HoverDetailData {
+                kind: HoverKind::Gpu,
+                rows: Vec::new(),
+                rest_count: 0,
+                rest_primary: 0.0,
+                rest_secondary: 0.0,
+                net_etw_active: self.net_etw.is_some(),
+            });
+        }
+        self.hover_gpu_primed_at = Some(now);
+        self.gpu_needs_reprime_wake = false;
         let items = if let Some((q, c, ref mut buf)) = self.hover_gpu_pdh {
             unsafe {
                 if PdhCollectQueryData(q) == 0 {
@@ -2101,12 +2225,12 @@ impl HardwareSampler {
             })
             .collect();
         let (top, rc, rp, rs) = split_top_and_rest(grouped, 5);
-        HoverDetailData {
+        let detail = HoverDetailData {
             kind: HoverKind::Gpu,
             rows: top
                 .into_iter()
                 .map(|g| HoverProcessRow {
-                    exe_path: resolve_process_exe_path(g.rep_pid),
+                    exe_path: self.resolve_exe_path_cached(g.rep_pid),
                     name: g.name,
                     count: g.count,
                     primary_val: g.primary_val,
@@ -2118,10 +2242,14 @@ impl HardwareSampler {
             rest_primary: (rp * 10.0).round() / 10.0,
             rest_secondary: rs,
             net_etw_active: self.net_etw.is_some(),
+        };
+        if !detail.rows.is_empty() || self.cached_gpu_detail.is_none() {
+            self.cached_gpu_detail = Some(detail.clone());
         }
+        detail
     }
 
-    fn sample_net_hover_detail(&self) -> HoverDetailData {
+    fn sample_net_hover_detail(&mut self) -> HoverDetailData {
         if self.net_etw.is_some() {
             let mut by_app: HashMap<String, (usize, u32, f64, f64)> = HashMap::new();
             for (&pid, &(down, up)) in &self.last_etw_rates {
@@ -2159,7 +2287,7 @@ impl HardwareSampler {
                 rows: top
                     .into_iter()
                     .map(|g| HoverProcessRow {
-                        exe_path: resolve_process_exe_path(g.rep_pid),
+                        exe_path: self.resolve_exe_path_cached(g.rep_pid),
                         name: g.name,
                         count: g.count,
                         primary_val: g.primary_val,
@@ -2211,7 +2339,7 @@ impl HardwareSampler {
             rows: top
                 .into_iter()
                 .map(|g| HoverProcessRow {
-                    exe_path: resolve_process_exe_path(g.rep_pid),
+                    exe_path: self.resolve_exe_path_cached(g.rep_pid),
                     name: g.name,
                     count: g.count,
                     primary_val: g.primary_val,

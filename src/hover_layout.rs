@@ -95,6 +95,8 @@ impl SparkRing {
 // Hover Card Types & Snapshot
 // =============================================================================
 
+pub const HOVER_CACHE_SLOTS: usize = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverKind {
     Power = 1,
@@ -107,6 +109,11 @@ pub enum HoverKind {
 impl HoverKind {
     pub fn to_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Zero-based cache slot index (`0..HOVER_CACHE_SLOTS`), cleanly sized for 6 pills (incl. Disk).
+    pub fn cache_idx(self) -> usize {
+        (self as usize).saturating_sub(1)
     }
 
     pub fn from_u8(v: u8) -> Option<Self> {

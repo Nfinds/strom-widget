@@ -2,7 +2,7 @@
 // Uses documented Win32 Display Config, HiDpi, GDI Monitor, and WinEvent APIs only.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Devices::Display::{
@@ -11,13 +11,16 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{BOOL, ERROR_INSUFFICIENT_BUFFER, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -25,16 +28,51 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    MsgWaitForMultipleObjects, PeekMessageW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, GWLP_HWNDPARENT,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE,
-    QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut std::ffi::c_void,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+const DWMWA_CLOAK: u32 = 13;
+
+/// Cloaks or uncloaks a top-level HWND via DWM (`DWMWA_CLOAK`) so `winit` can receive `WM_PAINT`
+/// and swap a fresh expanded OpenGL frame while completely invisible on screen (zero flash).
+/// Returns `true` iff `DwmSetWindowAttribute` succeeded (`S_OK == 0`).
+pub fn set_window_cloaked(hwnd: HWND, cloak: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let val: i32 = if cloak { 1 } else { 0 };
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_CLOAK,
+            (&val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    hr == 0
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TaskbarGeometry {
+    pub tray_hwnd: HWND,
+    pub is_secondary: bool,
+    pub centered: bool,
     pub taskbar_left: i32,
     pub taskbar_top: i32,
     pub taskbar_right: i32,
@@ -46,6 +84,149 @@ pub struct TaskbarGeometry {
     pub work_bottom: i32,
     /// Per-monitor effective DPI scale factor (`dpi / 96.0`, clamped `1.0..=4.0`).
     pub scale_factor: f32,
+}
+
+/// Reads Windows 11 taskbar alignment (`HKCU\...\Explorer\Advanced\TaskbarAl`).
+/// `0` = left-aligned, `1` or absent = centered (Win11 default).
+pub fn read_windows_taskbar_is_centered() -> bool {
+    let mut val: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarAl"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        val != 0
+    } else {
+        true
+    }
+}
+
+/// Rejects degenerate/boot-transient taskbar rects (e.g. 0x0 during Explorer startup).
+pub(crate) fn is_valid_taskbar_rect(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    (right - left) >= 200 && (bottom - top) >= 24
+}
+
+/// Rejects degenerate/0x0 `TrayNotifyWnd` or `ClockButton` rects during Explorer boot.
+pub(crate) fn is_valid_tray_notify_rect(notify: RECT, tb: RECT) -> bool {
+    notify.left > tb.left
+        && notify.right > notify.left
+        && (notify.right - notify.left) >= 32
+        && notify.right <= tb.right + 4
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StripPlacementInput {
+    pub tb_width_px: i32,
+    pub tray_rel_left_px: i32,
+    pub strip_w_px: i32,
+    pub scale_factor: f32,
+    pub is_secondary: bool,
+    pub taskbar_centered: bool,
+    pub auto_pos: bool,
+    pub manual_offset_dip: i32,
+}
+
+/// Pure horizontal child-X placement inside the parent taskbar (`0..tb_width_px`).
+/// Handles left-aligned, Win11 centered right-zone, centered left-zone fallback, narrow laptop
+/// clamping, and manual offset clamping without ever overlapping `TrayNotifyWnd`/clock.
+pub fn compute_strip_child_x_pure(input: &StripPlacementInput) -> i32 {
+    let sf = input.scale_factor.clamp(1.0, 4.0);
+    let gap = (8.0 * sf).round() as i32;
+    let edge_pad = (8.0 * sf).round() as i32;
+    let min_x_auto = if !input.taskbar_centered && !input.is_secondary {
+        (48.0 * sf).round() as i32
+    } else {
+        edge_pad
+    };
+    let min_x_manual = edge_pad;
+    let tray_safe_max_x = (input.tray_rel_left_px - gap - input.strip_w_px).max(edge_pad);
+    let abs_max_x = (input.tb_width_px - input.strip_w_px - edge_pad)
+        .min(tray_safe_max_x)
+        .max(edge_pad);
+
+    if input.auto_pos {
+        let right_anchor_x = (input.tray_rel_left_px - gap - input.strip_w_px)
+            .clamp(min_x_auto.min(abs_max_x), abs_max_x);
+        if !input.taskbar_centered {
+            return right_anchor_x;
+        }
+        let center_half = ((input.tb_width_px as f32) * 0.16)
+            .clamp(180.0 * sf, 300.0 * sf)
+            .round() as i32;
+        let center_right = input.tb_width_px / 2 + center_half + gap;
+        let center_left = input.tb_width_px / 2 - center_half - gap;
+        let right_zone_w = input.tray_rel_left_px - gap - center_right;
+        let left_reserve = if input.is_secondary {
+            edge_pad
+        } else {
+            (160.0 * sf).round() as i32
+        };
+        let left_zone_w = center_left - left_reserve;
+
+        if input.strip_w_px <= right_zone_w {
+            right_anchor_x
+        } else if input.strip_w_px <= left_zone_w {
+            (center_left - input.strip_w_px)
+                .max(left_reserve)
+                .clamp(edge_pad, abs_max_x)
+        } else {
+            right_anchor_x
+        }
+    } else {
+        let raw_x = input.tray_rel_left_px - gap
+            + (input.manual_offset_dip as f32 * sf).round() as i32
+            - input.strip_w_px;
+        raw_x.clamp(min_x_manual, abs_max_x)
+    }
+}
+
+/// Converts a rendered strip child X (`0..tb_width_px`) back into its equivalent manual offset
+/// in logical DIP relative to `tray_rel_left_px - gap` (shared by drag start & Settings nudge).
+pub fn offset_dip_from_child_x_pure(
+    child_x_px: i32,
+    strip_w_px: i32,
+    tray_rel_left_px: i32,
+    scale_factor: f32,
+) -> i32 {
+    let sf = scale_factor.clamp(1.0, 4.0);
+    let gap_px = (8.0 * sf).round() as i32;
+    (((child_x_px + strip_w_px + gap_px) - tray_rel_left_px) as f32 / sf).round() as i32
+}
+
+/// Seeds the starting offset (DIP) for Settings nudge buttons (`<- 10` / `10 ->`) from the
+/// currently displayed strip position when `strip_auto_pos == true`, preventing a sudden jump
+/// from a left-of-center auto-positioned strip back to `0` (`P2-8`).
+pub fn seed_nudge_base_offset_pure(
+    tb: TaskbarGeometry,
+    compact_w: i32,
+    strip_auto_pos: bool,
+    saved_offset_dip: i32,
+) -> i32 {
+    if !strip_auto_pos {
+        return saved_offset_dip;
+    }
+    let sf = tb.scale_factor.clamp(1.0, 4.0);
+    let strip_w_px = (compact_w as f32 * sf).round() as i32;
+    let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
+    let child_x_px = compute_strip_child_x_pure(&StripPlacementInput {
+        tb_width_px: (tb.taskbar_right - tb.taskbar_left).max(200),
+        tray_rel_left_px: tray_rel,
+        strip_w_px,
+        scale_factor: sf,
+        is_secondary: tb.is_secondary,
+        taskbar_centered: tb.centered,
+        auto_pos: true,
+        manual_offset_dip: saved_offset_dip,
+    });
+    offset_dip_from_child_x_pure(child_x_px, strip_w_px, tray_rel, sf)
 }
 
 impl TaskbarGeometry {
@@ -218,6 +399,9 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
         }
         let mut tb_rect = RECT::default();
         GetWindowRect(tray_hwnd, &mut tb_rect).ok()?;
+        if !is_valid_taskbar_rect(tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom) {
+            return None;
+        }
 
         let (scale_factor, work_rect) = match monitor_info_for_window(tray_hwnd) {
             Some((hmon, mi)) => (monitor_scale_factor(hmon), mi.rcWork),
@@ -233,10 +417,10 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
         };
 
         // Locate TrayNotifyWnd (system tray clock + notification icons on the right).
-        // Windows 11 `Shell_SecondaryTrayWnd` omits `TrayNotifyWnd` and hosts only a compact clock
-        // (~108 logical px wide) rather than the full 220 logical px primary tray area.
+        // Windows 11 `Shell_SecondaryTrayWnd` omits `TrayNotifyWnd` and hosts a clock + bell
+        // (~124-136 logical px wide with DE date/time) rather than the full 220 DIP primary tray.
         let fallback_tray_w = if is_secondary {
-            (108.0 * scale_factor).round() as i32
+            (136.0 * scale_factor).round() as i32
         } else {
             (220.0 * scale_factor).round() as i32
         };
@@ -248,7 +432,7 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
             if !notify_hwnd.0.is_null() {
                 let mut notify_rect = RECT::default();
                 if GetWindowRect(notify_hwnd, &mut notify_rect).is_ok()
-                    && notify_rect.left > tb_rect.left
+                    && is_valid_tray_notify_rect(notify_rect, tb_rect)
                 {
                     tray_left = notify_rect.left;
                 }
@@ -261,7 +445,7 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
                 if !clock_hwnd.0.is_null() {
                     let mut clock_rect = RECT::default();
                     if GetWindowRect(clock_hwnd, &mut clock_rect).is_ok()
-                        && clock_rect.left > tb_rect.left
+                        && is_valid_tray_notify_rect(clock_rect, tb_rect)
                     {
                         tray_left = clock_rect.left;
                     }
@@ -270,6 +454,9 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
         }
 
         Some(TaskbarGeometry {
+            tray_hwnd,
+            is_secondary,
+            centered: read_windows_taskbar_is_centered(),
             taskbar_left: tb_rect.left,
             taskbar_top: tb_rect.top,
             taskbar_right: tb_rect.right,
@@ -285,7 +472,9 @@ pub fn query_taskbar_geometry(secondary: bool) -> Option<TaskbarGeometry> {
 }
 
 /// Pure taskbar/flyout coordinate layout using the target monitor's per-monitor DPI and work area.
-/// Clamps expanded flyout height to `rcWork.height() - 16` so 1080p@150% laptops never clip.
+/// Anchors the expanded flyout cleanly centered above the strip's actual taskbar position (clamped
+/// inside `rcWork`) and clamps expanded height/width to `rcWork - 16` so laptops never clip.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_taskbar_rect_pure(
     tb: TaskbarGeometry,
     expanded: bool,
@@ -293,13 +482,13 @@ pub(crate) fn compute_taskbar_rect_pure(
     expanded_w: i32,
     expanded_h: i32,
     taskbar_offset_x: i32,
+    strip_auto_pos: bool,
 ) -> (f32, f32, f32, f32, bool) {
     let sf = tb.scale_factor.clamp(1.0, 4.0);
     let tb_h_pts = (tb.height() as f32 / sf).clamp(38.0, 56.0);
     let strip_w_pts = compact_w as f32;
     let strip_h_pts = (tb_h_pts - 4.0).max(36.0);
 
-    let tray_left_pts = (tb.tray_left as f32) / sf;
     let tb_top_pts = (tb.taskbar_top as f32) / sf;
     let tb_left_pts = (tb.taskbar_left as f32) / sf;
     let tb_right_pts = (tb.taskbar_right as f32) / sf;
@@ -309,17 +498,22 @@ pub(crate) fn compute_taskbar_rect_pure(
     let work_bottom_pts = (tb.work_bottom as f32) / sf;
     let work_h_pts = (work_bottom_pts - work_top_pts).max(260.0);
 
-    let min_anchor = tb_left_pts + strip_w_pts + 40.0;
-    let max_anchor = (tb_right_pts - 20.0).max(min_anchor);
-    let anchor_right_pts =
-        (tray_left_pts - 8.0 + taskbar_offset_x as f32).clamp(min_anchor, max_anchor);
-    // Keep the flyout anchored cleanly at the tray so offset nudges don't jump under the mouse.
-    let flyout_anchor_pts = (tray_left_pts - 8.0).clamp(min_anchor, max_anchor);
+    let strip_child_x_px = compute_strip_child_x_pure(&StripPlacementInput {
+        tb_width_px: (tb.taskbar_right - tb.taskbar_left).max(200),
+        tray_rel_left_px: (tb.tray_left - tb.taskbar_left).max(0),
+        strip_w_px: (strip_w_pts * sf).round() as i32,
+        scale_factor: sf,
+        is_secondary: tb.is_secondary,
+        taskbar_centered: tb.centered,
+        auto_pos: strip_auto_pos,
+        manual_offset_dip: taskbar_offset_x,
+    });
+    let strip_x_pts = tb_left_pts + (strip_child_x_px as f32 / sf);
+    let strip_center_pts = strip_x_pts + strip_w_pts * 0.5;
 
     if !expanded {
-        let x = anchor_right_pts - strip_w_pts;
         let y = tb_top_pts + (tb_h_pts - strip_h_pts) / 2.0;
-        (x, y, strip_w_pts, strip_h_pts, true)
+        (strip_x_pts, y, strip_w_pts, strip_h_pts, true)
     } else {
         let span_left = if work_right_pts > work_left_pts {
             work_left_pts
@@ -338,7 +532,7 @@ pub(crate) fn compute_taskbar_rect_pure(
         let h = (expanded_h as f32).min(max_h);
         let x_min = span_left + 8.0;
         let x_max = (span_right - w - 8.0).max(x_min);
-        let x = (flyout_anchor_pts - w).clamp(x_min, x_max);
+        let x = (strip_center_pts - w * 0.5).clamp(x_min, x_max);
         let y_min = work_top_pts + 8.0;
         let y_max = (work_bottom_pts - h - 8.0).max(y_min);
         let y = (tb_top_pts - h - 8.0).clamp(y_min, y_max);
@@ -431,6 +625,7 @@ pub fn compute_window_rect(
     expanded_w: i32,
     expanded_h: i32,
     taskbar_offset_x: i32,
+    strip_auto_pos: bool,
     scale_factor: f32,
     taskbar_secondary: bool,
 ) -> (f32, f32, f32, f32, bool) {
@@ -443,6 +638,7 @@ pub fn compute_window_rect(
                 expanded_w,
                 expanded_h,
                 taskbar_offset_x,
+                strip_auto_pos,
             );
             let (wx, wy) = target_pos_for_winit_outer_position(tx, ty, tb.scale_factor, scale_factor);
             return (wx, wy, w, h, grows_up);
@@ -496,6 +692,15 @@ pub(crate) fn rect_covers_monitor(win: RECT, mon: RECT) -> bool {
         && win.bottom >= mon.bottom - 4
 }
 
+#[inline]
+pub(crate) fn eq_utf16_ascii(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&w, b)| w == b as u16)
+}
+
 unsafe fn is_shell_or_desktop_window(w: HWND) -> bool {
     let mut buf = [0u16; 64];
     let raw_len = GetClassNameW(w, &mut buf);
@@ -503,17 +708,14 @@ unsafe fn is_shell_or_desktop_window(w: HWND) -> bool {
     if len == 0 {
         return true;
     }
-    let cls = String::from_utf16_lossy(&buf[..len]);
-    matches!(
-        cls.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
-            | "XamlExplorerHostIslandWindow"
-            | "ForegroundStaging"
-    )
+    let slice = &buf[..len];
+    eq_utf16_ascii(slice, "Progman")
+        || eq_utf16_ascii(slice, "WorkerW")
+        || eq_utf16_ascii(slice, "Shell_TrayWnd")
+        || eq_utf16_ascii(slice, "Shell_SecondaryTrayWnd")
+        || eq_utf16_ascii(slice, "Windows.UI.Core.CoreWindow")
+        || eq_utf16_ascii(slice, "XamlExplorerHostIslandWindow")
+        || eq_utf16_ascii(slice, "ForegroundStaging")
 }
 
 unsafe fn window_covers_full_screen_and_taskbar(
@@ -671,22 +873,26 @@ pub fn resolve_tray_hwnd(secondary: bool) -> HWND {
     }
 }
 
-/// Applies `WS_EX_TOOLWINDOW` and taskbar owner/z-order styling to our own PID-verified HWND.
-/// Returns `true` if our window was found and styled, `false` if not yet created.
-/// Called once at startup and on explicit placement/expand/pin changes (`force == true`), never polled.
-pub fn enforce_taskbar_overlay_style(
-    title: &str,
+/// Applies `WS_EX_TOOLWINDOW` and taskbar owner/z-order styling directly to a known PID-verified
+/// `hwnd` (avoiding `FindWindowW` and optionally skipping the 40-window fullscreen scan on explicit
+/// user pill clicks).
+pub fn enforce_taskbar_overlay_style_hwnd(
+    hwnd: HWND,
     pinned: bool,
     in_taskbar: bool,
     secondary: bool,
+    skip_fullscreen_scan: bool,
 ) -> bool {
     unsafe {
-        let hwnd = find_own_hwnd(title);
-        if hwnd.0.is_null() {
+        if !hwnd_belongs_to_current_process(hwnd) {
             return false;
         }
         let tray_hwnd = resolve_tray_hwnd(secondary);
-        let fullscreen = is_fullscreen_covering_taskbar(hwnd, tray_hwnd);
+        let fullscreen = if skip_fullscreen_scan {
+            false
+        } else {
+            is_fullscreen_covering_taskbar(hwnd, tray_hwnd)
+        };
         let want_topmost = (pinned || in_taskbar) && !fullscreen;
 
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -758,15 +964,39 @@ pub fn enforce_taskbar_overlay_style(
     }
 }
 
+/// Applies `WS_EX_TOOLWINDOW` and taskbar owner/z-order styling to our own PID-verified HWND.
+/// Returns `true` if our window was found and styled, `false` if not yet created.
+#[allow(dead_code)]
+pub fn enforce_taskbar_overlay_style(
+    title: &str,
+    pinned: bool,
+    in_taskbar: bool,
+    secondary: bool,
+) -> bool {
+    let hwnd = find_own_hwnd(title);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    enforce_taskbar_overlay_style_hwnd(hwnd, pinned, in_taskbar, secondary, false)
+}
+
 /// Idle fallback interval of the event-driven z-order guardian (catches silent F11 fullscreen).
 /// Foreground switches wake immediately via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`.
 const GUARD_FALLBACK_MS: u32 = 10_000;
 
 /// Set by the WinEvent hook or UI geometry changes when z-order should be re-verified immediately.
 static GUARD_DIRTY: AtomicBool = AtomicBool::new(true);
+/// Thread ID of `z-guard` so `notify_zguard_dirty` can wake it immediately when idle-sleeping.
+static GUARD_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 pub fn notify_zguard_dirty() {
     GUARD_DIRTY.store(true, Ordering::Release);
+    let tid = GUARD_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP + 1, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 unsafe extern "system" fn on_win_event(
@@ -811,8 +1041,10 @@ impl Drop for WinEventGuard {
 }
 
 /// Spawns an event-driven background Win32 thread that keeps the widget at the right z-order:
-/// 1. Wakes immediately on `EVENT_SYSTEM_FOREGROUND` / `EVENT_SYSTEM_MINIMIZEEND` via WinEvent hooks.
-/// 2. Falls back to checking only every `10 s` at idle (cutting wakeups from ~18/s to ~0.1/s).
+/// 1. When `z_state == 0` (native taskbar strip active while flyout collapsed, or unpinned),
+///    unhooks WinEvent hooks and sleeps with 0 wakeups until `notify_zguard_dirty()` posts a wakeup.
+/// 2. While active (`z_state != 0`), wakes on `EVENT_SYSTEM_FOREGROUND` / `EVENT_SYSTEM_MINIMIZEEND`
+///    and falls back to checking every `10 s` at idle.
 /// 3. Pauses all z-order / HWND scans while `display_power_state() == 0` (monitor off).
 /// 4. Verifies cached HWND belongs to `GetCurrentProcessId()` and uses `SWP_ASYNCWINDOWPOS`.
 pub fn spawn_taskbar_zorder_guardian(
@@ -821,45 +1053,73 @@ pub fn spawn_taskbar_zorder_guardian(
 ) {
     // z_state bits: bit 0 = pinned, bit 1 = in_taskbar, bit 2 = secondary taskbar
     let _ = std::thread::Builder::new().name("z-guard".into()).spawn(move || {
+        // Ensure a Win32 message queue exists before exposing our thread ID to PostThreadMessageW.
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE);
+            GUARD_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+        }
+
         let mut was_fullscreen = false;
         let mut own = CachedHwnd(HWND::default());
         let mut tray = CachedHwnd(HWND::default());
         let mut tray_secondary = false;
-        let mut prev_z_bits = u8::MAX;
+        let mut prev_z_bits = 0u8;
         let mut last_check = Instant::now()
             .checked_sub(Duration::from_millis(GUARD_FALLBACK_MS as u64))
             .unwrap_or_else(Instant::now);
 
-        // Out-of-context hooks are delivered through this thread's Win32 message queue.
-        let _hook_fg = WinEventGuard(unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(on_win_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        });
-        let _hook_min = WinEventGuard(unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_MINIMIZEEND,
-                EVENT_SYSTEM_MINIMIZEEND,
-                None,
-                Some(on_win_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        });
+        let mut hook_fg: Option<WinEventGuard> = None;
+        let mut hook_min: Option<WinEventGuard> = None;
 
         let async_flags =
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
 
         loop {
+            let bits_now = z_state.load(Ordering::Relaxed);
+            let want_active = (bits_now & 3) != 0;
+
+            if want_active {
+                if hook_fg.is_none() {
+                    hook_fg = Some(WinEventGuard(unsafe {
+                        SetWinEventHook(
+                            EVENT_SYSTEM_FOREGROUND,
+                            EVENT_SYSTEM_FOREGROUND,
+                            None,
+                            Some(on_win_event),
+                            0,
+                            0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        )
+                    }));
+                }
+                if hook_min.is_none() {
+                    hook_min = Some(WinEventGuard(unsafe {
+                        SetWinEventHook(
+                            EVENT_SYSTEM_MINIMIZEEND,
+                            EVENT_SYSTEM_MINIMIZEEND,
+                            None,
+                            Some(on_win_event),
+                            0,
+                            0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        )
+                    }));
+                }
+            } else {
+                // Zero-wakeup standby while collapsed in native-strip mode or unpinned:
+                // unhook OS foreground events so Alt-Tab never wakes this thread.
+                hook_fg = None;
+                hook_min = None;
+            }
+
+            let wait_ms = if want_active {
+                GUARD_FALLBACK_MS
+            } else {
+                INFINITE
+            };
             unsafe {
-                let _ = MsgWaitForMultipleObjects(None, false, GUARD_FALLBACK_MS, QS_ALLINPUT);
+                let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -875,12 +1135,18 @@ pub fn spawn_taskbar_zorder_guardian(
 
             let bits = z_state.load(Ordering::Relaxed);
             let dirty = GUARD_DIRTY.swap(false, Ordering::AcqRel);
+            if (bits & 3) == 0 && (prev_z_bits & 3) == 0 {
+                // Nothing to do: avoid GetWindowLong* / FindWindowW completely.
+                continue;
+            }
+
             let fallback_due =
                 last_check.elapsed() >= Duration::from_millis(GUARD_FALLBACK_MS as u64);
 
             if !dirty && bits == prev_z_bits && !fallback_due {
                 continue;
             }
+            let was_active = (prev_z_bits & 3) != 0;
             prev_z_bits = bits;
             last_check = Instant::now();
 
@@ -936,8 +1202,8 @@ pub fn spawn_taskbar_zorder_guardian(
                         }
                     }
                 }
-            } else {
-                // Unpinned desktop placement: clear any stale taskbar owner and TOPMOST flag.
+            } else if was_active {
+                // Transitioned to unpinned / hidden: clear stale taskbar owner and TOPMOST once.
                 unsafe {
                     let hwnd = own.get_own(title);
                     if !hwnd.0.is_null() {
@@ -973,19 +1239,20 @@ pub fn system_idle_seconds() -> u64 {
     }
 }
 
-/// Clamps a taskbar offset to the range the strip can actually reach, using the target taskbar
-/// monitor's own DPI scale factor.
+/// Clamps a taskbar offset to the range the strip can actually reach without overlapping the tray,
+/// using the target taskbar monitor's own DPI scale factor.
 pub fn clamp_taskbar_offset(offset: i32, compact_w: i32, _scale_factor: f32, secondary: bool) -> i32 {
     let Some(tb) = query_taskbar_geometry(secondary) else {
         return offset;
     };
     let sf = tb.scale_factor.clamp(1.0, 4.0);
-    let tray_left = tb.tray_left as f32 / sf;
-    let min_anchor = tb.taskbar_left as f32 / sf + compact_w as f32 + 40.0;
-    let max_anchor = tb.taskbar_right as f32 / sf - 20.0;
-    let lo = (min_anchor - (tray_left - 8.0)).round() as i32;
-    let hi = (max_anchor - (tray_left - 8.0)).round() as i32;
-    offset.clamp(lo.min(0), hi.max(0))
+    let tray_rel_pts = (tb.tray_left - tb.taskbar_left) as f32 / sf;
+    let min_x_pts = 8.0_f32;
+    let gap_pts = 8.0_f32;
+    // raw_x_pts = tray_rel_pts - gap_pts + offset - compact_w
+    // Clamp so raw_x_pts stays inside [min_x_pts, tray_rel_pts - gap_pts - compact_w] (offset <= 0).
+    let lo = (min_x_pts + compact_w as f32 - (tray_rel_pts - gap_pts)).round() as i32;
+    offset.clamp(lo.min(0), 0)
 }
 
 /// Mouse position in physical screen pixels (independent of our own window moving).
@@ -1033,22 +1300,40 @@ mod tests {
         ));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mk_tb(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        tray_left: i32,
+        work_bottom: i32,
+        scale_factor: f32,
+        is_secondary: bool,
+        centered: bool,
+    ) -> TaskbarGeometry {
+        TaskbarGeometry {
+            tray_hwnd: HWND::default(),
+            is_secondary,
+            centered,
+            taskbar_left: left,
+            taskbar_top: top,
+            taskbar_right: right,
+            taskbar_bottom: bottom,
+            tray_left,
+            work_left: left,
+            work_top: 0,
+            work_right: right,
+            work_bottom,
+            scale_factor,
+        }
+    }
+
     #[test]
     fn flyout_height_clamps_to_work_area_on_1080p_150_dpi_laptop() {
         // 1920x1080 at 150% DPI => 1280x720 logical, taskbar 60px (40pt), work area 680pt tall
-        let tb = TaskbarGeometry {
-            taskbar_left: 0,
-            taskbar_top: 1020,
-            taskbar_right: 1920,
-            taskbar_bottom: 1080,
-            tray_left: 1620,
-            work_left: 0,
-            work_top: 0,
-            work_right: 1920,
-            work_bottom: 1020,
-            scale_factor: 1.5,
-        };
-        let (x, y, w, h, grows_up) = compute_taskbar_rect_pure(tb, true, 138, 456, 800, 0);
+        let tb = mk_tb(0, 1020, 1920, 1080, 1620, 1020, 1.5, false, true);
+        let (x, y, w, h, grows_up) = compute_taskbar_rect_pure(tb, true, 138, 456, 800, 0, true);
         assert!(grows_up);
         assert_eq!(w, 456.0);
         // 680 - 16 = 664 pt max height so flyout never clips off the top or behind taskbar!
@@ -1068,50 +1353,28 @@ mod tests {
 
     #[test]
     fn collapsed_strip_rect_clamps_offsets_and_centers_vertically() {
-        let tb = TaskbarGeometry {
-            taskbar_left: 0,
-            taskbar_top: 1020,
-            taskbar_right: 1920,
-            taskbar_bottom: 1080,
-            tray_left: 1620,
-            work_left: 0,
-            work_top: 0,
-            work_right: 1920,
-            work_bottom: 1020,
-            scale_factor: 1.5, // 1280 x 720 logical, taskbar height 40 pt, tray_left 1080 pt
-        };
-        let (x0, y0, w0, h0, grows_up) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 0);
+        let tb = mk_tb(0, 1020, 1920, 1080, 1620, 1020, 1.5, false, false);
+        let (x0, y0, w0, h0, grows_up) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 0, false);
         assert!(grows_up);
         assert_eq!(w0, 248.0);
         assert_eq!(h0, 36.0);
         assert!((y0 - 682.0).abs() < 0.5, "expected centered y=682, got {y0}");
-        assert!((x0 - (1080.0 - 8.0 - 248.0)).abs() < 0.5);
+        assert!((x0 - (1080.0 - 8.0 - 248.0)).abs() < 1.0);
 
-        // Extreme negative offset must stay >= taskbar_left + 40 pt.
-        let (x_min, _, _, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, -5000);
-        assert!(x_min >= 40.0 - 0.5, "x_min={x_min}");
+        // Extreme negative offset must stay >= taskbar_left + 8 pt (never off-screen).
+        let (x_min, _, _, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, -5000, false);
+        assert!(x_min >= 8.0 - 0.5, "x_min={x_min}");
 
-        // Extreme positive offset must keep strip right edge <= taskbar_right - 20 pt.
-        let (x_max, _, w_max, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 5000);
-        assert!(x_max + w_max <= 1280.0 - 20.0 + 0.5, "right={}", x_max + w_max);
+        // Extreme positive offset must NEVER overlap TrayNotifyWnd (right edge <= tray_left - 8 pt).
+        let (x_max, _, w_max, _, _) = compute_taskbar_rect_pure(tb, false, 248, 456, 800, 5000, false);
+        assert!(x_max + w_max <= 1080.0 - 8.0 + 1.0, "right={}", x_max + w_max);
     }
 
     #[test]
     fn flyout_stays_within_negative_coordinate_secondary_monitor_work_area() {
         // Secondary monitor to the left of primary (x = -1920..0, y = 0..1080, 100% DPI).
-        let tb = TaskbarGeometry {
-            taskbar_left: -1920,
-            taskbar_top: 1032,
-            taskbar_right: 0,
-            taskbar_bottom: 1080,
-            tray_left: -108,
-            work_left: -1920,
-            work_top: 0,
-            work_right: 0,
-            work_bottom: 1032,
-            scale_factor: 1.0,
-        };
-        let (x, y, w, h, grows_up) = compute_taskbar_rect_pure(tb, true, 138, 456, 800, 0);
+        let tb = mk_tb(-1920, 1032, 0, 1080, -136, 1032, 1.0, true, true);
+        let (x, y, w, h, grows_up) = compute_taskbar_rect_pure(tb, true, 138, 456, 800, 0, true);
         assert!(grows_up);
         assert_eq!(w, 456.0);
         assert_eq!(h, 800.0);
@@ -1139,40 +1402,18 @@ mod tests {
         assert_eq!((cw, ch), (730, 500));
 
         // 1. Ultrawide 3440x1440 @ 100% DPI -> full 730x500 Cockpit fits unclipped.
-        let uw = TaskbarGeometry {
-            taskbar_left: 0,
-            taskbar_top: 1392,
-            taskbar_right: 3440,
-            taskbar_bottom: 1440,
-            tray_left: 3220,
-            work_left: 0,
-            work_top: 0,
-            work_right: 3440,
-            work_bottom: 1392,
-            scale_factor: 1.0,
-        };
-        let (x, y, w, h, _) = compute_taskbar_rect_pure(uw, true, 298, cw, ch, 0);
+        let uw = mk_tb(0, 1392, 3440, 1440, 3220, 1392, 1.0, false, true);
+        let (x, y, w, h, _) = compute_taskbar_rect_pure(uw, true, 298, cw, ch, 0, true);
         assert_eq!((w, h), (730.0, 500.0));
         assert!(x >= 8.0 && x + w <= 3440.0 - 8.0);
         assert!(y >= 8.0 && y + h <= 1392.0 - 8.0);
 
         // 2. Small / high-DPI laptop: 1024x768 @ 150% DPI => 682.67 x 512 logical, work height 472 pt.
         // Both Cockpit width (730) AND height (500) MUST clamp cleanly to work - 16!
-        let small = TaskbarGeometry {
-            taskbar_left: 0,
-            taskbar_top: 708,
-            taskbar_right: 1024,
-            taskbar_bottom: 768,
-            tray_left: 840,
-            work_left: 0,
-            work_top: 0,
-            work_right: 1024,
-            work_bottom: 708,
-            scale_factor: 1.5,
-        };
+        let small = mk_tb(0, 708, 1024, 768, 840, 708, 1.5, false, true);
         let work_w_pts = 1024.0 / 1.5;
         let work_h_pts = 708.0 / 1.5;
-        let (sx, sy, sw, sh, _) = compute_taskbar_rect_pure(small, true, 298, cw, ch, 0);
+        let (sx, sy, sw, sh, _) = compute_taskbar_rect_pure(small, true, 298, cw, ch, 0, true);
         assert!(
             (sw - (work_w_pts - 16.0)).abs() < 0.5,
             "expected clamped width {}, got {sw}",
@@ -1206,18 +1447,7 @@ mod tests {
     #[test]
     fn cockpit_and_all_skins_fit_within_1080p_150_dpi_logical_1280x720_work_area() {
         // 1920x1080 @ 150% DPI => 1280x720 logical screen, 60px (40pt) taskbar, 1280x680 logical work area.
-        let laptop_tb = TaskbarGeometry {
-            taskbar_left: 0,
-            taskbar_top: 1020,
-            taskbar_right: 1920,
-            taskbar_bottom: 1080,
-            tray_left: 1620,
-            work_left: 0,
-            work_top: 0,
-            work_right: 1920,
-            work_bottom: 1020,
-            scale_factor: 1.5,
-        };
+        let laptop_tb = mk_tb(0, 1020, 1920, 1080, 1620, 1020, 1.5, false, true);
         let laptop_work = RECT {
             left: 0,
             top: 0,
@@ -1236,7 +1466,7 @@ mod tests {
         };
         let strip_cw = crate::theme::strip_window_width("cockpit", false, all_mods);
         let (cx, cy, w, h, grows_up) =
-            compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0);
+            compute_taskbar_rect_pure(laptop_tb, true, strip_cw, cw, ch, 0, true);
         assert!(grows_up);
         assert_eq!((w, h), (730.0, 500.0));
         assert!(cx >= 8.0 && cx + w <= 1280.0 - 8.0, "cockpit x={cx}, right={}", cx + w);
@@ -1255,18 +1485,192 @@ mod tests {
             let (ew, eh) = crate::theme::expanded_window_size(skin_id);
             let sw = crate::theme::strip_window_width(skin_id, true, all_mods);
             let (sx, sy, s_w, s_h, _) =
-                compute_taskbar_rect_pure(laptop_tb, false, sw, ew, eh, 0);
+                compute_taskbar_rect_pure(laptop_tb, false, sw, ew, eh, 0, true);
             assert_eq!(s_w, sw as f32);
             assert!((36.0..=48.0).contains(&s_h));
             assert!(sx >= 0.0 && sx + s_w <= 1280.0, "strip '{skin_id}' x={sx} w={s_w}");
             assert!(sy >= 680.0 && sy + s_h <= 720.0, "strip '{skin_id}' y={sy} h={s_h}");
 
             let (ex, ey, e_w, e_h, _) =
-                compute_taskbar_rect_pure(laptop_tb, true, sw, ew, eh, 0);
+                compute_taskbar_rect_pure(laptop_tb, true, sw, ew, eh, 0, true);
             assert!(e_w <= 1280.0 - 16.0, "expanded '{skin_id}' width overflow: {e_w}");
             assert!(e_h <= 680.0 - 16.0, "expanded '{skin_id}' height overflow: {e_h}");
             assert!(ex >= 8.0 && ex + e_w <= 1280.0 - 8.0, "expanded '{skin_id}' x={ex}");
             assert!(ey >= 8.0 && ey + e_h <= 680.0 - 8.0, "expanded '{skin_id}' y={ey}");
         }
+    }
+
+    #[test]
+    fn compute_strip_child_x_handles_centered_left_aligned_secondary_and_stale_offsets() {
+        // 1. Centered 3440x1440 @ 100% -> plenty of room in right zone beside tray.
+        let x_uw = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 3440,
+            tray_rel_left_px: 3220,
+            strip_w_px: 540,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        assert_eq!(x_uw, 3220 - 8 - 540);
+        assert!(x_uw >= 3440 / 2 + 300, "must stay clear of centered icon band");
+
+        // 2. Centered 1920x1080 @ 100% with 450px strip: right zone (424px) too tight,
+        //    left zone (492px) fits -> docks cleanly left-of-center!
+        let x_1080_left_fallback = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 450,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        assert!(x_1080_left_fallback >= 160, "must clear Win11 Widgets button");
+        assert!(x_1080_left_fallback + 450 <= 1920 / 2 - 300, "must clear centered icons");
+
+        // 3. Centered 1920x1080 @ 150% (narrow logical laptop) -> clamps beside tray without overlap.
+        let x_1080_150 = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1590,
+            strip_w_px: 720,
+            scale_factor: 1.5,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        assert!(x_1080_150 >= 12);
+        assert!(x_1080_150 + 720 <= 1590 - 12, "must never overlap TrayNotifyWnd");
+
+        // 4. Left-aligned 1080p @ 100% -> docks right beside tray, >= 48px from Start.
+        let x_left_aligned = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 540,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: false,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        assert_eq!(x_left_aligned, 1700 - 8 - 540);
+
+        // 5. Secondary monitor with negative screen coordinates (relative width 1920, 136px clock).
+        let x_sec = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1920 - 136,
+            strip_w_px: 540,
+            scale_factor: 1.0,
+            is_secondary: true,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        assert!(x_sec >= 8 && x_sec + 540 <= 1920 - 136 - 8);
+
+        // 6. Stale `-1728` ultrawide offset on 1920px display clamps cleanly on-screen without
+        //    mutating the caller's persisted offset value!
+        let persisted_offset = -1728;
+        let x_stale = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 540,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: false,
+            manual_offset_dip: persisted_offset,
+        });
+        assert_eq!(x_stale, 8);
+        assert_eq!(persisted_offset, -1728);
+
+        // 7. Positive manual offset MUST NOT overlap TrayNotifyWnd / system clock.
+        let x_pos = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 540,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: false,
+            manual_offset_dip: 500,
+        });
+        assert_eq!(x_pos, 1700 - 8 - 540);
+
+        // 8. Flyout anchors centered above a manually dragged ultrawide strip (`-1728`), not far right!
+        let uw = mk_tb(0, 1392, 3440, 1440, 3220, 1392, 1.0, false, true);
+        let (fx, _, fw, _, _) = compute_taskbar_rect_pure(uw, true, 540, 456, 700, -1728, false);
+        let expected_strip_center = (3220 - 8 - 1728 - 540) as f32 + 270.0; // 1214.0
+        assert!(
+            ((fx + fw * 0.5) - expected_strip_center).abs() < 2.0,
+            "flyout center {} should track dragged strip center {}",
+            fx + fw * 0.5,
+            expected_strip_center
+        );
+    }
+
+    #[test]
+    fn taskbar_geometry_guards_reject_degenerate_boot_rects() {
+        // Degenerate taskbar rects during Explorer boot
+        assert!(!is_valid_taskbar_rect(0, 0, 0, 0));
+        assert!(!is_valid_taskbar_rect(0, 1032, 199, 1080)); // width < 200
+        assert!(!is_valid_taskbar_rect(0, 1057, 1920, 1080)); // height < 24
+        assert!(is_valid_taskbar_rect(0, 1032, 1920, 1080));
+        assert!(is_valid_taskbar_rect(-1920, 1032, 0, 1080));
+
+        // Degenerate TrayNotifyWnd rects during Explorer boot
+        let tb = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(!is_valid_tray_notify_rect(RECT { left: 0, top: 0, right: 0, bottom: 0 }, tb));
+        assert!(!is_valid_tray_notify_rect(RECT { left: 1895, top: 1032, right: 1920, bottom: 1080 }, tb)); // < 32px
+        assert!(!is_valid_tray_notify_rect(RECT { left: 1900, top: 1032, right: 2000, bottom: 1080 }, tb)); // outside tb
+        assert!(is_valid_tray_notify_rect(RECT { left: 1700, top: 1032, right: 1920, bottom: 1080 }, tb));
+    }
+
+    #[test]
+    fn nudge_base_offset_seeds_from_displayed_auto_pos_without_jumping_to_zero() {
+        // Centered 1920x1080 @ 100% with 450px strip: right zone (424px) too tight, so auto-pos
+        // docks left-of-center (`child_x = 194`, far left of tray `1700`).
+        let tb = mk_tb(0, 1032, 1920, 1080, 1700, 1032, 1.0, false, true);
+        let seeded = seed_nudge_base_offset_pure(tb, 450, true, 0);
+        assert!(
+            seeded < -500,
+            "left-of-center auto-pos must seed from displayed position, got {seeded}"
+        );
+        // Round-trip: using `seeded` as manual offset places the strip at the exact same pixel!
+        let auto_x = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 450,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        let manual_x = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 450,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: false,
+            manual_offset_dip: seeded,
+        });
+        assert_eq!(manual_x, auto_x);
+
+        // When auto_pos is already false, saved manual offset is preserved verbatim.
+        assert_eq!(seed_nudge_base_offset_pure(tb, 450, false, -320), -320);
+
+        // P1-5 / P2-5: set_window_cloaked returns false cleanly on null HWND.
+        assert!(!set_window_cloaked(HWND::default(), true));
     }
 }

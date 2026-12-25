@@ -151,7 +151,7 @@ pub fn build_elevated_task_xml(exe_path: &str, with_logon_trigger: bool) -> Stri
         .map(|p| xml_escape(&p.display().to_string()))
         .unwrap_or_default();
     let triggers = if with_logon_trigger {
-        "  <Triggers>\r\n    <LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n    </LogonTrigger>\r\n  </Triggers>\r\n"
+        "  <Triggers>\r\n    <LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n      <Delay>PT2S</Delay>\r\n    </LogonTrigger>\r\n  </Triggers>\r\n"
     } else {
         "  <Triggers />\r\n"
     };
@@ -466,6 +466,7 @@ mod tests {
 
         let xml_with_trigger = build_elevated_task_xml(r"G:\Übung\Strom-Widget.exe", true);
         assert!(xml_with_trigger.contains("<LogonTrigger>"));
+        assert!(xml_with_trigger.contains("<Delay>PT2S</Delay>"));
         assert!(xml_with_trigger.contains("<WorkingDirectory>G:\\Übung</WorkingDirectory>"));
     }
 

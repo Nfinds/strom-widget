@@ -43,8 +43,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::{
-    compute_window_rect, enforce_taskbar_overlay_style, spawn_taskbar_zorder_guardian,
-    system_idle_seconds,
+    compute_window_rect, enforce_taskbar_overlay_style_hwnd, set_window_cloaked,
+    spawn_taskbar_zorder_guardian, system_idle_seconds,
 };
 use taskbar_host::{StripCommand, StripHostConfig, TaskbarStripHandle};
 use theme::ThemePalette;
@@ -870,6 +870,10 @@ struct HistCacheKey {
 struct StromWidgetApp {
     settings: Settings,
     session_mgr: Arc<Mutex<SessionManager>>,
+    /// Dedicated disk I/O serializer for `days.json`/`current.json`/`sessions/*.json` (`P1-1`).
+    /// Strict lock order: ALWAYS acquire `io_mu` BEFORE `session_mgr` (never hold `session_mgr`
+    /// while waiting on `io_mu`).
+    io_mu: Arc<Mutex<()>>,
     reading: ComputedReading,
     has_real_reading: bool,
     sys_view: SysMonView,
@@ -942,6 +946,15 @@ struct StromWidgetApp {
     // Native Win32 WS_CHILD | WS_EX_LAYERED pill strip host (active in normal taskbar mode).
     strip_host: Option<TaskbarStripHandle>,
     flyout_hwnd: isize,
+    /// Multi-frame cloaked reveal counter (`2` = render & swap while cloaked, `1` = uncloak & focus).
+    pending_show_flyout: u8,
+    /// Deferred egui font loading flag (`false` when starting collapsed in native-strip mode).
+    fonts_loaded: bool,
+    /// Guarded one-shot background monitor detection (`QueryDisplayConfig`, F-09).
+    monitor_detect_in_flight: Arc<AtomicBool>,
+    last_monitor_detect: Option<Instant>,
+    /// Async startup check result for `\Strom-Widget\Elevated` logon trigger (`0=none, 1=false, 2=true`, F-18).
+    autostart_check_result: Arc<AtomicU8>,
     /// Brief inline feedback shown next to the optional Admin Mode toggle in Settings.
     admin_status_note: Option<(String, bool)>,
 
@@ -967,7 +980,7 @@ struct StromWidgetApp {
 }
 
 /// Applies or clears Windows EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) on the current process.
-fn set_eco_qos(enable: bool) {
+pub(crate) fn set_eco_qos(enable: bool) {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -1016,13 +1029,21 @@ impl StromWidgetApp {
         self_test_isolated_appdata: Option<PathBuf>,
         demo_data: bool,
     ) -> Self {
-        Self::configure_fonts(&cc.egui_ctx);
+        let in_self_test = self_test_dir.is_some();
+        let start_collapsed_native = !in_self_test && settings.placement == "taskbar";
+        // F-20: defer loading ~6 MB of Windows system fonts (SegUIVar/CascadiaMono/seguisym)
+        // until first flyout expand when starting collapsed with the native Win32 D2D strip.
+        let fonts_loaded = if start_collapsed_native {
+            false
+        } else {
+            Self::configure_fonts(&cc.egui_ctx);
+            true
+        };
         let init_pal = ThemePalette::for_id(&settings.theme);
         theme::set_brand(theme::is_brand_theme(&settings.theme));
         theme::apply_visuals(&cc.egui_ctx, &init_pal);
         let applied_theme_id = settings.theme.clone();
 
-        let in_self_test = self_test_dir.is_some();
         if !in_self_test {
             // Start collapsed in EcoQoS mode to keep idle CPU & power minimal.
             set_eco_qos(true);
@@ -1062,21 +1083,59 @@ impl StromWidgetApp {
             summary_title =
                 t("Letzte Session (wiederhergestellt)", "Last session (restored)").to_string();
         }
+        let io_epoch = session_mgr.io_epoch();
+        let io_mu = Arc::new(Mutex::new(()));
         let session_mgr = Arc::new(Mutex::new(session_mgr));
+
+        // Discover our own egui/winit HWND immediately (already created by eframe before `new`)
+        // so native strip commands can wake & cloak-reveal the flyout even from `.with_visible(false)`.
+        let init_flyout_hwnd = if !in_self_test {
+            let h = taskbar::find_own_hwnd(WINDOW_TITLE);
+            if !h.0.is_null() {
+                let _ = enforce_taskbar_overlay_style_hwnd(
+                    h,
+                    settings.pinned,
+                    settings.placement == "taskbar",
+                    settings.taskbar_display == "secondary",
+                    true,
+                );
+            }
+            h.0 as isize
+        } else {
+            0
+        };
 
         // Spawn dedicated Win32 WS_CHILD pill strip host outside self-test captures.
         let strip_host = (!in_self_test).then(|| {
-            TaskbarStripHandle::spawn(
+            let handle = TaskbarStripHandle::spawn(
                 StripHostConfig {
                     visible: settings.placement == "taskbar",
                     secondary: settings.taskbar_display == "secondary",
                     offset_x: settings.taskbar_offset_x,
+                    auto_pos: settings.strip_auto_pos,
                     theme_mode: settings.strip_theme_mode.clone(),
                     preset_active: settings.strip_preset_name(),
                 },
                 cc.egui_ctx.clone(),
-            )
+            );
+            if init_flyout_hwnd != 0 {
+                handle.set_flyout_hwnd(init_flyout_hwnd);
+            }
+            handle
         });
+
+        // F-18: check elevated scheduled task logon trigger asynchronously off `main()` startup.
+        let autostart_check_result = Arc::new(AtomicU8::new(0));
+        if !in_self_test && settings.admin_mode {
+            let res_bg = Arc::clone(&autostart_check_result);
+            let _ = std::thread::Builder::new()
+                .name("autostart-check".into())
+                .spawn(move || {
+                    let has_autostart =
+                        autostart::is_enabled() || elevation::elevated_task_has_logon_trigger();
+                    res_bg.store(if has_autostart { 2 } else { 1 }, Ordering::Release);
+                });
+        }
 
         let shared = Arc::new(Mutex::new(SharedSensorData {
             seq: 0,
@@ -1105,6 +1164,8 @@ impl StromWidgetApp {
             let shared_bg = Arc::clone(&shared);
             let wake_bg = Arc::clone(&sensor_wake);
             let session_bg = Arc::clone(&session_mgr);
+            let io_mu_bg = Arc::clone(&io_mu);
+            let io_epoch_bg = Arc::clone(&io_epoch);
             let probing_bg = Arc::clone(&probing_allowed);
             let shutdown_bg = Arc::clone(&shutting_down);
             let strip_bg = strip_host.clone();
@@ -1126,14 +1187,18 @@ impl StromWidgetApp {
                     let mut sampler =
                         HardwareSampler::new(Some(probe_wake_cb), Arc::clone(&probing_bg));
                     let mut last_sample_inst: Option<Instant> = None;
+                    let mut last_sample_wall_ms: u64 = 0;
                     let mut monitor_refresh_ticks: u64 = 0;
-                    let mut was_expanded = false;
                     let mut bg_has_real_reading = false;
                     let mut bg_high_watt_streak: u8 = 0;
                     let mut bg_high_watt_alert_active = false;
                     let mut cached_monitor_count: usize =
                         taskbar::detect_active_monitor_count_fast();
                     let mut hover_rings = HoverSparkRings::new();
+                    let mut last_regular_reading: Option<ComputedReading> = None;
+                    let mut last_today_cost_ct: f64 = 0.0;
+                    let mut last_session_cost_ct: f64 = 0.0;
+                    let mut last_month_proj_ct: f64 = 0.0;
                     if let Some(ref sh) = strip_bg {
                         let sh_shared = Arc::clone(&shared_bg);
                         let sh_wake = Arc::clone(&wake_bg);
@@ -1153,7 +1218,7 @@ impl StromWidgetApp {
                         let active_hover_u8 = strip_bg
                             .as_ref()
                             .map_or(0u8, |sh| sh.active_hover_kind());
-                        let (settings_snap, port_opts, mut active_monitors) = {
+                        let (settings_snap, port_opts, active_monitors) = {
                             let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                             let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
                             let expanded = guard.expanded;
@@ -1175,24 +1240,66 @@ impl StromWidgetApp {
                             )
                         };
 
-                        // Only query full CCD display friendly names (`QueryDisplayConfig`) on expand
-                        // edge or ~180 s while expanded; while collapsed use zero-RPC `EnumDisplayMonitors`
-                        // count every ~60 s so no Windows RPC/CCD threadpool threads are spawned.
-                        let expand_edge = port_opts.expanded && !was_expanded;
-                        was_expanded = port_opts.expanded;
-                        if expand_edge
-                            || (port_opts.expanded
-                                && monitor_refresh_ticks > 0
-                                && monitor_refresh_ticks.is_multiple_of(100))
+                        // F-07 CRITICAL: when `hover_wake_cb` wakes the sampler < 250 ms after the
+                        // last regular tick, run a hover-detail-only fast path without touching
+                        // `NetSampler::sample()`, `NetEtwMonitor::drain_rates()`, or `CpuPerfSampler`
+                        // so network/ETW/CPU delta rates are NEVER corrupted!
+                        if !port_opts.expanded
+                            && !port_opts.scan_web_requested
+                            && active_hover_u8 != 0
+                            && last_sample_inst
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
                         {
-                            active_monitors = taskbar::detect_active_monitors();
-                            if !active_monitors.is_empty() {
-                                cached_monitor_count = active_monitors.len();
+                            if let (Some(hk), Some(ref last_rd), Some(ref handle)) = (
+                                hover_layout::HoverKind::from_u8(active_hover_u8),
+                                &last_regular_reading,
+                                &strip_bg,
+                            ) {
+                                let detail = sampler.sample_hover_detail_only(hk);
+                                let hsnap = build_hover_snapshot(
+                                    hk,
+                                    last_rd,
+                                    &sampler.last_sys_view,
+                                    detail.as_ref(),
+                                    &hover_rings,
+                                    last_today_cost_ct,
+                                    last_session_cost_ct,
+                                    last_month_proj_ct,
+                                    &settings_snap,
+                                );
+                                handle.push_hover_snapshot(hsnap);
+                                let reprime = sampler.take_gpu_reprime_wake();
+                                let base_ms =
+                                    settings_snap.strip_interval_ms.clamp(500, 1000);
+                                let elapsed = last_sample_inst
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(Duration::ZERO);
+                                let sleep_dur = if reprime {
+                                    Duration::from_millis(200)
+                                } else {
+                                    Duration::from_millis(base_ms).saturating_sub(elapsed).max(
+                                        Duration::from_millis(100),
+                                    )
+                                };
+                                if shutdown_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let mut guard =
+                                    shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if !std::mem::take(&mut guard.wake_now)
+                                    && !guard.scan_web_requested
+                                    && !shutdown_bg.load(Ordering::Acquire)
+                                {
+                                    let _ = wake_bg.wait_timeout(guard, sleep_dur);
+                                }
+                                continue;
                             }
-                        } else if !port_opts.expanded
-                            && monitor_refresh_ticks > 0
-                            && monitor_refresh_ticks.is_multiple_of(20)
-                        {
+                        }
+
+                        // F-09: never block the sampler thread on `QueryDisplayConfig`; use fast
+                        // zero-RPC `EnumDisplayMonitors` count here (friendly names are loaded
+                        // asynchronously on-demand when opening the Settings tab).
+                        if monitor_refresh_ticks > 0 && monitor_refresh_ticks.is_multiple_of(20) {
                             cached_monitor_count = taskbar::detect_active_monitor_count_fast();
                         }
                         monitor_refresh_ticks += 1;
@@ -1238,38 +1345,48 @@ impl StromWidgetApp {
                             (0.0, 0.0)
                         };
 
-                        // Integrate and checkpoint directly on the sampler thread so `current.json`
-                        // (~30 s) and `days.json` (~60 s) stay durable even while DPMS is Off or
-                        // collapsed repaints are skipped for hours.
+                        // P1-1: Check sleep split BEFORE acquiring `session_mgr` so lock order
+                        // strictly stays `io_mu -> session_mgr` (zero race, zero deadlock).
+                        let mut split_happened = false;
+                        if bg_has_real_reading
+                            && endsession::woke_from_sleep(last_sample_wall_ms, at_ms)
+                        {
+                            let _io_guard = io_mu_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if endsession::woke_from_sleep(mgr.last_sample(), at_ms) {
+                                mgr.split_after_sleep();
+                                sampler.notify_wake_from_sleep();
+                                split_happened = true;
+                            }
+                        }
+
+                        // F-11 + P1-1 + P1-2: serialize checkpoint bytes under `session_mgr` lock,
+                        // release `session_mgr`, then flush under `io_mu` guarded by `io_epoch`!
                         let (
                             session_cost_ct,
                             today_cost_ct,
                             month_proj_ct,
                             dur_s,
                             unseen_spikes,
-                            split_happened,
                             spark_sig,
                             spark_samples,
+                            pending_io,
                         ) = if shutdown_bg.load(Ordering::Acquire) {
                             break;
                         } else {
                             let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut split = false;
-                            if bg_has_real_reading
-                                && endsession::woke_from_sleep(mgr.last_sample(), at_ms)
-                            {
-                                mgr.split_after_sleep();
-                                sampler.notify_wake_from_sleep();
-                                split = true;
-                            }
                             bg_has_real_reading = true;
-                            mgr.add_with_timing(
+                            let (_, pending_io) = mgr.add_with_timing_deferred(
                                 &reading,
                                 settings_snap.price_ct,
                                 net,
                                 at_ms,
                                 dt_s,
                             );
+                            last_sample_wall_ms = mgr.last_sample();
                             let spark = if settings_snap.strip_sparkline
                                 || theme::skin_layout(&settings_snap.theme)
                                     == theme::SkinLayout::Cockpit
@@ -1286,23 +1403,33 @@ impl StromWidgetApp {
                             };
                             let today = daybook::today();
                             let t_cost = mgr.days.day(today).map_or(0.0, |d| d.cost);
-                            let m_proj = if active_hover_u8 == hover_layout::HoverKind::Power.to_u8()
-                            {
-                                daybook::month_projection(&mgr.days, today)
-                            } else {
-                                0.0
-                            };
+                            let m_proj = daybook::month_projection(&mgr.days, today);
                             (
                                 mgr.s.cost,
                                 t_cost,
                                 m_proj,
                                 mgr.dur_s(),
                                 mgr.unseen(),
-                                split,
                                 spark,
                                 samples,
+                                pending_io,
                             )
                         };
+
+                        if let Some(days_gen) = session::flush_pending_io_guarded(
+                            pending_io,
+                            &io_mu_bg,
+                            &io_epoch_bg,
+                            &shutdown_bg,
+                        ) {
+                            let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            mgr.days.mark_persisted(days_gen);
+                        }
+
+                        last_regular_reading = Some(reading.clone());
+                        last_today_cost_ct = today_cost_ct;
+                        last_session_cost_ct = session_cost_ct;
+                        last_month_proj_ct = month_proj_ct;
 
                         hover_rings.push(reading.watts, &sampler.last_sys_view, reading.gpu_util);
 
@@ -1332,24 +1459,51 @@ impl StromWidgetApp {
                                     spark_samples,
                                 );
                                 handle.push_snapshot(snap);
-                                if let Some(hk) = hover_layout::HoverKind::from_u8(active_hover_u8)
-                                {
-                                    let hsnap = build_hover_snapshot(
+
+                                // F-06: keep all enabled pills warm in `hover_cache` on every tick
+                                // (zero extra syscalls — reuses cached top-5 rows!) so Frame 0 on
+                                // initial hover open AND 0 ms pill-to-pill switch is instant.
+                                let mods = settings_snap.strip_modules();
+                                let mut cache_updates: [Option<hover_layout::HoverSnapshot>;
+                                    hover_layout::HOVER_CACHE_SLOTS] = std::array::from_fn(|_| None);
+                                let mut fill_kind = |hk: hover_layout::HoverKind| {
+                                    let detail = if active_hover_u8 == hk.to_u8() {
+                                        sampler
+                                            .last_hover_detail
+                                            .as_ref()
+                                            .filter(|d| d.kind == hk)
+                                            .or_else(|| sampler.cached_hover_detail(hk))
+                                    } else {
+                                        sampler.cached_hover_detail(hk)
+                                    };
+                                    cache_updates[hk.cache_idx()] = Some(build_hover_snapshot(
                                         hk,
                                         &reading,
                                         &sys_snapshot,
-                                        sampler.last_hover_detail.as_ref(),
+                                        detail,
                                         &hover_rings,
                                         today_cost_ct,
                                         session_cost_ct,
                                         month_proj_ct,
                                         &settings_snap,
-                                    );
-                                    handle.push_hover_snapshot(hsnap);
+                                    ));
+                                };
+                                fill_kind(hover_layout::HoverKind::Power);
+                                if mods.cpu_ram {
+                                    fill_kind(hover_layout::HoverKind::Cpu);
+                                    fill_kind(hover_layout::HoverKind::Ram);
                                 }
+                                if mods.gpu {
+                                    fill_kind(hover_layout::HoverKind::Gpu);
+                                }
+                                if mods.net {
+                                    fill_kind(hover_layout::HoverKind::Net);
+                                }
+                                handle.update_hover_cache(cache_updates, active_hover_u8 != 0);
                             }
                         }
 
+                        let gpu_reprime = sampler.take_gpu_reprime_wake();
                         let (should_repaint, do_ws_trim, sleep_dur) = {
                             let mut guard = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                             guard.seq = guard.seq.wrapping_add(1);
@@ -1360,7 +1514,6 @@ impl StromWidgetApp {
                             guard.has_real_reading = true;
                             guard.high_watt_alert_active = bg_high_watt_alert_active;
                             guard.sys = sys_snapshot;
-                            guard.active_monitors = active_monitors;
 
                             let using_native_strip =
                                 strip_bg.is_some() && guard.settings_snap.placement == "taskbar";
@@ -1397,6 +1550,8 @@ impl StromWidgetApp {
                             let base_ms = guard.settings_snap.strip_interval_ms.clamp(500, 5000);
                             let interval = if !display_on {
                                 DPMS_OFF_SAMPLE_INTERVAL
+                            } else if gpu_reprime {
+                                Duration::from_millis(200)
                             } else if guard.expanded || active_hover_u8 != 0 {
                                 Duration::from_millis(base_ms.clamp(500, 1000))
                             } else {
@@ -1426,13 +1581,18 @@ impl StromWidgetApp {
                 });
         }
 
-        let init_z_bits = (if settings.pinned { 1 } else { 0 })
-            | (if settings.placement == "taskbar" { 2 } else { 0 })
-            | (if settings.taskbar_display == "secondary" {
-                4
-            } else {
-                0
-            });
+        let need_init_z_guard = !start_collapsed_native;
+        let init_z_bits = if need_init_z_guard {
+            (if settings.pinned { 1 } else { 0 })
+                | (if settings.placement == "taskbar" { 2 } else { 0 })
+                | (if settings.taskbar_display == "secondary" {
+                    4
+                } else {
+                    0
+                })
+        } else {
+            0
+        };
         let z_state = Arc::new(AtomicU8::new(init_z_bits));
         if !in_self_test {
             spawn_taskbar_zorder_guardian(WINDOW_TITLE, Arc::clone(&z_state));
@@ -1460,6 +1620,7 @@ impl StromWidgetApp {
         Self {
             settings,
             session_mgr,
+            io_mu,
             reading,
             has_real_reading,
             sys_view,
@@ -1511,10 +1672,15 @@ impl StromWidgetApp {
             claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host,
-            flyout_hwnd: 0,
+            flyout_hwnd: init_flyout_hwnd,
+            pending_show_flyout: 0,
+            fonts_loaded,
+            monitor_detect_in_flight: Arc::new(AtomicBool::new(false)),
+            last_monitor_detect: None,
+            autostart_check_result,
             admin_status_note: None,
             last_rect_sync: None,
-            initial_style_applied: false,
+            initial_style_applied: init_flyout_hwnd != 0,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0, 0),
             z_state,
@@ -1621,6 +1787,7 @@ impl StromWidgetApp {
                 visible: self.settings.placement == "taskbar",
                 secondary: self.settings.taskbar_display == "secondary",
                 offset_x: self.settings.taskbar_offset_x,
+                auto_pos: self.settings.strip_auto_pos,
                 theme_mode: self.settings.strip_theme_mode.clone(),
                 preset_active: self.settings.strip_preset_name(),
             });
@@ -1652,16 +1819,87 @@ impl StromWidgetApp {
             return;
         }
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+        };
         unsafe {
             let hwnd = HWND(self.flyout_hwnd as *mut _);
             let cur_visible = IsWindowVisible(hwnd).as_bool();
-            if visible && !cur_visible {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            } else if !visible && cur_visible {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            if visible {
+                let _ = set_window_cloaked(hwnd, false);
+                if !cur_visible {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                if cur_visible {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                let _ = set_window_cloaked(hwnd, false);
             }
         }
+    }
+
+    fn focus_flyout_window(&self) {
+        if self.self_test_dir.is_some() || self.flyout_hwnd == 0 {
+            return;
+        }
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_SHOW};
+        unsafe {
+            let hwnd = HWND(self.flyout_hwnd as *mut _);
+            let _ = set_window_cloaked(hwnd, false);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    fn is_flyout_foreground(&self) -> bool {
+        if self.flyout_hwnd == 0 {
+            return true;
+        }
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let fg = unsafe { GetForegroundWindow() };
+        fg == HWND(self.flyout_hwnd as *mut _)
+    }
+
+    /// F-09: Queries connected display friendly names (`QueryDisplayConfig`) on a guarded one-shot
+    /// background thread when opening `Settings` or when cache is stale (> 180 s).
+    fn maybe_refresh_monitors_async(&mut self, ctx: &egui::Context) {
+        if self.demo_data {
+            return;
+        }
+        let stale = self.detected_monitors.is_empty()
+            || self
+                .last_monitor_detect
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(180));
+        if !stale {
+            return;
+        }
+        if self
+            .monitor_detect_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.last_monitor_detect = Some(Instant::now());
+        let shared = Arc::clone(&self.sensor_shared);
+        let in_flight = Arc::clone(&self.monitor_detect_in_flight);
+        let ctx_bg = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("detect-monitors".into())
+            .spawn(move || {
+                let names = taskbar::detect_active_monitors();
+                {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.active_monitors = names;
+                    g.seq = g.seq.wrapping_add(1);
+                }
+                in_flight.store(false, Ordering::Release);
+                ctx_bg.request_repaint();
+            });
     }
 
     pub(crate) fn toggle_admin_mode(&mut self, ctx: &egui::Context) {
@@ -1753,11 +1991,19 @@ impl StromWidgetApp {
             match cmd {
                 StripCommand::OpenOrToggleTab(tab) => {
                     if self.expanded && self.active_tab == tab {
-                        self.toggle_expand(ctx, Some(false));
+                        // F-08: if the flyout is already open but hidden behind another app,
+                        // bring it to foreground instead of closing it!
+                        if self.pending_show_flyout == 0 && !self.is_flyout_foreground() {
+                            self.focus_flyout_window();
+                        } else {
+                            self.toggle_expand(ctx, Some(false));
+                        }
                     } else {
                         self.switch_tab(tab);
                         if !self.expanded {
                             self.toggle_expand(ctx, Some(true));
+                        } else {
+                            self.focus_flyout_window();
                         }
                     }
                 }
@@ -1768,6 +2014,8 @@ impl StromWidgetApp {
                     self.switch_tab(tab);
                     if !self.expanded {
                         self.toggle_expand(ctx, Some(true));
+                    } else {
+                        self.focus_flyout_window();
                     }
                 }
                 StripCommand::RequestEnableAdminMode => {
@@ -1775,7 +2023,12 @@ impl StromWidgetApp {
                 }
                 StripCommand::OffsetChanged(ofs) => {
                     self.settings.taskbar_offset_x = ofs;
+                    self.settings.strip_auto_pos = false;
                     self.save_settings_now();
+                    self.sync_window_geometry(ctx, true);
+                }
+                StripCommand::ResetAutoPos => {
+                    self.reset_taskbar_auto_pos(ctx);
                 }
                 StripCommand::ApplyPreset(preset) => {
                     self.settings.apply_strip_preset(preset);
@@ -1834,21 +2087,49 @@ impl StromWidgetApp {
         claude::cancel_active();
         if self.self_test_dir.is_none() {
             self.flush_settings_if_dirty(true);
+            // P1-1: lock order `io_mu -> session_mgr` prevents preempted sampler writes from
+            // overwriting final `days.json` or resurrecting deleted `current.json`.
+            let _io_guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.end_on_quit();
         }
     }
 
-    /// Changes the taskbar offset from the settings page (buttons), clamped to the taskbar.
-    fn nudge_taskbar_offset(&mut self, ctx: &egui::Context, value: i32) {
+    /// Nudges the taskbar offset by `delta` DIP from the settings page, seeding from the
+    /// currently displayed strip position when `strip_auto_pos == true` (`P2-8`).
+    pub(crate) fn nudge_taskbar_offset_by(&mut self, ctx: &egui::Context, delta: i32) {
         let scale = ctx.pixels_per_point().max(1.0);
         let (cw, _) = self.compact_dimensions();
-        self.settings.taskbar_offset_x = taskbar::clamp_taskbar_offset(
-            value,
-            cw,
-            scale,
-            self.settings.taskbar_display == "secondary",
-        );
+        let secondary = self.settings.taskbar_display == "secondary";
+        let base = if self.settings.strip_auto_pos {
+            self.strip_host
+                .as_ref()
+                .and_then(|h| h.current_displayed_offset_dip())
+                .or_else(|| {
+                    taskbar::query_taskbar_geometry(secondary).map(|tb| {
+                        taskbar::seed_nudge_base_offset_pure(
+                            tb,
+                            cw,
+                            true,
+                            self.settings.taskbar_offset_x,
+                        )
+                    })
+                })
+                .unwrap_or(self.settings.taskbar_offset_x)
+        } else {
+            self.settings.taskbar_offset_x
+        };
+        self.settings.strip_auto_pos = false;
+        self.settings.taskbar_offset_x =
+            taskbar::clamp_taskbar_offset(base + delta, cw, scale, secondary);
+        self.save_settings_now();
+        self.sync_window_geometry(ctx, true);
+    }
+
+    /// Re-enables Win11 centered-aware automatic taskbar strip positioning (`strip_auto_pos = true`).
+    pub(crate) fn reset_taskbar_auto_pos(&mut self, ctx: &egui::Context) {
+        self.settings.strip_auto_pos = true;
+        self.settings.taskbar_offset_x = 0;
         self.save_settings_now();
         self.sync_window_geometry(ctx, true);
     }
@@ -1903,6 +2184,7 @@ impl StromWidgetApp {
             ew,
             eh,
             self.settings.taskbar_offset_x,
+            self.settings.strip_auto_pos,
             scale,
             on_secondary,
         );
@@ -1917,7 +2199,10 @@ impl StromWidgetApp {
         } else {
             0
         };
-        self.z_state.store(z_bits, Ordering::Relaxed);
+        let prev_z_bits = self.z_state.swap(z_bits, Ordering::AcqRel);
+        if z_bits != prev_z_bits {
+            taskbar::notify_zguard_dirty();
+        }
 
         let target_i = (
             (x * 10.0) as i32,
@@ -1932,18 +2217,30 @@ impl StromWidgetApp {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
         }
 
-        // Apply Win32 overlay styles / FindWindowW ONLY once at launch (until HWND exists)
-        // and on explicit geometry transitions (`force == true`), never on periodic polling.
+        // F-10: pass cached `flyout_hwnd` directly (no `FindWindowW`) and skip the 40-window
+        // fullscreen scan when explicitly opening the flyout on user click!
         if force || !self.initial_style_applied {
-            if enforce_taskbar_overlay_style(
-                WINDOW_TITLE,
-                self.settings.pinned,
-                in_taskbar,
-                on_secondary,
-            ) {
-                self.initial_style_applied = true;
+            use windows::Win32::Foundation::HWND;
+            let hwnd = if self.flyout_hwnd != 0 {
+                HWND(self.flyout_hwnd as *mut _)
+            } else {
+                taskbar::find_own_hwnd(WINDOW_TITLE)
+            };
+            if !hwnd.0.is_null() {
+                let skip_fs = self.expanded && force;
+                if enforce_taskbar_overlay_style_hwnd(
+                    hwnd,
+                    self.settings.pinned,
+                    in_taskbar,
+                    on_secondary,
+                    skip_fs,
+                ) {
+                    self.initial_style_applied = true;
+                }
             }
-            taskbar::notify_zguard_dirty();
+            if need_z_guard {
+                taskbar::notify_zguard_dirty();
+            }
         }
     }
 
@@ -2007,8 +2304,17 @@ impl StromWidgetApp {
             let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             self.sessions_cache = mgr.list_sessions(self.sessions_shown);
         }
-        let show_egui = self.expanded || self.settings.placement != "taskbar" || self.strip_host.is_none();
-        self.set_flyout_window_visible(show_egui);
+        let in_native_taskbar = self.settings.placement == "taskbar" && self.strip_host.is_some();
+        if self.expanded && in_native_taskbar && !was_expanded {
+            // F-08: reveal ONLY after the expanded frame finishes painting & swapping into DWM
+            // while cloaked (`pending_show_flyout`: 2 -> 1 -> 0) for zero stale/compact flash!
+            self.pending_show_flyout = 2;
+            ctx.request_repaint();
+        } else {
+            self.pending_show_flyout = 0;
+            let show_egui = self.expanded || !in_native_taskbar;
+            self.set_flyout_window_visible(show_egui);
+        }
         self.sync_sensor_flags(false);
         self.sync_window_geometry(ctx, true);
     }
@@ -2101,6 +2407,9 @@ impl StromWidgetApp {
 
     fn trigger_goodnight(&mut self, ctx: &egui::Context) {
         let (summary, sessions_cache) = {
+            // P1-1: lock order `io_mu -> session_mgr` prevents preempted sampler writes from
+            // clobbering finalized `days.json` or resurrecting `current.json`.
+            let _io_guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             let dur_s = (mgr.s.last.saturating_sub(mgr.s.start)) as f64 / 1000.0;
             let summary = if dur_s >= 5.0 && mgr.s.wh > 0.0001 {
@@ -2140,6 +2449,12 @@ impl eframe::App for StromWidgetApp {
             });
         }
         self.poll_sensors();
+        // Apply async startup autostart check result once available (F-18).
+        match self.autostart_check_result.swap(0, Ordering::AcqRel) {
+            1 => self.settings.autostart = false,
+            2 => self.settings.autostart = true,
+            _ => {}
+        }
         // Discover our own egui/winit HWND once outside self-test mode so the native taskbar strip
         // can wake/hide the flyout cleanly (0 OpenGL swaps while collapsed in taskbar mode).
         if self.self_test_dir.is_none() && self.flyout_hwnd == 0 {
@@ -2152,19 +2467,59 @@ impl eframe::App for StromWidgetApp {
             }
         }
         self.process_strip_commands(ctx);
-        if self.strip_host.is_some() {
-            let should_show = self.expanded || self.settings.placement != "taskbar";
-            self.set_flyout_window_visible(should_show);
-        }
         self.flush_settings_if_dirty(false);
         if self.settings_dirty_since.is_some() {
             ctx.request_repaint_after(SETTINGS_DEBOUNCE);
         }
-        self.sync_window_geometry(ctx, false);
 
         // Alt+F4 or a close from outside: stop sampler, cancel Claude, flush settings & archive.
         if ctx.input(|i| i.viewport().close_requested()) {
             self.shutdown_cleanly();
+            return;
+        }
+
+        // P1-4: If the native strip thread exited fatally (D2D/watcher failure), drop `strip_host`
+        // and fall back cleanly to the compact egui strip window so the app never stays invisible!
+        if self.strip_host.as_ref().is_some_and(|h| h.has_failed()) {
+            self.strip_host = None;
+            self.pending_show_flyout = 0;
+            if !self.fonts_loaded {
+                Self::configure_fonts(ctx);
+                self.fonts_loaded = true;
+            }
+            self.set_flyout_window_visible(true);
+            self.sync_window_geometry(ctx, true);
+        }
+
+        // F-08 / F-20: While collapsed with the native Win32 taskbar strip active, keep the egui
+        // window hidden & uncloaked and return BEFORE `CentralPanel` (0 compact paint, 0 flash!).
+        if !self.expanded && self.strip_host.is_some() && self.settings.placement == "taskbar" {
+            self.pending_show_flyout = 0;
+            self.set_flyout_window_visible(false);
+            self.sync_window_geometry(ctx, false);
+            return;
+        }
+
+        // F-20 + P2-1: Lazily load system fonts on first expand (or when switching to desktop corner
+        // mode). Keep window cloaked for 3 frames (`pending_show_flyout.max(3)`) so `set_fonts`
+        // takes effect on Frame 2, swaps with real fonts, and uncloaks on Frame 3 with 0 font flash!
+        if !self.fonts_loaded {
+            Self::configure_fonts(ctx);
+            self.fonts_loaded = true;
+            if self.pending_show_flyout > 0 {
+                self.pending_show_flyout = self.pending_show_flyout.max(3);
+            }
+            ctx.request_repaint();
+        }
+
+        if self.strip_host.is_some() && self.pending_show_flyout == 0 {
+            let should_show = self.expanded || self.settings.placement != "taskbar";
+            self.set_flyout_window_visible(should_show);
+        }
+        self.sync_window_geometry(ctx, false);
+
+        if self.expanded && self.active_tab == ActiveTab::Settings {
+            self.maybe_refresh_monitors_async(ctx);
         }
 
         self.handle_keyboard_shortcuts(ctx);
@@ -2206,6 +2561,15 @@ impl eframe::App for StromWidgetApp {
                     self.render_expanded_flyout(ui, ctx, &pal);
                 }
             });
+
+        // F-08: Uncloak & reveal flyout right after the expanded frame has swapped into DWM!
+        if self.pending_show_flyout > 1 {
+            self.pending_show_flyout -= 1;
+            ctx.request_repaint();
+        } else if self.pending_show_flyout == 1 {
+            self.pending_show_flyout = 0;
+            self.set_flyout_window_visible(true);
+        }
 
         self.handle_self_test(ctx);
     }
@@ -2333,9 +2697,10 @@ fn main() -> eframe::Result<()> {
         let _ = claim_single_instance();
     }
 
-    if self_test_dir.is_none() {
-        settings.autostart = autostart::is_enabled()
-            || (settings.admin_mode && elevation::elevated_task_has_logon_trigger());
+    if self_test_dir.is_none() && !settings.admin_mode {
+        // Fast Registry read; when `admin_mode` is true, `schtasks.exe` check runs asynchronously
+        // off the startup critical path (`F-18`).
+        settings.autostart = autostart::is_enabled();
     }
     i18n::set_en(settings.lang == "en");
     i18n::set_usd(settings.currency == "USD");
@@ -2354,6 +2719,7 @@ fn main() -> eframe::Result<()> {
         ew,
         eh,
         settings.taskbar_offset_x,
+        settings.strip_auto_pos,
         1.0,
         settings.taskbar_display == "secondary",
     );
@@ -2364,6 +2730,7 @@ fn main() -> eframe::Result<()> {
         .with_transparent(true)
         .with_resizable(false)
         .with_taskbar(false)
+        .with_visible(!pre_expand_hidden)
         .with_inner_size([iw, ih])
         .with_position([ix, iy]);
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
@@ -2661,6 +3028,7 @@ mod tests {
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
+            io_mu: Arc::new(Mutex::new(())),
             reading,
             has_real_reading: true,
             sys_view,
@@ -2705,6 +3073,11 @@ mod tests {
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host: None,
             flyout_hwnd: 0,
+            pending_show_flyout: 0,
+            fonts_loaded: true,
+            monitor_detect_in_flight: Arc::new(AtomicBool::new(false)),
+            last_monitor_detect: None,
+            autostart_check_result: Arc::new(AtomicU8::new(0)),
             admin_status_note: None,
             last_rect_sync: None,
             initial_style_applied: true,
@@ -2843,6 +3216,7 @@ mod tests {
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
+            io_mu: Arc::new(Mutex::new(())),
             reading,
             has_real_reading: true,
             sys_view,
@@ -2887,6 +3261,11 @@ mod tests {
             claude_history: Arc::new(Mutex::new(Vec::new())),
             strip_host: None,
             flyout_hwnd: 0,
+            pending_show_flyout: 0,
+            fonts_loaded: true,
+            monitor_detect_in_flight: Arc::new(AtomicBool::new(false)),
+            last_monitor_detect: None,
+            autostart_check_result: Arc::new(AtomicU8::new(0)),
             admin_status_note: None,
             last_rect_sync: None,
             initial_style_applied: true,

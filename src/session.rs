@@ -12,7 +12,50 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Serialized checkpoint payloads produced under `session_mgr` lock and flushed OUTSIDE the lock
+/// under `io_mu`, guarded by `io_epoch` (`P1-1`) and `DayBook::persisted_gen` (`P1-2`).
+pub struct PendingSessionIo {
+    pub epoch: u64,
+    pub days_write: Option<(PathBuf, u64, Vec<u8>)>,
+    pub current_write: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl PendingSessionIo {
+    pub fn is_empty(&self) -> bool {
+        self.days_write.is_none() && self.current_write.is_none()
+    }
+}
+
+/// Flushes deferred checkpoint bytes under `io_mu` strictly if `!shutdown` AND `io_epoch` still
+/// matches `pending.epoch`. Returns `Some(days_gen)` iff `days.json` was atomically written.
+pub fn flush_pending_io_guarded(
+    pending: PendingSessionIo,
+    io_mu: &Mutex<()>,
+    io_epoch: &AtomicU64,
+    shutdown: &AtomicBool,
+) -> Option<u64> {
+    if pending.is_empty() {
+        return None;
+    }
+    let _io_guard = io_mu.lock().unwrap_or_else(|e| e.into_inner());
+    if shutdown.load(Ordering::Acquire) || io_epoch.load(Ordering::Acquire) != pending.epoch {
+        return None;
+    }
+    let mut persisted_days_gen = None;
+    if let Some((path, gen, bytes)) = pending.days_write {
+        if storage::atomic_write_bytes(&path, &bytes).is_ok() {
+            persisted_days_gen = Some(gen);
+        }
+    }
+    if let Some((path, bytes)) = pending.current_write {
+        let _ = storage::atomic_write_bytes(&path, &bytes);
+    }
+    persisted_days_gen
+}
 
 const MAX_DT: f64 = 10.0; // s; larger gaps are sleep or a stall, not energy
 const LIVE_KEEP: usize = 1800; // samples (~1 h at 2 s)
@@ -297,6 +340,10 @@ pub struct SessionManager {
     calm: u32,
     above: u32,
     last_save_at: Option<Instant>,
+    /// Monotonic epoch bumped on `finalize()`, `end_on_quit()`, and `split_after_sleep()` so
+    /// preempted off-mutex checkpoint writes can never overwrite newer archives or resurrect
+    /// `current.json` (`P1-1`).
+    io_epoch: Arc<AtomicU64>,
 }
 
 impl SessionManager {
@@ -320,6 +367,7 @@ impl SessionManager {
             calm: 0,
             above: 0,
             last_save_at: None,
+            io_epoch: Arc::new(AtomicU64::new(0)),
         };
         // Recover first: it writes the interrupted session's archive, which the index and the
         // one-time day book rebuild then include.
@@ -443,16 +491,28 @@ impl SessionManager {
         Some(summary)
     }
 
-    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
-    /// Used when draining buffered samples captured while collapsed repaints were skipped.
-    pub fn add_with_timing(
+    /// Shared monotonic I/O epoch for off-mutex checkpoint race protection (`P1-1`).
+    pub fn io_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.io_epoch)
+    }
+
+    pub fn bump_io_epoch(&self) -> u64 {
+        self.io_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s),
+    /// returning serialized `PendingSessionIo` checkpoint payloads instead of performing disk I/O
+    /// while holding the `session_mgr` mutex (`F-11`, `P1-1`, `P1-2`).
+    pub fn add_with_timing_deferred(
         &mut self,
         r: &ComputedReading,
         price_ct: f64,
         net: (f64, f64),
         now: u64,
         dt: f64,
-    ) -> Option<Spike> {
+    ) -> (Option<Spike>, PendingSessionIo) {
+        let mut days_write = None;
+        let mut current_write = None;
         if now >= self.s.last {
             self.s.last = now;
         }
@@ -466,7 +526,9 @@ impl SessionManager {
             for p in &r.top {
                 *self.s.top_procs.entry(p.n.clone()).or_insert(0.0) += p.c * dt;
             }
-            self.days.add(now, dt, r.watts, price_ct, net.0, net.1);
+            if let Some(pair) = self.days.add_deferred(now, dt, r.watts, price_ct, net.0, net.1) {
+                days_write = Some(pair);
+            }
         }
         if r.watts.is_finite() && r.watts > 0.0 {
             self.s.min_w = Some(self.s.min_w.map_or(r.watts, |m| m.min(r.watts)));
@@ -516,7 +578,41 @@ impl SessionManager {
             .last_save_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
-            self.save();
+            let save_io = self.prepare_save_bytes();
+            if save_io.days_write.is_some() {
+                days_write = save_io.days_write;
+            }
+            current_write = save_io.current_write;
+        }
+        let epoch = self.io_epoch.load(Ordering::Acquire);
+        (
+            evt,
+            PendingSessionIo {
+                epoch,
+                days_write,
+                current_write,
+            },
+        )
+    }
+
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
+    #[allow(dead_code)]
+    pub fn add_with_timing(
+        &mut self,
+        r: &ComputedReading,
+        price_ct: f64,
+        net: (f64, f64),
+        now: u64,
+        dt: f64,
+    ) -> Option<Spike> {
+        let (evt, pending) = self.add_with_timing_deferred(r, price_ct, net, now, dt);
+        if let Some((path, gen, bytes)) = pending.days_write {
+            if storage::atomic_write_bytes(&path, &bytes).is_ok() {
+                self.days.mark_persisted(gen);
+            }
+        }
+        if let Some((path, bytes)) = pending.current_write {
+            let _ = storage::atomic_write_bytes(&path, &bytes);
         }
         evt
     }
@@ -661,12 +757,35 @@ impl SessionManager {
         self.s.spikes.iter().filter(|x| !x.seen).count()
     }
 
-    pub fn save(&mut self) {
+    /// Serializes pending checkpoint files (`days.json` + `current.json`) in memory without
+    /// clearing dirty state (`P1-2`) so disk I/O can execute cleanly outside the `session_mgr` mutex.
+    pub fn prepare_save_bytes(&mut self) -> PendingSessionIo {
         self.last_save_at = Some(Instant::now());
-        if self.days.is_dirty() {
-            self.days.flush();
+        let days_write = if self.days.is_dirty() {
+            self.days.prepare_flush_bytes()
+        } else {
+            None
+        };
+        let current_write = serde_json::to_vec(&self.s)
+            .ok()
+            .map(|bytes| (self.current_file.clone(), bytes));
+        PendingSessionIo {
+            epoch: self.io_epoch.load(Ordering::Acquire),
+            days_write,
+            current_write,
         }
-        let _ = storage::atomic_write_json(&self.current_file, &self.s);
+    }
+
+    pub fn save(&mut self) {
+        let pending = self.prepare_save_bytes();
+        if let Some((path, gen, bytes)) = pending.days_write {
+            if storage::atomic_write_bytes(&path, &bytes).is_ok() {
+                self.days.mark_persisted(gen);
+            }
+        }
+        if let Some((path, bytes)) = pending.current_write {
+            let _ = storage::atomic_write_bytes(&path, &bytes);
+        }
     }
 
     pub fn summary_of(&self, s: &SessionState, reason: &str) -> SessionSummary {
@@ -715,6 +834,7 @@ impl SessionManager {
     }
 
     pub fn finalize(&mut self, reason: &str) -> SessionSummary {
+        self.bump_io_epoch();
         let (summary, wrote) = self.write_final_checked(&self.s, reason);
         if wrote {
             self.remove_current_files();
@@ -728,6 +848,7 @@ impl SessionManager {
     /// "Quit" in the panel: archive the session now, with the same minimum as the recovery at
     /// the next start (shorter ones are dropped there, so saving is enough).
     pub fn end_on_quit(&mut self) {
+        self.bump_io_epoch();
         if self.s.wh > 0.01 && self.dur_s() >= 60.0 {
             self.finalize(t("Widget beendet", "widget closed"));
             // A second close event must not archive the same session again.
@@ -740,6 +861,7 @@ impl SessionManager {
     /// The PC slept since the last sample: archive the session as it was before sleep (its end
     /// is the last sample) and start a new one. Too short ones are dropped, as on recovery.
     pub fn split_after_sleep(&mut self) {
+        self.bump_io_epoch();
         if self.s.wh > 0.01 && self.dur_s() >= 60.0 {
             self.finalize(t("Energiesparmodus", "sleep"));
         } else {
@@ -1090,6 +1212,59 @@ mod tests {
         let _ = mgr.finalize("Good night");
         assert_eq!(mgr.session_count(), 0, "ghost entry must not be added to index");
         assert!(mgr.current_file.exists(), "current.json must remain on write failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_epoch_guard_skips_stale_deferred_write_after_finalize() {
+        let dir = std::env::temp_dir().join(format!("sw-session-epoch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let io_mu = Mutex::new(());
+        let io_epoch = mgr.io_epoch();
+        let shutdown = AtomicBool::new(false);
+
+        let r = make_reading(220.0, 60.0, 60.0, None);
+        let t0 = now_ms();
+        mgr.s.start = t0;
+        mgr.s.last = t0;
+        // Sampler produces a deferred checkpoint at epoch 0 and releases `session_mgr`.
+        let (_, stale_pending) =
+            mgr.add_with_timing_deferred(&r, 35.0, (0.0, 0.0), t0 + 2000, 2.0);
+        assert!(!stale_pending.is_empty());
+        assert_eq!(stale_pending.epoch, 0);
+
+        // Before sampler flushes, UI thread finalizes session (bumping epoch & deleting current.json).
+        {
+            let _g = io_mu.lock().unwrap();
+            let _ = mgr.finalize("Good night");
+        }
+        assert!(io_epoch.load(Ordering::Acquire) > 0);
+        assert!(!mgr.current_file.exists(), "finalize must remove current.json");
+        let days_after_finalize = fs::read(dir.join("days.json")).unwrap();
+
+        // Resumed sampler attempts to flush stale `PendingSessionIo` -> MUST be skipped!
+        let wrote_gen = flush_pending_io_guarded(stale_pending, &io_mu, &io_epoch, &shutdown);
+        assert!(wrote_gen.is_none(), "stale deferred write must be skipped");
+        assert!(
+            !mgr.current_file.exists(),
+            "stale sampler write must NEVER resurrect deleted current.json"
+        );
+        assert_eq!(
+            fs::read(dir.join("days.json")).unwrap(),
+            days_after_finalize,
+            "stale sampler write must NEVER overwrite finalized days.json"
+        );
+
+        // Also verify shutdown flag skips pending writes even when epoch matches.
+        let (_, shutdown_pending) =
+            mgr.add_with_timing_deferred(&r, 35.0, (0.0, 0.0), t0 + 4000, 2.0);
+        shutdown.store(true, Ordering::Release);
+        assert!(
+            flush_pending_io_guarded(shutdown_pending, &io_mu, &io_epoch, &shutdown).is_none()
+        );
+        assert!(!mgr.current_file.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
