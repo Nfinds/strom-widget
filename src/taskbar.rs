@@ -51,19 +51,21 @@ const DWMWA_CLOAK: u32 = 13;
 
 /// Cloaks or uncloaks a top-level HWND via DWM (`DWMWA_CLOAK`) so `winit` can receive `WM_PAINT`
 /// and swap a fresh expanded OpenGL frame while completely invisible on screen (zero flash).
-pub fn set_window_cloaked(hwnd: HWND, cloak: bool) {
+/// Returns `true` iff `DwmSetWindowAttribute` succeeded (`S_OK == 0`).
+pub fn set_window_cloaked(hwnd: HWND, cloak: bool) -> bool {
     if hwnd.0.is_null() {
-        return;
+        return false;
     }
     let val: i32 = if cloak { 1 } else { 0 };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
+    let hr = unsafe {
+        DwmSetWindowAttribute(
             hwnd.0,
             DWMWA_CLOAK,
             (&val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
-        );
-    }
+        )
+    };
+    hr == 0
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,6 +186,47 @@ pub fn compute_strip_child_x_pure(input: &StripPlacementInput) -> i32 {
             - input.strip_w_px;
         raw_x.clamp(min_x_manual, abs_max_x)
     }
+}
+
+/// Converts a rendered strip child X (`0..tb_width_px`) back into its equivalent manual offset
+/// in logical DIP relative to `tray_rel_left_px - gap` (shared by drag start & Settings nudge).
+pub fn offset_dip_from_child_x_pure(
+    child_x_px: i32,
+    strip_w_px: i32,
+    tray_rel_left_px: i32,
+    scale_factor: f32,
+) -> i32 {
+    let sf = scale_factor.clamp(1.0, 4.0);
+    let gap_px = (8.0 * sf).round() as i32;
+    (((child_x_px + strip_w_px + gap_px) - tray_rel_left_px) as f32 / sf).round() as i32
+}
+
+/// Seeds the starting offset (DIP) for Settings nudge buttons (`<- 10` / `10 ->`) from the
+/// currently displayed strip position when `strip_auto_pos == true`, preventing a sudden jump
+/// from a left-of-center auto-positioned strip back to `0` (`P2-8`).
+pub fn seed_nudge_base_offset_pure(
+    tb: TaskbarGeometry,
+    compact_w: i32,
+    strip_auto_pos: bool,
+    saved_offset_dip: i32,
+) -> i32 {
+    if !strip_auto_pos {
+        return saved_offset_dip;
+    }
+    let sf = tb.scale_factor.clamp(1.0, 4.0);
+    let strip_w_px = (compact_w as f32 * sf).round() as i32;
+    let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
+    let child_x_px = compute_strip_child_x_pure(&StripPlacementInput {
+        tb_width_px: (tb.taskbar_right - tb.taskbar_left).max(200),
+        tray_rel_left_px: tray_rel,
+        strip_w_px,
+        scale_factor: sf,
+        is_secondary: tb.is_secondary,
+        taskbar_centered: tb.centered,
+        auto_pos: true,
+        manual_offset_dip: saved_offset_dip,
+    });
+    offset_dip_from_child_x_pure(child_x_px, strip_w_px, tray_rel, sf)
 }
 
 impl TaskbarGeometry {
@@ -1589,5 +1632,45 @@ mod tests {
         assert!(!is_valid_tray_notify_rect(RECT { left: 1895, top: 1032, right: 1920, bottom: 1080 }, tb)); // < 32px
         assert!(!is_valid_tray_notify_rect(RECT { left: 1900, top: 1032, right: 2000, bottom: 1080 }, tb)); // outside tb
         assert!(is_valid_tray_notify_rect(RECT { left: 1700, top: 1032, right: 1920, bottom: 1080 }, tb));
+    }
+
+    #[test]
+    fn nudge_base_offset_seeds_from_displayed_auto_pos_without_jumping_to_zero() {
+        // Centered 1920x1080 @ 100% with 450px strip: right zone (424px) too tight, so auto-pos
+        // docks left-of-center (`child_x = 194`, far left of tray `1700`).
+        let tb = mk_tb(0, 1032, 1920, 1080, 1700, 1032, 1.0, false, true);
+        let seeded = seed_nudge_base_offset_pure(tb, 450, true, 0);
+        assert!(
+            seeded < -500,
+            "left-of-center auto-pos must seed from displayed position, got {seeded}"
+        );
+        // Round-trip: using `seeded` as manual offset places the strip at the exact same pixel!
+        let auto_x = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 450,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: true,
+            manual_offset_dip: 0,
+        });
+        let manual_x = compute_strip_child_x_pure(&StripPlacementInput {
+            tb_width_px: 1920,
+            tray_rel_left_px: 1700,
+            strip_w_px: 450,
+            scale_factor: 1.0,
+            is_secondary: false,
+            taskbar_centered: true,
+            auto_pos: false,
+            manual_offset_dip: seeded,
+        });
+        assert_eq!(manual_x, auto_x);
+
+        // When auto_pos is already false, saved manual offset is preserved verbatim.
+        assert_eq!(seed_nudge_base_offset_pure(tb, 450, false, -320), -320);
+
+        // P1-5 / P2-5: set_window_cloaked returns false cleanly on null HWND.
+        assert!(!set_window_cloaked(HWND::default(), true));
     }
 }

@@ -2149,8 +2149,8 @@ impl HardwareSampler {
                         0,
                         &mut c,
                     ) == 0
+                        && PdhCollectQueryData(q) == 0
                     {
-                        let _ = PdhCollectQueryData(q);
                         self.hover_gpu_pdh = Some((q, c, Vec::new()));
                         self.hover_gpu_primed_at = Some(now);
                         self.gpu_needs_reprime_wake = true;

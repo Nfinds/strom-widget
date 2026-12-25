@@ -6,6 +6,7 @@
 //! - Guarantees immediate `DestroyIcon` / `DeleteObject` / `DeleteDC` cleanup on every exit path.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
@@ -31,8 +32,10 @@ const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
 
 /// RAII STA COM initializer for threads calling Shell APIs (`SHGetFileInfoW`).
 /// Only balances with `CoUninitialize` when `CoInitializeEx` returned `S_OK` (0) or `S_FALSE` (1).
+/// Strictly `!Send + !Sync` (`PhantomData<*const ()>`) because COM apartments are thread-affine.
 pub struct ComStaGuard {
     should_uninit: bool,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl ComStaGuard {
@@ -45,6 +48,7 @@ impl ComStaGuard {
         };
         Self {
             should_uninit: hr == 0 || hr == 1,
+            _not_send_sync: PhantomData,
         }
     }
 }

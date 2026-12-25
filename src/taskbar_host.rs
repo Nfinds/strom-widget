@@ -25,13 +25,13 @@ use crate::i18n::t;
 use crate::strip_layout::{hit_test_pill, LayoutPill, StripSnapshot};
 use crate::strip_render::{RenderOutcome, StripRenderer};
 use crate::taskbar::{
-    compute_strip_child_x_pure, eq_utf16_ascii, query_taskbar_geometry, resolve_tray_hwnd,
-    set_window_cloaked, StripPlacementInput,
+    compute_strip_child_x_pure, eq_utf16_ascii, offset_dip_from_child_x_pure,
+    query_taskbar_geometry, resolve_tray_hwnd, set_window_cloaked, StripPlacementInput,
 };
 use crate::{ActiveTab, ProcSort};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -157,6 +157,8 @@ pub struct TaskbarStripHandle {
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind: Arc<AtomicU8>,
+    displayed_offset_dip: Arc<AtomicI32>,
+    failed: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 }
@@ -175,6 +177,8 @@ impl TaskbarStripHandle {
         let flyout_hwnd = Arc::new(AtomicIsize::new(0));
         let flyout_open = Arc::new(AtomicBool::new(false));
         let hover_kind = Arc::new(AtomicU8::new(0));
+        let displayed_offset_dip = Arc::new(AtomicI32::new(i32::MIN));
+        let failed = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let shared_bg = Arc::clone(&shared);
@@ -183,6 +187,8 @@ impl TaskbarStripHandle {
         let flyout_bg = Arc::clone(&flyout_hwnd);
         let flyout_open_bg = Arc::clone(&flyout_open);
         let hover_kind_bg = Arc::clone(&hover_kind);
+        let displayed_ofs_bg = Arc::clone(&displayed_offset_dip);
+        let failed_bg = Arc::clone(&failed);
         let shutdown_bg = Arc::clone(&shutdown);
         let ctx_bg = egui_ctx.clone();
 
@@ -196,6 +202,8 @@ impl TaskbarStripHandle {
                     flyout_bg,
                     flyout_open_bg,
                     hover_kind_bg,
+                    displayed_ofs_bg,
+                    failed_bg,
                     shutdown_bg,
                     ctx_bg,
                 );
@@ -208,7 +216,43 @@ impl TaskbarStripHandle {
             flyout_hwnd,
             flyout_open,
             hover_kind,
+            displayed_offset_dip,
+            failed,
             shutdown,
+            egui_ctx,
+        }
+    }
+
+    /// Returns `true` if the native strip thread exited fatally (e.g., D2D/watcher init failure),
+    /// signaling `StromWidgetApp` to fall back cleanly to the compact egui window (`P1-4`).
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently rendered horizontal offset (DIP relative to tray), if known (`P2-8`).
+    pub fn current_displayed_offset_dip(&self) -> Option<i32> {
+        let v = self.displayed_offset_dip.load(Ordering::Acquire);
+        (v != i32::MIN).then_some(v)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_failed(failed_init: bool, egui_ctx: egui::Context) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(StripShared {
+                snapshot: StripSnapshot::default(),
+                hover_cache: std::array::from_fn(|_| None),
+                hover_wake_cb: None,
+                config: StripHostConfig::default(),
+                commands: VecDeque::new(),
+            })),
+            watcher_hwnd: Arc::new(AtomicIsize::new(0)),
+            strip_hwnd: Arc::new(AtomicIsize::new(0)),
+            flyout_hwnd: Arc::new(AtomicIsize::new(0)),
+            flyout_open: Arc::new(AtomicBool::new(false)),
+            hover_kind: Arc::new(AtomicU8::new(0)),
+            displayed_offset_dip: Arc::new(AtomicI32::new(i32::MIN)),
+            failed: Arc::new(AtomicBool::new(failed_init)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             egui_ctx,
         }
     }
@@ -379,6 +423,7 @@ struct StripWinState {
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind_out: Arc<AtomicU8>,
+    displayed_offset_out: Arc<AtomicI32>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
     hinst: HINSTANCE,
@@ -454,13 +499,16 @@ fn push_cmd_and_wake_ctx(
         unsafe {
             if is_quit {
                 let _ = PostMessageW(fhwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            } else if !flyout_open.load(Ordering::Acquire) && !IsWindowVisible(fhwnd).as_bool() {
-                // `winit` only delivers `RedrawRequested` from `WM_PAINT`, which Windows skips for
-                // `!WS_VISIBLE` windows. Cloak via DWM (`DWMWA_CLOAK = 1`) BEFORE `SW_SHOWNOACTIVATE`
-                // so `WM_PAINT` runs immediately while keeping the window 100% invisible (0 flash!)
-                // until `update()` finishes painting & swapping the expanded frame!
-                set_window_cloaked(fhwnd, true);
-                let _ = ShowWindow(fhwnd, SW_SHOWNOACTIVATE);
+            } else if want_show_flyout
+                && !flyout_open.load(Ordering::Acquire)
+                && !IsWindowVisible(fhwnd).as_bool()
+            {
+                // P1-5: Only call `SW_SHOWNOACTIVATE` for `want_show_flyout` commands AND only
+                // when DWM cloaking succeeded (`DWMWA_CLOAK = 1`), so non-show commands never
+                // touch window visibility and non-DWM environments never flash uncloaked!
+                if set_window_cloaked(fhwnd, true) {
+                    let _ = ShowWindow(fhwnd, SW_SHOWNOACTIVATE);
+                }
             }
             let _ = PostMessageW(fhwnd, WM_NULL, WPARAM(0), LPARAM(0));
         }
@@ -883,6 +931,14 @@ impl StripWinState {
             (slot, g.config.theme_mode.clone())
         };
         let Some(mut snap) = snap_opt else {
+            // P2-3: hide stale previous card when switching to an uncached pill while keeping
+            // `active_hover_kind` active so the incoming live `WM_APP_HOVER_SYNC` opens it cleanly.
+            if !self.hover_hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
+                }
+            }
+            self.last_hover_rect = (0, 0, 0, 0);
             return;
         };
         snap.light_taskbar = resolve_is_light(&theme_mode, self.win_light);
@@ -1124,9 +1180,10 @@ impl StripWinState {
         self.w_px = w_px;
         self.h_px = h_px;
 
+        let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
         let child_x = compute_strip_child_x_pure(&StripPlacementInput {
             tb_width_px: (tb.taskbar_right - tb.taskbar_left).max(200),
-            tray_rel_left_px: (tb.tray_left - tb.taskbar_left).max(0),
+            tray_rel_left_px: tray_rel,
             strip_w_px: w_px,
             scale_factor: sf,
             is_secondary: tb.is_secondary,
@@ -1134,6 +1191,8 @@ impl StripWinState {
             auto_pos: cfg.auto_pos,
             manual_offset_dip: cfg.offset_x,
         });
+        let disp_ofs = offset_dip_from_child_x_pure(child_x, w_px, tray_rel, sf);
+        self.displayed_offset_out.store(disp_ofs, Ordering::Release);
         let tb_h_px = tb.height().max(h_px);
         let child_y = ((tb_h_px - h_px) / 2).max(0);
         let pos_changed = self.last_child_pos != (child_x, child_y);
@@ -1274,11 +1333,14 @@ unsafe extern "system" fn watcher_wnd_proc(
             let Ok(mut st) = cell.try_borrow_mut() else {
                 return LRESULT(0);
             };
+            let was_shutdown = st.shutdown.swap(true, Ordering::AcqRel);
+            st.pending_shutdown = true;
+            if msg == WM_CLOSE && !was_shutdown {
+                st.push_cmd_and_wake(StripCommand::Quit, false);
+            }
             if st.menu_open {
-                st.pending_shutdown = true;
                 (true, HWND::default())
             } else {
-                st.pending_shutdown = true;
                 st.hide_hover_card(true);
                 (false, st.hwnd)
             }
@@ -1626,6 +1688,9 @@ unsafe extern "system" fn strip_wnd_proc(
             }
         };
         if should_destroy {
+            if let Ok(st) = cell.try_borrow() {
+                st.shutdown.store(true, Ordering::Release);
+            }
             if !watcher.0.is_null() && IsWindow(watcher).as_bool() {
                 let _ = KillTimer(watcher, TIMER_WATCH_ID);
                 let _ = DestroyWindow(watcher);
@@ -1642,7 +1707,11 @@ unsafe extern "system" fn strip_wnd_proc(
             let Ok(mut st) = cell.try_borrow_mut() else {
                 return LRESULT(0);
             };
+            let was_shutdown = st.shutdown.swap(true, Ordering::AcqRel);
             st.pending_shutdown = true;
+            if msg == WM_CLOSE && !was_shutdown {
+                st.push_cmd_and_wake(StripCommand::Quit, false);
+            }
             if st.menu_open {
                 (true, HWND::default())
             } else {
@@ -1785,6 +1854,7 @@ unsafe extern "system" fn strip_wnd_proc(
                             SWP_NOACTIVATE | SWP_NOSIZE,
                         );
                         st.last_child_pos = (cx, cy);
+                        st.displayed_offset_out.store(clamped_ofs, Ordering::Release);
                     }
                     {
                         let mut g = st.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1860,11 +1930,13 @@ unsafe extern "system" fn strip_wnd_proc(
             // so stale offsets (e.g. -1728 on a narrower display) have ZERO drag deadzone!
             st.drag_start_offset = if st.last_child_pos.0 != i32::MIN {
                 if let Some(tb) = query_taskbar_geometry(st.secondary) {
-                    let sf = tb.scale_factor.clamp(1.0, 4.0);
-                    let gap_px = (8.0 * sf).round() as i32;
                     let tray_rel = (tb.tray_left - tb.taskbar_left).max(0);
-                    (((st.last_child_pos.0 + st.w_px + gap_px) - tray_rel) as f32 / sf).round()
-                        as i32
+                    offset_dip_from_child_x_pure(
+                        st.last_child_pos.0,
+                        st.w_px,
+                        tray_rel,
+                        tb.scale_factor,
+                    )
                 } else {
                     let g = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                     g.config.offset_x
@@ -1941,6 +2013,34 @@ unsafe extern "system" fn strip_wnd_proc(
     }
 }
 
+/// Sleeps up to `total_ms` in 50 ms chunks so shutdown exits promptly (`P2-7`).
+fn sleep_interruptible(total_ms: u64, shutdown: &AtomicBool) {
+    let mut rem = total_ms;
+    while rem > 0 && !shutdown.load(Ordering::Acquire) {
+        let step = rem.min(50);
+        std::thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+}
+
+fn signal_strip_init_failed(
+    failed: &AtomicBool,
+    flyout_hwnd: &AtomicIsize,
+    egui_ctx: &egui::Context,
+) {
+    failed.store(true, Ordering::Release);
+    let fraw = flyout_hwnd.load(Ordering::Acquire);
+    if fraw != 0 {
+        unsafe {
+            let fhwnd = HWND(fraw as *mut _);
+            let _ = set_window_cloaked(fhwnd, false);
+            let _ = ShowWindow(fhwnd, SW_SHOWNOACTIVATE);
+            let _ = PostMessageW(fhwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+    egui_ctx.request_repaint();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_strip_thread(
     shared: Arc<Mutex<StripShared>>,
@@ -1949,6 +2049,8 @@ fn run_strip_thread(
     flyout_hwnd: Arc<AtomicIsize>,
     flyout_open: Arc<AtomicBool>,
     hover_kind_out: Arc<AtomicU8>,
+    displayed_offset_out: Arc<AtomicI32>,
+    failed_out: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
@@ -1959,6 +2061,7 @@ fn run_strip_thread(
         Ok(r) => r,
         Err(e) => {
             eprintln!("Strom-Widget native strip renderer init failed: {e}");
+            signal_strip_init_failed(&failed_out, &flyout_hwnd, &egui_ctx);
             return;
         }
     };
@@ -1978,11 +2081,12 @@ fn run_strip_thread(
     let state = Box::new(RefCell::new(StripWinState {
         shared,
         strip_hwnd_out: Arc::clone(&strip_hwnd_out),
-        flyout_hwnd,
+        flyout_hwnd: Arc::clone(&flyout_hwnd),
         flyout_open,
         hover_kind_out,
+        displayed_offset_out,
         shutdown: Arc::clone(&shutdown),
-        egui_ctx,
+        egui_ctx: egui_ctx.clone(),
         hinst,
         renderer,
         hover_renderer: None,
@@ -2036,6 +2140,7 @@ fn run_strip_thread(
     let watcher_hwnd = unsafe { create_watcher_window(hinst, cell_ptr) };
     if watcher_hwnd.0.is_null() {
         eprintln!("Strom-Widget watcher window init failed");
+        signal_strip_init_failed(&failed_out, &flyout_hwnd, &egui_ctx);
         return;
     }
     state.borrow_mut().watcher_hwnd = watcher_hwnd;
@@ -2082,7 +2187,7 @@ fn run_strip_thread(
                 }
             }
             if settle_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(settle_delay_ms));
+                sleep_interruptible(settle_delay_ms, &shutdown);
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -2097,7 +2202,7 @@ fn run_strip_thread(
                     st.need_reattach = true;
                     ms
                 };
-                std::thread::sleep(Duration::from_millis(wait_ms));
+                sleep_interruptible(wait_ms, &shutdown);
                 continue;
             };
             let parent = tb.tray_hwnd;
@@ -2121,7 +2226,7 @@ fn run_strip_thread(
                     st.need_reattach = true;
                     ms
                 };
-                std::thread::sleep(Duration::from_millis(wait_ms));
+                sleep_interruptible(wait_ms, &shutdown);
                 continue;
             }
             state.borrow_mut().hwnd = hwnd;
@@ -2264,5 +2369,20 @@ mod tests {
         assert_eq!(cache[HoverKind::Net.cache_idx()].as_ref().unwrap().title, "Net");
         assert!(cache[HoverKind::Gpu.cache_idx()].is_none());
         assert_eq!(cache.len(), 6);
+    }
+
+    #[test]
+    fn strip_handle_reports_fatal_init_failure_for_egui_fallback() {
+        let ctx = egui::Context::default();
+        let healthy = TaskbarStripHandle::new_for_test_with_failed(false, ctx.clone());
+        assert!(!healthy.has_failed());
+        let failed = TaskbarStripHandle::new_for_test_with_failed(true, ctx.clone());
+        assert!(failed.has_failed());
+
+        // Signal helper flips failed flag cleanly even with null flyout HWND.
+        let flag = AtomicBool::new(false);
+        let null_hwnd = AtomicIsize::new(0);
+        signal_strip_init_failed(&flag, &null_hwnd, &ctx);
+        assert!(flag.load(Ordering::Acquire));
     }
 }

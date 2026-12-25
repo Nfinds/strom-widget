@@ -870,6 +870,10 @@ struct HistCacheKey {
 struct StromWidgetApp {
     settings: Settings,
     session_mgr: Arc<Mutex<SessionManager>>,
+    /// Dedicated disk I/O serializer for `days.json`/`current.json`/`sessions/*.json` (`P1-1`).
+    /// Strict lock order: ALWAYS acquire `io_mu` BEFORE `session_mgr` (never hold `session_mgr`
+    /// while waiting on `io_mu`).
+    io_mu: Arc<Mutex<()>>,
     reading: ComputedReading,
     has_real_reading: bool,
     sys_view: SysMonView,
@@ -1079,6 +1083,8 @@ impl StromWidgetApp {
             summary_title =
                 t("Letzte Session (wiederhergestellt)", "Last session (restored)").to_string();
         }
+        let io_epoch = session_mgr.io_epoch();
+        let io_mu = Arc::new(Mutex::new(()));
         let session_mgr = Arc::new(Mutex::new(session_mgr));
 
         // Discover our own egui/winit HWND immediately (already created by eframe before `new`)
@@ -1158,6 +1164,8 @@ impl StromWidgetApp {
             let shared_bg = Arc::clone(&shared);
             let wake_bg = Arc::clone(&sensor_wake);
             let session_bg = Arc::clone(&session_mgr);
+            let io_mu_bg = Arc::clone(&io_mu);
+            let io_epoch_bg = Arc::clone(&io_epoch);
             let probing_bg = Arc::clone(&probing_allowed);
             let shutdown_bg = Arc::clone(&shutting_down);
             let strip_bg = strip_host.clone();
@@ -1179,6 +1187,7 @@ impl StromWidgetApp {
                     let mut sampler =
                         HardwareSampler::new(Some(probe_wake_cb), Arc::clone(&probing_bg));
                     let mut last_sample_inst: Option<Instant> = None;
+                    let mut last_sample_wall_ms: u64 = 0;
                     let mut monitor_refresh_ticks: u64 = 0;
                     let mut bg_has_real_reading = false;
                     let mut bg_high_watt_streak: u8 = 0;
@@ -1336,15 +1345,32 @@ impl StromWidgetApp {
                             (0.0, 0.0)
                         };
 
-                        // F-11: serialize checkpoint JSON bytes under `session_mgr` mutex, release
-                        // mutex immediately, and execute atomic disk writes + `sync_all` OUTSIDE!
+                        // P1-1: Check sleep split BEFORE acquiring `session_mgr` so lock order
+                        // strictly stays `io_mu -> session_mgr` (zero race, zero deadlock).
+                        let mut split_happened = false;
+                        if bg_has_real_reading
+                            && endsession::woke_from_sleep(last_sample_wall_ms, at_ms)
+                        {
+                            let _io_guard = io_mu_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if endsession::woke_from_sleep(mgr.last_sample(), at_ms) {
+                                mgr.split_after_sleep();
+                                sampler.notify_wake_from_sleep();
+                                split_happened = true;
+                            }
+                        }
+
+                        // F-11 + P1-1 + P1-2: serialize checkpoint bytes under `session_mgr` lock,
+                        // release `session_mgr`, then flush under `io_mu` guarded by `io_epoch`!
                         let (
                             session_cost_ct,
                             today_cost_ct,
                             month_proj_ct,
                             dur_s,
                             unseen_spikes,
-                            split_happened,
                             spark_sig,
                             spark_samples,
                             pending_io,
@@ -1352,14 +1378,6 @@ impl StromWidgetApp {
                             break;
                         } else {
                             let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut split = false;
-                            if bg_has_real_reading
-                                && endsession::woke_from_sleep(mgr.last_sample(), at_ms)
-                            {
-                                mgr.split_after_sleep();
-                                sampler.notify_wake_from_sleep();
-                                split = true;
-                            }
                             bg_has_real_reading = true;
                             let (_, pending_io) = mgr.add_with_timing_deferred(
                                 &reading,
@@ -1368,6 +1386,7 @@ impl StromWidgetApp {
                                 at_ms,
                                 dt_s,
                             );
+                            last_sample_wall_ms = mgr.last_sample();
                             let spark = if settings_snap.strip_sparkline
                                 || theme::skin_layout(&settings_snap.theme)
                                     == theme::SkinLayout::Cockpit
@@ -1391,15 +1410,20 @@ impl StromWidgetApp {
                                 m_proj,
                                 mgr.dur_s(),
                                 mgr.unseen(),
-                                split,
                                 spark,
                                 samples,
                                 pending_io,
                             )
                         };
 
-                        for (path, bytes) in pending_io {
-                            let _ = storage::atomic_write_bytes(&path, &bytes);
+                        if let Some(days_gen) = session::flush_pending_io_guarded(
+                            pending_io,
+                            &io_mu_bg,
+                            &io_epoch_bg,
+                            &shutdown_bg,
+                        ) {
+                            let mut mgr = session_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            mgr.days.mark_persisted(days_gen);
                         }
 
                         last_regular_reading = Some(reading.clone());
@@ -1596,6 +1620,7 @@ impl StromWidgetApp {
         Self {
             settings,
             session_mgr,
+            io_mu,
             reading,
             has_real_reading,
             sys_view,
@@ -1801,7 +1826,7 @@ impl StromWidgetApp {
             let hwnd = HWND(self.flyout_hwnd as *mut _);
             let cur_visible = IsWindowVisible(hwnd).as_bool();
             if visible {
-                set_window_cloaked(hwnd, false);
+                let _ = set_window_cloaked(hwnd, false);
                 if !cur_visible {
                     let _ = ShowWindow(hwnd, SW_SHOW);
                 }
@@ -1810,7 +1835,7 @@ impl StromWidgetApp {
                 if cur_visible {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
-                set_window_cloaked(hwnd, false);
+                let _ = set_window_cloaked(hwnd, false);
             }
         }
     }
@@ -1823,7 +1848,7 @@ impl StromWidgetApp {
         use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_SHOW};
         unsafe {
             let hwnd = HWND(self.flyout_hwnd as *mut _);
-            set_window_cloaked(hwnd, false);
+            let _ = set_window_cloaked(hwnd, false);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -2062,22 +2087,41 @@ impl StromWidgetApp {
         claude::cancel_active();
         if self.self_test_dir.is_none() {
             self.flush_settings_if_dirty(true);
+            // P1-1: lock order `io_mu -> session_mgr` prevents preempted sampler writes from
+            // overwriting final `days.json` or resurrecting deleted `current.json`.
+            let _io_guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.end_on_quit();
         }
     }
 
-    /// Changes the taskbar offset from the settings page (buttons), disabling auto-pos and clamping to taskbar.
-    fn nudge_taskbar_offset(&mut self, ctx: &egui::Context, value: i32) {
+    /// Nudges the taskbar offset by `delta` DIP from the settings page, seeding from the
+    /// currently displayed strip position when `strip_auto_pos == true` (`P2-8`).
+    pub(crate) fn nudge_taskbar_offset_by(&mut self, ctx: &egui::Context, delta: i32) {
         let scale = ctx.pixels_per_point().max(1.0);
         let (cw, _) = self.compact_dimensions();
+        let secondary = self.settings.taskbar_display == "secondary";
+        let base = if self.settings.strip_auto_pos {
+            self.strip_host
+                .as_ref()
+                .and_then(|h| h.current_displayed_offset_dip())
+                .or_else(|| {
+                    taskbar::query_taskbar_geometry(secondary).map(|tb| {
+                        taskbar::seed_nudge_base_offset_pure(
+                            tb,
+                            cw,
+                            true,
+                            self.settings.taskbar_offset_x,
+                        )
+                    })
+                })
+                .unwrap_or(self.settings.taskbar_offset_x)
+        } else {
+            self.settings.taskbar_offset_x
+        };
         self.settings.strip_auto_pos = false;
-        self.settings.taskbar_offset_x = taskbar::clamp_taskbar_offset(
-            value,
-            cw,
-            scale,
-            self.settings.taskbar_display == "secondary",
-        );
+        self.settings.taskbar_offset_x =
+            taskbar::clamp_taskbar_offset(base + delta, cw, scale, secondary);
         self.save_settings_now();
         self.sync_window_geometry(ctx, true);
     }
@@ -2363,6 +2407,9 @@ impl StromWidgetApp {
 
     fn trigger_goodnight(&mut self, ctx: &egui::Context) {
         let (summary, sessions_cache) = {
+            // P1-1: lock order `io_mu -> session_mgr` prevents preempted sampler writes from
+            // clobbering finalized `days.json` or resurrecting `current.json`.
+            let _io_guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             let dur_s = (mgr.s.last.saturating_sub(mgr.s.start)) as f64 / 1000.0;
             let summary = if dur_s >= 5.0 && mgr.s.wh > 0.0001 {
@@ -2431,6 +2478,19 @@ impl eframe::App for StromWidgetApp {
             return;
         }
 
+        // P1-4: If the native strip thread exited fatally (D2D/watcher failure), drop `strip_host`
+        // and fall back cleanly to the compact egui strip window so the app never stays invisible!
+        if self.strip_host.as_ref().is_some_and(|h| h.has_failed()) {
+            self.strip_host = None;
+            self.pending_show_flyout = 0;
+            if !self.fonts_loaded {
+                Self::configure_fonts(ctx);
+                self.fonts_loaded = true;
+            }
+            self.set_flyout_window_visible(true);
+            self.sync_window_geometry(ctx, true);
+        }
+
         // F-08 / F-20: While collapsed with the native Win32 taskbar strip active, keep the egui
         // window hidden & uncloaked and return BEFORE `CentralPanel` (0 compact paint, 0 flash!).
         if !self.expanded && self.strip_host.is_some() && self.settings.placement == "taskbar" {
@@ -2440,12 +2500,14 @@ impl eframe::App for StromWidgetApp {
             return;
         }
 
-        // F-20: Lazily load system fonts on first expand (or when switching to desktop corner mode).
+        // F-20 + P2-1: Lazily load system fonts on first expand (or when switching to desktop corner
+        // mode). Keep window cloaked for 3 frames (`pending_show_flyout.max(3)`) so `set_fonts`
+        // takes effect on Frame 2, swaps with real fonts, and uncloaks on Frame 3 with 0 font flash!
         if !self.fonts_loaded {
             Self::configure_fonts(ctx);
             self.fonts_loaded = true;
             if self.pending_show_flyout > 0 {
-                self.pending_show_flyout = self.pending_show_flyout.max(2);
+                self.pending_show_flyout = self.pending_show_flyout.max(3);
             }
             ctx.request_repaint();
         }
@@ -2966,6 +3028,7 @@ mod tests {
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
+            io_mu: Arc::new(Mutex::new(())),
             reading,
             has_real_reading: true,
             sys_view,
@@ -3153,6 +3216,7 @@ mod tests {
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
+            io_mu: Arc::new(Mutex::new(())),
             reading,
             has_real_reading: true,
             sys_view,

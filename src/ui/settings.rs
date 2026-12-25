@@ -220,7 +220,7 @@ impl StromWidgetApp {
                             .on_hover_text(t("10 px nach links", "10 px to the left"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, ofs - 10);
+                            self.nudge_taskbar_offset_by(ctx, -10);
                         }
                         ui.label(
                             RichText::new(&ofs_label)
@@ -233,7 +233,7 @@ impl StromWidgetApp {
                             .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                             .clicked()
                         {
-                            self.nudge_taskbar_offset(ctx, ofs + 10);
+                            self.nudge_taskbar_offset_by(ctx, 10);
                         }
                         if ui
                             .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
@@ -275,7 +275,7 @@ impl StromWidgetApp {
                                 .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                                 .clicked()
                             {
-                                self.nudge_taskbar_offset(ctx, ofs + 10);
+                                self.nudge_taskbar_offset_by(ctx, 10);
                             }
                             ui.label(
                                 RichText::new(&ofs_label)
@@ -288,7 +288,7 @@ impl StromWidgetApp {
                                 .on_hover_text(t("10 px nach links", "10 px to the left"))
                                 .clicked()
                             {
-                                self.nudge_taskbar_offset(ctx, ofs - 10);
+                                self.nudge_taskbar_offset_by(ctx, -10);
                             }
                         });
                     });
