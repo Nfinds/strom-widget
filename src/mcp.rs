@@ -56,10 +56,14 @@ enum LineRead {
 /// Reads a single `\n`-delimited line bounded strictly to `MAX_LINE_BYTES` (excluding trailing
 /// `\r`/`\n`). If a line exceeds `MAX_LINE_BYTES`, drains and discards the rest of that line
 /// through the terminating `\n` (or EOF) so the next request on the stream parses cleanly.
+///
+/// Correctly handles an exact `MAX_LINE_BYTES` payload terminated by `\r\n` even when `\r` lands
+/// at the end of one `fill_buf()` chunk and `\n` begins the next.
 fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<LineRead> {
     let mut buf: Vec<u8> = Vec::new();
     let mut oversized = false;
     let mut saw_any = false;
+    let mut saw_newline = false;
 
     loop {
         let available = match reader.fill_buf() {
@@ -76,16 +80,23 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<LineRead> {
         saw_any = true;
 
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            saw_newline = true;
             if !oversized {
-                let mut payload = &available[..nl_pos];
-                if payload.ends_with(b"\r") {
-                    payload = &payload[..payload.len() - 1];
-                }
-                if buf.len().saturating_add(payload.len()) > MAX_LINE_BYTES {
+                let payload = &available[..nl_pos];
+                // Allow up to MAX_LINE_BYTES + 1 temporarily so a trailing `\r` (either in this
+                // chunk or at the end of `buf` from the previous chunk) can be stripped cleanly.
+                if buf.len().saturating_add(payload.len()) > MAX_LINE_BYTES + 1 {
                     oversized = true;
                     buf.clear();
                 } else {
                     buf.extend_from_slice(payload);
+                    if buf.ends_with(b"\r") {
+                        buf.pop();
+                    }
+                    if buf.len() > MAX_LINE_BYTES {
+                        oversized = true;
+                        buf.clear();
+                    }
                 }
             }
             reader.consume(nl_pos + 1);
@@ -94,21 +105,25 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<LineRead> {
 
         let len = available.len();
         if !oversized {
-            if buf.len().saturating_add(len) > MAX_LINE_BYTES {
+            let new_len = buf.len().saturating_add(len);
+            if new_len <= MAX_LINE_BYTES
+                || (new_len == MAX_LINE_BYTES + 1 && available.last() == Some(&b'\r'))
+            {
+                buf.extend_from_slice(available);
+            } else {
                 oversized = true;
                 buf.clear();
-            } else {
-                buf.extend_from_slice(available);
             }
         }
         reader.consume(len);
     }
 
+    if !oversized && !saw_newline && buf.len() > MAX_LINE_BYTES {
+        oversized = true;
+        buf.clear();
+    }
     if oversized {
         return Ok(LineRead::Oversized);
-    }
-    if buf.ends_with(b"\r") {
-        buf.pop();
     }
     match String::from_utf8(buf) {
         Ok(s) => Ok(LineRead::Line(s)),
@@ -184,6 +199,20 @@ fn tool_err(message: impl Into<String>) -> Value {
         "content": [{ "type": "text", "text": message.into() }],
         "isError": true,
     })
+}
+
+/// Formats an `Invalid session_id` tool error without echoing arbitrarily huge or control-char
+/// untrusted input verbatim (capped to 64 visible characters).
+fn invalid_session_id_err(sid: &str) -> Value {
+    let mut preview: String = sid
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(64)
+        .collect();
+    if sid.chars().count() > 64 {
+        preview.push_str("...");
+    }
+    tool_err(format!("Invalid session_id: {preview}"))
 }
 
 fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
@@ -580,11 +609,9 @@ impl McpServer {
         rpc_result(id, result)
     }
 
-    fn load_days_readonly(&self) -> BTreeMap<NaiveDate, DayStats> {
+    fn load_days_readonly(&self) -> io::Result<BTreeMap<NaiveDate, DayStats>> {
         storage::read_json_readonly::<BTreeMap<NaiveDate, DayStats>>(&self.data_dir.join("days.json"))
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+            .map(Option::unwrap_or_default)
     }
 
     fn tool_get_overview(&self, args: &Map<String, Value>) -> Value {
@@ -592,12 +619,30 @@ impl McpServer {
             return tool_err(msg);
         }
 
-        let settings = Settings::load_from_readonly(&self.data_dir);
+        let mut warnings: Vec<String> = Vec::new();
+        let settings = match storage::read_json_readonly::<Value>(&self.data_dir.join("settings.json")) {
+            Ok(Some(mut parsed)) => Settings::from_json_value(&mut parsed),
+            Ok(None) => Settings::default(),
+            Err(e) => {
+                warnings.push(format!("Failed to read settings.json: {e}"));
+                Settings::default()
+            }
+        };
         let current_state: Option<SessionState> =
-            storage::read_json_readonly(&self.data_dir.join("current.json"))
-                .ok()
-                .flatten();
-        let days_map = self.load_days_readonly();
+            match storage::read_json_readonly(&self.data_dir.join("current.json")) {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("Failed to read current.json: {e}"));
+                    None
+                }
+            };
+        let days_map = match self.load_days_readonly() {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("Failed to read days.json: {e}"));
+                BTreeMap::new()
+            }
+        };
         let book = DayBook::from_days_readonly(days_map);
         let today_date = daybook::today();
         let today_stats = book.day(today_date).cloned().unwrap_or_default();
@@ -671,7 +716,7 @@ impl McpServer {
             })
         });
 
-        tool_ok(json!({
+        let mut payload = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "data_dir": self.data_dir.to_string_lossy(),
             "currency": settings.currency,
@@ -696,31 +741,39 @@ impl McpServer {
             "current_session": current_session_json,
             "today": format_day_json(today_date, &today_stats, false),
             "month_projection_ct": month_proj_ct,
-        }))
+        });
+        if !warnings.is_empty() {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("warnings".to_string(), json!(warnings));
+            }
+        }
+        tool_ok(payload)
     }
 
-    fn sample_processes_fresh(&mut self) -> &[crate::procs::ProcInfo] {
-        let need_prime = self.proc_table.is_none()
-            || self
-                .last_proc_sample_at
-                .is_none_or(|t| t.elapsed() > PROC_SAMPLE_STALE);
-
-        if self.proc_table.is_none() {
-            // `ProcTable::new()` takes the initial baseline immediately.
-            self.proc_table = Some(ProcTable::new());
-            std::thread::sleep(PROC_BASELINE_DELAY);
-        } else if need_prime {
-            if let Some(ref mut pt) = self.proc_table {
-                let _ = pt.sample();
+    /// Ensures `self.proc_table` has a baseline strictly in `[PROC_BASELINE_DELAY, PROC_SAMPLE_STALE)`
+    /// before taking a delta sample, preventing `< 50 ms` zero-disk slices across cold calls,
+    /// `list_ports -> list_processes`, and rapid back-to-back `list_processes` calls.
+    fn ensure_proc_delta_window(&mut self) {
+        match (self.proc_table.as_mut(), self.last_proc_sample_at) {
+            (None, _) => {
+                // `ProcTable::new()` takes the initial baseline immediately.
+                self.proc_table = Some(ProcTable::new());
+                std::thread::sleep(PROC_BASELINE_DELAY);
             }
-            std::thread::sleep(PROC_BASELINE_DELAY);
+            (Some(pt), None) => {
+                let _ = pt.sample();
+                std::thread::sleep(PROC_BASELINE_DELAY);
+            }
+            (Some(pt), Some(prev)) => {
+                let elapsed = prev.elapsed();
+                if elapsed >= PROC_SAMPLE_STALE {
+                    let _ = pt.sample();
+                    std::thread::sleep(PROC_BASELINE_DELAY);
+                } else if elapsed < PROC_BASELINE_DELAY {
+                    std::thread::sleep(PROC_BASELINE_DELAY - elapsed);
+                }
+            }
         }
-
-        self.last_proc_sample_at = Some(Instant::now());
-        self.proc_table
-            .as_mut()
-            .expect("proc_table initialized")
-            .sample()
     }
 
     fn tool_list_processes(&mut self, args: &Map<String, Value>) -> Value {
@@ -745,7 +798,7 @@ impl McpServer {
         };
 
         let cores = self.num_cores.max(1.0);
-        let raw_procs = self.sample_processes_fresh();
+        self.ensure_proc_delta_window();
 
         #[derive(Clone)]
         struct Row {
@@ -760,66 +813,76 @@ impl McpServer {
             rep_mem: u64,
         }
 
-        let mut rows: Vec<Row> = if grouped {
-            let mut by_key: HashMap<String, Row> = HashMap::new();
-            for p in raw_procs {
-                if p.pid == 0 || p.name.is_empty() {
-                    continue;
+        let mut rows: Vec<Row> = {
+            let raw_procs = self
+                .proc_table
+                .as_mut()
+                .expect("proc_table initialized")
+                .sample();
+            if grouped {
+                let mut by_key: HashMap<String, Row> = HashMap::new();
+                for p in raw_procs {
+                    if p.pid == 0 || p.name.is_empty() {
+                        continue;
+                    }
+                    let clean = strip_exe_suffix(&p.name);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let key = clean.to_ascii_lowercase();
+                    let cpu_pct = (finite_or_zero(p.cpu) / cores).clamp(0.0, 100.0);
+                    let r_bps = finite_or_zero(p.disk_read_bps).max(0.0);
+                    let w_bps = finite_or_zero(p.disk_write_bps).max(0.0);
+                    let entry = by_key.entry(key).or_insert_with(|| Row {
+                        name: clean.to_string(),
+                        title: friendly_process_title(clean),
+                        pid: p.pid,
+                        count: 0,
+                        cpu_pct: 0.0,
+                        mem_bytes: 0,
+                        disk_read_bps: 0.0,
+                        disk_write_bps: 0.0,
+                        rep_mem: 0,
+                    });
+                    entry.count += 1;
+                    entry.cpu_pct = (entry.cpu_pct + cpu_pct).clamp(0.0, 100.0);
+                    entry.mem_bytes = entry.mem_bytes.saturating_add(p.mem);
+                    entry.disk_read_bps += r_bps;
+                    entry.disk_write_bps += w_bps;
+                    if p.mem >= entry.rep_mem {
+                        entry.rep_mem = p.mem;
+                        entry.pid = p.pid;
+                    }
                 }
-                let clean = strip_exe_suffix(&p.name);
-                if clean.is_empty() {
-                    continue;
+                by_key.into_values().collect()
+            } else {
+                let mut list = Vec::with_capacity(raw_procs.len());
+                for p in raw_procs {
+                    if p.pid == 0 || p.name.is_empty() {
+                        continue;
+                    }
+                    let clean = strip_exe_suffix(&p.name);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    list.push(Row {
+                        name: clean.to_string(),
+                        title: friendly_process_title(clean),
+                        pid: p.pid,
+                        count: 1,
+                        cpu_pct: (finite_or_zero(p.cpu) / cores).clamp(0.0, 100.0),
+                        mem_bytes: p.mem,
+                        disk_read_bps: finite_or_zero(p.disk_read_bps).max(0.0),
+                        disk_write_bps: finite_or_zero(p.disk_write_bps).max(0.0),
+                        rep_mem: p.mem,
+                    });
                 }
-                let key = clean.to_ascii_lowercase();
-                let cpu_pct = (finite_or_zero(p.cpu) / cores).clamp(0.0, 100.0);
-                let r_bps = finite_or_zero(p.disk_read_bps).max(0.0);
-                let w_bps = finite_or_zero(p.disk_write_bps).max(0.0);
-                let entry = by_key.entry(key).or_insert_with(|| Row {
-                    name: clean.to_string(),
-                    title: friendly_process_title(clean),
-                    pid: p.pid,
-                    count: 0,
-                    cpu_pct: 0.0,
-                    mem_bytes: 0,
-                    disk_read_bps: 0.0,
-                    disk_write_bps: 0.0,
-                    rep_mem: 0,
-                });
-                entry.count += 1;
-                entry.cpu_pct = (entry.cpu_pct + cpu_pct).clamp(0.0, 100.0);
-                entry.mem_bytes = entry.mem_bytes.saturating_add(p.mem);
-                entry.disk_read_bps += r_bps;
-                entry.disk_write_bps += w_bps;
-                if p.mem >= entry.rep_mem {
-                    entry.rep_mem = p.mem;
-                    entry.pid = p.pid;
-                }
+                list
             }
-            by_key.into_values().collect()
-        } else {
-            let mut list = Vec::with_capacity(raw_procs.len());
-            for p in raw_procs {
-                if p.pid == 0 || p.name.is_empty() {
-                    continue;
-                }
-                let clean = strip_exe_suffix(&p.name);
-                if clean.is_empty() {
-                    continue;
-                }
-                list.push(Row {
-                    name: clean.to_string(),
-                    title: friendly_process_title(clean),
-                    pid: p.pid,
-                    count: 1,
-                    cpu_pct: (finite_or_zero(p.cpu) / cores).clamp(0.0, 100.0),
-                    mem_bytes: p.mem,
-                    disk_read_bps: finite_or_zero(p.disk_read_bps).max(0.0),
-                    disk_write_bps: finite_or_zero(p.disk_write_bps).max(0.0),
-                    rep_mem: p.mem,
-                });
-            }
-            list
         };
+        // Record timestamp strictly AFTER `ProcTable::sample()` so subsequent calls know the exact
+        // baseline age and never hit the `< 50 ms` zero-disk floor.
+        self.last_proc_sample_at = Some(Instant::now());
 
         if let Some(ref q) = filter_q {
             rows.retain(|r| {
@@ -1012,7 +1075,7 @@ impl McpServer {
 
         let (source, mut spikes) = if let Some(sid) = session_id {
             if !storage::is_valid_session_id(sid) {
-                return tool_err(format!("Invalid session_id: {sid}"));
+                return invalid_session_id_err(sid);
             }
             let path = self.data_dir.join("sessions").join(format!("{sid}.json"));
             match storage::read_json_readonly::<SessionFileArchive>(&path) {
@@ -1065,7 +1128,7 @@ impl McpServer {
 
         if let Some(sid) = session_id {
             if !storage::is_valid_session_id(sid) {
-                return tool_err(format!("Invalid session_id: {sid}"));
+                return invalid_session_id_err(sid);
             }
             let path = self.data_dir.join("sessions").join(format!("{sid}.json"));
             return match storage::read_json_readonly::<SessionFileArchive>(&path) {
@@ -1093,7 +1156,10 @@ impl McpServer {
                     &self.data_dir.join("sessions-index.json"),
                 ) {
                     Ok(Some(list)) => list,
-                    _ => self.scan_sessions_readonly(),
+                    Ok(None) => self.scan_sessions_readonly(),
+                    Err(e) => {
+                        return tool_err(format!("Failed to read sessions-index.json: {e}"));
+                    }
                 };
             summaries.sort_by(|a, b| b.id.cmp(&a.id));
             summaries.truncate(limit);
@@ -1126,7 +1192,10 @@ impl McpServer {
             }));
         }
 
-        let days_map = self.load_days_readonly();
+        let days_map = match self.load_days_readonly() {
+            Ok(m) => m,
+            Err(e) => return tool_err(format!("Failed to read days.json: {e}")),
+        };
         let book = DayBook::from_days_readonly(days_map);
         let today = daybook::today();
         let span_days: i64 = match period {
@@ -1705,6 +1774,8 @@ mod tests {
         seed_fixture_dir(&dir);
         let mut srv = McpServer::new(dir.clone());
 
+        let oversized_id = "a".repeat(65);
+        let huge_id = "x".repeat(500);
         for bad_sid in [
             "../settings",
             r"..\settings",
@@ -1714,6 +1785,12 @@ mod tests {
             "..",
             "2026-12-24.json",
             "foo\0bar",
+            "CON",
+            "nul",
+            "COM1",
+            "lpt9",
+            oversized_id.as_str(),
+            huge_id.as_str(),
         ] {
             for tool in ["get_spikes", "get_history"] {
                 let req = json!({
@@ -1732,12 +1809,147 @@ mod tests {
                     is_err,
                     "{tool} must reject traversal/invalid session_id '{bad_sid}'"
                 );
+                let msg_s = msg.as_str().unwrap();
                 assert!(
-                    msg.as_str().unwrap().contains("Invalid session_id"),
-                    "unexpected error message for {tool} '{bad_sid}': {msg}"
+                    msg_s.contains("Invalid session_id"),
+                    "unexpected error message for {tool} '{bad_sid}': {msg_s}"
+                );
+                assert!(
+                    msg_s.len() <= 120,
+                    "error message must not echo arbitrarily huge session_id verbatim: len={}",
+                    msg_s.len()
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_store_without_bak_surfaces_warning_in_overview_and_error_in_history() {
+        let dir = temp_data_dir("corrupt_store");
+        fs::write(dir.join("days.json"), b"{broken-days").unwrap();
+        fs::write(dir.join("sessions-index.json"), b"{broken-index").unwrap();
+        let mut srv = McpServer::new(dir.clone());
+
+        // get_overview stays usable for live telemetry while reporting warnings.
+        let resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_overview","arguments":{}}}"#,
+            )
+            .unwrap();
+        let (is_err, ov) = parse_tool_payload(&resp);
+        assert!(!is_err, "get_overview must keep live telemetry working: {ov}");
+        assert!(ov["live"]["ram_pct"].is_number());
+        let warnings = ov["warnings"]
+            .as_array()
+            .expect("corrupt days.json must emit warnings array");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("days.json"))),
+            "expected days.json warning, got {warnings:?}"
+        );
+
+        // get_history (days) returns isError: true rather than fake 0 Wh.
+        let resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_history","arguments":{"period":"week"}}}"#,
+            )
+            .unwrap();
+        let (is_err, msg) = parse_tool_payload(&resp);
+        assert!(is_err, "corrupt days.json must fail get_history");
+        assert!(msg.as_str().unwrap().contains("days.json"));
+
+        // get_history (sessions) returns isError: true on corrupt sessions-index.json.
+        let resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_history","arguments":{"period":"sessions"}}}"#,
+            )
+            .unwrap();
+        let (is_err, msg) = parse_tool_payload(&resp);
+        assert!(is_err, "corrupt sessions-index.json must fail get_history");
+        assert!(msg.as_str().unwrap().contains("sessions-index.json"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_to_back_list_processes_enforces_200ms_delta_window() {
+        let dir = temp_data_dir("proc_delta");
+        let mut srv = McpServer::new(dir.clone());
+
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_processes","arguments":{"limit":5}}}"#;
+        let resp1 = srv.handle_line(req).unwrap();
+        let (is_err1, _) = parse_tool_payload(&resp1);
+        assert!(!is_err1);
+
+        // Immediate second call MUST wait to satisfy the >= 200 ms delta window instead of
+        // hitting the `< 50 ms` zero-disk floor in `procs.rs`.
+        let t0 = Instant::now();
+        let resp2 = srv.handle_line(req).unwrap();
+        let dt = t0.elapsed();
+        let (is_err2, _) = parse_tool_payload(&resp2);
+        assert!(!is_err2);
+        assert!(
+            dt >= Duration::from_millis(180),
+            "back-to-back list_processes returned too fast ({dt:?}); expected >= 200 ms delta window"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_max_line_bytes_crlf_split_across_buf_chunks_succeeds_and_plus_one_fails() {
+        let dir = temp_data_dir("exact_crlf");
+        let mut srv = McpServer::new(dir.clone());
+
+        // Construct a valid JSON-RPC ping whose UTF-8 payload is EXACTLY MAX_LINE_BYTES (262_144)
+        // followed by `\r\n`. Use a tiny BufReader capacity (128 bytes) so `\r` sits at the end
+        // of one chunk (262_144 % 128 == 0 -> `\r` is byte 0 of next chunk) AND also test cap =
+        // 262_145 so `\r` is literally the final byte of chunk 1 and `\n` is byte 0 of chunk 2!
+        let prefix = r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":{"pad":""#;
+        let suffix = r#""}}"#;
+        let pad_len = MAX_LINE_BYTES - prefix.len() - suffix.len();
+        let exact_line = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
+        assert_eq!(exact_line.len(), MAX_LINE_BYTES);
+
+        let mut stream_exact = Vec::with_capacity(MAX_LINE_BYTES + 2);
+        stream_exact.extend_from_slice(exact_line.as_bytes());
+        stream_exact.extend_from_slice(b"\r\n");
+
+        // BufReader capacity == MAX_LINE_BYTES + 1 puts `\r` as the exact last byte of chunk 1
+        // and `\n` as the first byte of chunk 2!
+        let reader = io::BufReader::with_capacity(MAX_LINE_BYTES + 1, Cursor::new(stream_exact));
+        let mut out = Vec::new();
+        srv.run_on_io(reader, &mut out).expect("exact CRLF succeeds");
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(resp["id"], 42);
+        assert_eq!(resp["result"], json!({}));
+
+        // MAX_LINE_BYTES + 1 payload + `\r\n` MUST return -32600, and following valid ping passes.
+        let over_line = format!("{prefix}{}{suffix}", "x".repeat(pad_len + 1));
+        assert_eq!(over_line.len(), MAX_LINE_BYTES + 1);
+        let mut stream_over = Vec::with_capacity(MAX_LINE_BYTES + 64);
+        stream_over.extend_from_slice(over_line.as_bytes());
+        stream_over.extend_from_slice(b"\r\n");
+        stream_over.extend_from_slice(br#"{"jsonrpc":"2.0","id":43,"method":"ping"}"#);
+        stream_over.push(b'\n');
+
+        let reader2 = io::BufReader::with_capacity(128, Cursor::new(stream_over));
+        let mut out2 = Vec::new();
+        srv.run_on_io(reader2, &mut out2).expect("oversized recovers");
+        let out2_str = String::from_utf8(out2).unwrap();
+        let lines2: Vec<&str> = out2_str.lines().collect();
+        assert_eq!(lines2.len(), 2);
+        let err_resp: Value = serde_json::from_str(lines2[0]).unwrap();
+        assert_eq!(err_resp["error"]["code"], ERR_INVALID_REQUEST);
+        let ok_resp: Value = serde_json::from_str(lines2[1]).unwrap();
+        assert_eq!(ok_resp["id"], 43);
+        assert_eq!(ok_resp["result"], json!({}));
 
         let _ = fs::remove_dir_all(&dir);
     }

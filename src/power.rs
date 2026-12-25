@@ -327,6 +327,7 @@ impl Settings {
     }
 
     /// Strictly read-only variant of `load_from` (never creates `.corrupt` / `.tmp` files).
+    #[allow(dead_code)]
     pub fn load_from_readonly(dir: &Path) -> Self {
         let file = dir.join("settings.json");
         match storage::read_json_readonly::<serde_json::Value>(&file) {
@@ -335,7 +336,7 @@ impl Settings {
         }
     }
 
-    fn from_json_value(parsed: &mut serde_json::Value) -> Self {
+    pub(crate) fn from_json_value(parsed: &mut serde_json::Value) -> Self {
         let mut s = Self::default();
         {
             if let Some(obj) = parsed.as_object_mut() {

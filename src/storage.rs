@@ -38,12 +38,24 @@ pub fn corrupt_path(path: &Path) -> PathBuf {
     append_suffix(path, ".corrupt")
 }
 
-/// Session IDs are embedded into `sessions/<id>.json`; accept only non-empty ASCII `[A-Za-z0-9_-]`.
+/// Windows reserved DOS device names (case-insensitive) that must never be used as file stems.
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Session IDs are embedded into `sessions/<id>.json`; accept only 1..=64 ASCII `[A-Za-z0-9_-]`
+/// characters and reject Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`).
 pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= 64
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !RESERVED_WINDOWS_NAMES
+            .iter()
+            .any(|&reserved| id.eq_ignore_ascii_case(reserved))
 }
 
 fn win32_err_to_io(err: windows::core::Error) -> io::Error {
@@ -393,6 +405,8 @@ mod tests {
     fn session_id_validation() {
         assert!(is_valid_session_id("2026-11-18T13-09-04-425Z"));
         assert!(is_valid_session_id("abc_123-XYZ"));
+        assert!(is_valid_session_id(&"a".repeat(64)));
+        assert!(!is_valid_session_id(&"a".repeat(65)));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id(".."));
         assert!(!is_valid_session_id("../settings"));
@@ -400,6 +414,13 @@ mod tests {
         assert!(!is_valid_session_id("foo/bar"));
         assert!(!is_valid_session_id("foo.json"));
         assert!(!is_valid_session_id("with space"));
+        // Windows reserved DOS device names (case-insensitive) must be rejected.
+        for reserved in ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9"] {
+            assert!(
+                !is_valid_session_id(reserved),
+                "reserved Windows device name '{reserved}' must be rejected"
+            );
+        }
     }
 
     #[test]

@@ -2792,13 +2792,34 @@ fn claim_single_instance() -> bool {
     }
 }
 
+/// Scans raw OS CLI arguments before `std::env::args()` so non-UTF-16 arguments cannot panic
+/// prior to `--mcp` dispatch, while skipping value tokens of value-taking flags.
+fn has_mcp_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--self-test-screenshots" || s == "--zoom" {
+            let _ = iter.next();
+            continue;
+        }
+        if s == "--mcp" {
+            return true;
+        }
+    }
+    false
+}
+
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    // Early-exit read-only local MCP stdio server BEFORE single-instance mutex, GUI/OpenGL,
-    // taskbar attach, or any background thread spawns (0 ms / 0 bytes normal GUI overhead).
-    if args.iter().skip(1).any(|a| a == "--mcp") {
+    // Early-exit read-only local MCP stdio server BEFORE `std::env::args()`, single-instance
+    // mutex, GUI/OpenGL, taskbar attach, or any background thread spawns.
+    if has_mcp_flag(std::env::args_os()) {
         std::process::exit(mcp::run_stdio_server());
     }
+    let args: Vec<String> = std::env::args().collect();
     let mut self_test_dir: Option<String> = None;
     let mut demo_data = false;
     let mut install_elevated = false;
@@ -3996,5 +4017,34 @@ mod tests {
 
         i18n::set_en(prev_en);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_mcp_flag_handles_value_taking_flags_and_invalid_utf16_os_args() {
+        use std::os::windows::ffi::OsStringExt;
+
+        assert!(has_mcp_flag(["strom-widget.exe", "--mcp"]));
+        assert!(!has_mcp_flag(["--mcp"]));
+        assert!(!has_mcp_flag([
+            "strom-widget.exe",
+            "--self-test-screenshots",
+            "--mcp"
+        ]));
+        assert!(!has_mcp_flag(["strom-widget.exe", "--zoom", "--mcp"]));
+        assert!(has_mcp_flag([
+            "strom-widget.exe",
+            "--zoom",
+            "2",
+            "--mcp"
+        ]));
+
+        // Unpaired UTF-16 surrogate before `--mcp` must not panic and must still match `--mcp`.
+        let bad_utf16 = OsString::from_wide(&[0xD800u16]);
+        let os_args = vec![
+            OsString::from("strom-widget.exe"),
+            bad_utf16,
+            OsString::from("--mcp"),
+        ];
+        assert!(has_mcp_flag(os_args));
     }
 }
