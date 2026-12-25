@@ -11,7 +11,7 @@ use crate::theme::{
 };
 use crate::ui::live::psu_rating_label;
 use crate::ui::two_columns;
-use crate::{autostart, i18n, theme, StromWidgetApp};
+use crate::{autostart, i18n, smartplug, theme, SmartPlugTestState, StromWidgetApp};
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Stroke, Vec2};
 
 /// Styled pill toggle button consistent across all Settings groups.
@@ -42,12 +42,12 @@ impl StromWidgetApp {
                 self.render_settings_appearance(left, ctx, pal, true);
                 left.add_space(10.0);
                 self.render_settings_system(left, ctx, pal);
-                self.render_settings_tariff_hw(right, pal, true);
+                self.render_settings_tariff_hw(right, ctx, pal, true);
             });
         } else {
             self.render_settings_appearance(ui, ctx, pal, false);
             ui.add_space(12.0);
-            self.render_settings_tariff_hw(ui, pal, false);
+            self.render_settings_tariff_hw(ui, ctx, pal, false);
             ui.add_space(12.0);
             self.render_settings_system(ui, ctx, pal);
         }
@@ -652,7 +652,13 @@ impl StromWidgetApp {
         });
     }
 
-    fn render_settings_tariff_hw(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
+    fn render_settings_tariff_hw(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        compact: bool,
+    ) {
         // ---------------------------------------------------------------------
         // SECTION 2: TARIFF, ALERTS & HARDWARE MODEL
         // ---------------------------------------------------------------------
@@ -961,6 +967,160 @@ impl StromWidgetApp {
                     }
                 });
             });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Opt-in Local LAN Smart Plug (Shelly Gen2/3 or Tasmota)
+            if ui
+                .checkbox(
+                    &mut self.settings.smart_plug.enabled,
+                    t(
+                        "Smart Plug (LAN) f\u{00fc}r echte Steckdosen-Watt",
+                        "Smart Plug (LAN) for true wall watts",
+                    ),
+                )
+                .changed()
+            {
+                self.save_settings_now();
+            }
+            if self.settings.smart_plug.enabled {
+                ui.add_space(4.0);
+                // Kind toggle: Shelly Gen2/3 | Tasmota
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Typ", "Type"))
+                            .font(FontId::proportional(TYPE_SM))
+                            .color(pal.ink_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (code, lbl) in [("tasmota", "Tasmota"), ("shelly_gen2", "Shelly Gen2/3")] {
+                            let on = self.settings.smart_plug.kind.eq_ignore_ascii_case(code);
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.smart_plug.kind = code.to_string();
+                                *self
+                                    .smartplug_test_state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
+                                self.save_settings_now();
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                let test_state = self
+                    .smartplug_test_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let is_testing = matches!(test_state, SmartPlugTestState::Testing);
+                let test_btn_w = if compact { 58.0 } else { 66.0 };
+                let host_edit_w = (ui.available_width() - test_btn_w - 8.0).max(100.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add_sized(
+                        [host_edit_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.smartplug_host_buf)
+                            .hint_text("192.168.1.50 / shelly.local"),
+                    );
+                    if resp.changed() {
+                        self.settings.smart_plug.host =
+                            self.smartplug_host_buf.trim().chars().take(253).collect();
+                        *self
+                            .smartplug_test_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
+                        self.mark_settings_dirty();
+                    }
+
+                    let test_btn = egui::Button::new(
+                        RichText::new(if is_testing {
+                            "..."
+                        } else {
+                            t("Testen", "Test")
+                        })
+                        .font(FontId::proportional(TYPE_SM))
+                        .color(pal.ink),
+                    )
+                    .fill(pal.input_ground)
+                    .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+                    .rounding(Rounding::same(5.0))
+                    .min_size(Vec2::new(test_btn_w, 22.0));
+                    if ui
+                        .add_enabled(!is_testing, test_btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        let kind = smartplug::SmartPlugKind::from_str_id(&self.settings.smart_plug.kind);
+                        let host = self.smartplug_host_buf.trim().to_string();
+                        let state_bg = std::sync::Arc::clone(&self.smartplug_test_state);
+                        let ctx_bg = ctx.clone();
+                        {
+                            *state_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                SmartPlugTestState::Testing;
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("smartplug-test".into())
+                            .spawn(move || {
+                                let res = smartplug::fetch_smartplug_watts(kind, &host);
+                                {
+                                    let mut g =
+                                        state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    *g = match res {
+                                        Ok(w) => SmartPlugTestState::Ok(w),
+                                        Err(e) => SmartPlugTestState::Err(e),
+                                    };
+                                }
+                                ctx_bg.request_repaint();
+                            });
+                    }
+                });
+
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.smart_plug.includes_monitors,
+                        t(
+                            "Monitore h\u{00e4}ngen mit an der Steckdose",
+                            "Monitors share this smart plug",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.save_settings_now();
+                }
+
+                match test_state {
+                    SmartPlugTestState::Idle => {}
+                    SmartPlugTestState::Testing => {
+                        ui.label(
+                            RichText::new(t("Teste Verbindung ...", "Testing connection ..."))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                        );
+                    }
+                    SmartPlugTestState::Ok(w) => {
+                        ui.label(
+                            RichText::new(format!("OK: {} W", fmt_dec(w, 1)))
+                                .font(FontId::monospace(TYPE_XS))
+                                .color(pal.ok),
+                        );
+                    }
+                    SmartPlugTestState::Err(ref msg) => {
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.danger),
+                        );
+                    }
+                }
+            }
 
             ui.add_space(6.0);
             ui.separator();

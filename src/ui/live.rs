@@ -178,6 +178,15 @@ impl StromWidgetApp {
                 pal.rule,
             );
         }
+        if self.reading.wall_measured {
+            return (
+                StatusIcon::Check,
+                "Smart Plug".to_string(),
+                pal.ok,
+                pal.ok.gamma_multiply(soft_a),
+                pal.ok.gamma_multiply(line_a),
+            );
+        }
 
         let cpu_meas = self.reading.cpu_source != CpuSource::Estimated;
         let gpu_meas = matches!(
@@ -234,6 +243,21 @@ impl StromWidgetApp {
                 pal.rule,
             ),
         }
+    }
+
+    /// Optional hover tooltip detailing active Smart Plug host and underlying component sensors.
+    pub(crate) fn status_badge_tooltip(&self) -> Option<String> {
+        if !self.reading.wall_measured {
+            return None;
+        }
+        let host = self.settings.smart_plug.host.trim();
+        let host_lbl = if host.is_empty() { "LAN" } else { host };
+        Some(format!(
+            "Smart Plug ({}) \u{00b7} {} \u{00b7} {}",
+            host_lbl,
+            cpu_source_label(self.reading.cpu_source),
+            gpu_source_label(self.reading.gpu_source)
+        ))
     }
 
     /// Renders active alert / battery / startup banners cleanly. Returns `true` if anything was rendered.
@@ -888,7 +912,10 @@ impl StromWidgetApp {
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        draw_status_badge(ui, ic, &lbl, fg, bg, border);
+                        let resp = draw_status_badge(ui, ic, &lbl, fg, bg, border);
+                        if let Some(tip) = self.status_badge_tooltip() {
+                            resp.on_hover_text(tip);
+                        }
                     });
                 });
                 ui.add_space(7.0);
@@ -1839,8 +1866,19 @@ impl StromWidgetApp {
             .filter(|v| v.is_finite())
             .map(|t| format!(" \u{00b7} GPU {:.0} \u{00b0}C", t))
             .unwrap_or_default();
+        let wall_prefix = if r.wall_measured {
+            let h = self.settings.smart_plug.host.trim();
+            if h.is_empty() {
+                "Smart Plug \u{00b7} ".to_string()
+            } else {
+                format!("Smart Plug ({h}) \u{00b7} ")
+            }
+        } else {
+            String::new()
+        };
         let footer = format!(
-            "{} \u{00b7} {}{} \u{00b7} {} {}/kWh",
+            "{}{} \u{00b7} {}{} \u{00b7} {} {}/kWh",
+            wall_prefix,
             cpu_source_label(r.cpu_source),
             gpu_source_label(r.gpu_source),
             gpu_temp_txt,

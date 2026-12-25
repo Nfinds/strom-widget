@@ -179,6 +179,7 @@ impl StromWidgetApp {
         fresh: bool,
     ) {
         self.frozen_chart = None;
+        self.pinned_chart_moment = None;
         self.shutdown_armed_until = None;
         if !fresh {
             self.shutdown_scheduled = false;
@@ -204,6 +205,7 @@ impl StromWidgetApp {
                         w: m.avg,
                         cpu: Some(m.cpu),
                         gpu: Some(m.gpu),
+                        top: m.top.clone(),
                     })
                     .collect();
                 self.frozen_chart = Some(FrozenChart {

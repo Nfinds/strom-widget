@@ -313,6 +313,7 @@ pub(crate) fn demo_reading() -> ComputedReading {
         gpu_temp: Some(41.0),
         rapl: true,
         nv: true,
+        wall_measured: false,
         cpu_source: CpuSource::RaplPackage,
         gpu_source: GpuSource::Nvml,
         battery: BatteryInfo::default(),
@@ -326,6 +327,18 @@ pub(crate) fn demo_reading() -> ComputedReading {
             TopProcSample {
                 n: "chrome".to_string(),
                 c: 4.5,
+            },
+        ],
+        top_moment: vec![
+            crate::session::MomentApp {
+                n: "code".to_string(),
+                c: 6.2,
+                m: 1316,
+            },
+            crate::session::MomentApp {
+                n: "chrome".to_string(),
+                c: 4.5,
+                m: 2150,
             },
         ],
         fg: Some("VS Code".to_string()),
@@ -764,6 +777,7 @@ impl StromWidgetApp {
                     w: m.avg_w(),
                     cpu: Some(m.cpu),
                     gpu: Some(m.gpu),
+                    top: m.top.clone(),
                 })
                 .collect();
             (sum, pts, mgr.s.spikes.clone())
@@ -1306,18 +1320,51 @@ pub(crate) fn seed_demo_session(mgr: &mut crate::session::SessionManager, price_
     };
     let in_spike = |t: u64| (spike_at - 30_000..spike_at + 90_000).contains(&t);
 
+    let demo_calm_top = vec![
+        crate::session::MomentApp {
+            n: "code".to_string(),
+            c: 6.2,
+            m: 1316,
+        },
+        crate::session::MomentApp {
+            n: "chrome".to_string(),
+            c: 4.5,
+            m: 2150,
+        },
+    ];
+    let demo_spike_top = vec![
+        crate::session::MomentApp {
+            n: "blender".to_string(),
+            c: 78.0,
+            m: 3420,
+        },
+        crate::session::MomentApp {
+            n: "code".to_string(),
+            c: 3.1,
+            m: 1316,
+        },
+    ];
+    let demo_calm_arc = Arc::new(demo_calm_top.clone());
+    let demo_spike_arc = Arc::new(demo_spike_top.clone());
+
     let buckets: Vec<MinuteBucket> = (0..minutes)
         .map(|i| {
             let t = start + i * 60_000;
             let w = watts(t + 30_000);
+            let spike_now = in_spike(t + 30_000);
             MinuteBucket {
                 t,
                 sum: 0.0,
                 avg: Some(w.round()),
                 max: (w + 6.0).round(),
-                cpu: if in_spike(t + 30_000) { 82.0 } else { 28.0 },
+                cpu: if spike_now { 82.0 } else { 28.0 },
                 gpu: 12.0,
                 n: 1,
+                top: if spike_now {
+                    demo_spike_top.clone()
+                } else {
+                    demo_calm_top.clone()
+                },
             }
         })
         .collect();
@@ -1340,6 +1387,7 @@ pub(crate) fn seed_demo_session(mgr: &mut crate::session::SessionManager, price_
             n: "blender".to_string(),
             c: 78.0,
         }],
+        top_apps: demo_spike_top.clone(),
         fg: Some("Blender".to_string()),
         base_cpu: 28.0,
         base_gpu: 12.0,
@@ -1349,13 +1397,19 @@ pub(crate) fn seed_demo_session(mgr: &mut crate::session::SessionManager, price_
         .map(|i| {
             let t = now - (1800 - i) * 2_000;
             let wobble = ((i as f64) * 0.9).sin() * 3.0;
+            let spike_now = in_spike(t);
             LiveSample {
                 t,
                 w: watts(t) + wobble,
-                cpu: if in_spike(t) { 82.0 } else { 28.0 + wobble },
+                cpu: if spike_now { 82.0 } else { 28.0 + wobble },
                 gpu: 12.0,
                 rx: 1_100_000.0 + 350_000.0 * ((i as f64) / 45.0).sin(),
                 tx: 84_000.0 + 20_000.0 * ((i as f64) / 30.0).cos(),
+                top: if spike_now {
+                    Arc::clone(&demo_spike_arc)
+                } else {
+                    Arc::clone(&demo_calm_arc)
+                },
             }
         })
         .collect();

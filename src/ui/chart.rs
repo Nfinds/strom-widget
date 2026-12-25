@@ -1,27 +1,48 @@
 //! The interactive power chart: range switcher, X-axis timestamps, dashed average line,
 //! smooth vertical alpha area gradient, peak marker dot & pill, high-contrast spike overlay,
-//! and hover crosshair with CPU/GPU/cost breakdown.
+//! hover crosshair with CPU/GPU/cost + top-app breakdown, and click-to-pin moment card.
 
-use crate::format::{fmt_clock, fmt_money_ct};
+use crate::format::{fmt_clock, fmt_dec, fmt_money_ct};
 use crate::i18n::t;
-use crate::session::{now_ms, Spike};
+use crate::session::{now_ms, MomentApp, Spike};
 use crate::theme::{
-    draw_gradient_bar, faint, is_brand, load_color, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
+    draw_close_icon, draw_gradient_bar, faint, is_brand, load_color, ThemePalette, TYPE_MD,
+    TYPE_SM, TYPE_XS,
 };
-use crate::{ChartPoint, StromWidgetApp};
+use crate::{ChartPoint, PinnedChartMoment, StromWidgetApp};
 use eframe::egui::{
-    self, Color32, CursorIcon, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
+    Sense, Shape, Stroke, Vec2,
 };
 
 /// Width of one bar/sample column in points.
 const COL_W: f32 = 4.5;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ChartBucket {
     t: u64,
     w: f64,
     cpu: Option<f64>,
     gpu: Option<f64>,
+    top: Vec<MomentApp>,
+}
+
+/// Formats integer MiB compactly as `1,8 GB` (>= 1024 MiB) or `512 MB`.
+pub(crate) fn fmt_mib(mib: u32) -> String {
+    if mib >= 1024 {
+        format!("{} GB", fmt_dec(mib as f64 / 1024.0, 1))
+    } else {
+        format!("{} MB", mib)
+    }
+}
+
+fn fmt_moment_metrics(app: &MomentApp) -> String {
+    let cpu_s = format!("{} %", fmt_dec(app.c as f64, 1));
+    if app.m > 0 {
+        format!("{cpu_s} \u{00b7} {}", fmt_mib(app.m))
+    } else {
+        cpu_s
+    }
 }
 
 /// Computes a clean Y-axis ceiling strictly from the displayed points (fixes frozen-chart scaling).
@@ -120,8 +141,9 @@ impl StromWidgetApp {
                         pal.ink_muted
                     },
                 );
-                if resp.clicked() {
+                if resp.clicked() && self.chart_range_s != *secs {
                     self.chart_range_s = *secs;
+                    self.pinned_chart_moment = None;
                 }
                 sx += bw;
             }
@@ -129,8 +151,184 @@ impl StromWidgetApp {
 
         ui.add_space(5.0);
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), chart_h), Sense::hover());
-        self.draw_history_chart(ui.painter(), rect, resp.hover_pos(), pal);
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), chart_h), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let clicked_pos = if resp.clicked() {
+            resp.interact_pointer_pos()
+        } else {
+            None
+        };
+        if let Some(moment) =
+            self.draw_history_chart(ui.painter(), rect, resp.hover_pos(), clicked_pos, pal)
+        {
+            let same = self
+                .pinned_chart_moment
+                .as_ref()
+                .is_some_and(|p| p.t == moment.t);
+            if same {
+                self.pinned_chart_moment = None;
+            } else {
+                self.pinned_chart_moment = Some(moment);
+            }
+        }
+
+        if let Some(pinned) = self.pinned_chart_moment.clone() {
+            ui.add_space(6.0);
+            self.render_pinned_moment_card(ui, pal, &pinned);
+        }
+    }
+
+    fn render_pinned_moment_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        pm: &PinnedChartMoment,
+    ) {
+        let mut close_pin = false;
+        let mut ask_claude_q: Option<(String, String)> = None;
+
+        let cost_h = format!("{}/h", fmt_money_ct(pm.ct_h));
+        let header_txt = format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(pm.t), pm.w, cost_h);
+        let sub_parts = match (pm.cpu, pm.gpu) {
+            (Some(c), Some(g)) if c > 0.0 || g > 0.0 => {
+                Some(format!("CPU {:.0} W \u{00b7} GPU {:.0} W", c, g))
+            }
+            (Some(c), None) if c > 0.0 => Some(format!("CPU {:.0} W", c)),
+            (None, Some(g)) if g > 0.0 => Some(format!("GPU {:.0} W", g)),
+            _ => None,
+        };
+
+        egui::Frame::none()
+            .fill(pal.input_ground)
+            .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+            .rounding(Rounding::same(7.0))
+            .inner_margin(Margin::symmetric(9.0, 7.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+
+                // Header: HH:MM · 248 W · 8,7 ct/h  [Ask Claude] [x]
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&header_txt)
+                            .font(FontId::monospace(TYPE_SM))
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                        let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        draw_close_icon(
+                            ui.painter(),
+                            x_rect.center(),
+                            7.5,
+                            if x_resp.hovered() {
+                                pal.ink
+                            } else {
+                                pal.ink_muted
+                            },
+                        );
+                        if x_resp.on_hover_text(t("Schlie\u{00df}en", "Close")).clicked() {
+                            close_pin = true;
+                        }
+
+                        let ask_lbl = t("Claude fragen", "Ask Claude");
+                        let ask_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(ask_lbl)
+                                        .font(FontId::proportional(TYPE_XS))
+                                        .color(pal.action),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if ask_resp.clicked() {
+                            let apps_desc = if pm.top.is_empty() {
+                                t("keine App-Daten", "no app data").to_string()
+                            } else {
+                                pm.top
+                                    .iter()
+                                    .take(3)
+                                    .map(|a| format!("{} ({})", a.n, fmt_moment_metrics(a)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            let hw_desc = sub_parts.as_deref().unwrap_or("-");
+                            let q = tr!(
+                                "Analysiere diesen Zeitpunkt aus dem Leistungsverlauf ({}): {:.0} W ({}), {}, Top-Apps: {}. Was k\u{00f6}nnte diese Last verursacht haben?",
+                                "Analyze this moment from the power timeline ({}): {:.0} W ({}), {}, top apps: {}. What likely caused this load?",
+                                fmt_clock(pm.t),
+                                pm.w,
+                                hw_desc,
+                                cost_h,
+                                apps_desc
+                            );
+                            let lbl = format!("{} \u{00b7} {:.0} W", fmt_clock(pm.t), pm.w);
+                            ask_claude_q = Some((q, lbl));
+                        }
+                    });
+                });
+
+                if let Some(ref sub) = sub_parts {
+                    ui.label(
+                        RichText::new(sub)
+                            .font(FontId::monospace(TYPE_XS))
+                            .color(pal.ink_muted),
+                    );
+                }
+
+                if pm.top.is_empty() {
+                    ui.label(
+                        RichText::new(t(
+                            "Keine App-Daten f\u{00fc}r diesen Zeitpunkt",
+                            "No app data recorded for this moment",
+                        ))
+                        .font(FontId::proportional(TYPE_XS))
+                        .color(pal.ink_faint),
+                    );
+                } else {
+                    for app in pm.top.iter().take(3) {
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 16.0),
+                            Sense::hover(),
+                        );
+                        let rcy = row.center().y;
+                        let metrics = fmt_moment_metrics(app);
+                        let mg = ui.painter().layout_no_wrap(
+                            metrics,
+                            FontId::monospace(TYPE_XS),
+                            pal.ink_muted,
+                        );
+                        let mw = mg.size().x;
+                        let name_clip = Rect::from_min_max(
+                            row.min,
+                            Pos2::new((row.right() - mw - 8.0).max(row.left() + 40.0), row.bottom()),
+                        );
+                        ui.painter().with_clip_rect(name_clip).text(
+                            Pos2::new(row.left(), rcy),
+                            egui::Align2::LEFT_CENTER,
+                            &app.n,
+                            FontId::proportional(TYPE_XS),
+                            pal.ink,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(row.right() - mw, rcy - mg.size().y * 0.5),
+                            mg,
+                            pal.ink_muted,
+                        );
+                    }
+                }
+            });
+
+        if close_pin {
+            self.pinned_chart_moment = None;
+        }
+        if let Some((q, lbl)) = ask_claude_q {
+            self.claude_bar_open = true;
+            self.ask_claude(&q, None, &lbl);
+        }
     }
 
     fn draw_history_chart(
@@ -138,8 +336,9 @@ impl StromWidgetApp {
         painter: &egui::Painter,
         rect: Rect,
         hover: Option<Pos2>,
+        clicked: Option<Pos2>,
         pal: &ThemePalette,
-    ) {
+    ) -> Option<PinnedChartMoment> {
         let now = now_ms();
         let (pts, from, to, spikes): (Vec<ChartPoint>, u64, u64, Vec<Spike>) =
             if let Some(ref fz) = self.frozen_chart {
@@ -158,6 +357,7 @@ impl StromWidgetApp {
                                     w: m.avg_w(),
                                     cpu: Some(if m.avg.is_some() { m.cpu } else { m.cpu / n }),
                                     gpu: Some(if m.avg.is_some() { m.gpu } else { m.gpu / n }),
+                                    top: m.top.clone(),
                                 }
                             })
                             .collect()
@@ -169,6 +369,7 @@ impl StromWidgetApp {
                                 w: s.w,
                                 cpu: Some(s.cpu),
                                 gpu: Some(s.gpu),
+                                top: (*s.top).clone(),
                             })
                             .collect()
                     };
@@ -184,6 +385,7 @@ impl StromWidgetApp {
                             w: s.w,
                             cpu: Some(s.cpu),
                             gpu: Some(s.gpu),
+                            top: (*s.top).clone(),
                         })
                         .collect();
                     (p, from_t, now, mgr.s.spikes.clone())
@@ -207,7 +409,7 @@ impl StromWidgetApp {
                 FontId::proportional(TYPE_SM),
                 pal.ink_faint,
             );
-            return;
+            return None;
         }
 
         let gutter = 32.0;
@@ -319,26 +521,35 @@ impl StromWidgetApp {
             }
             let idx = (((pt.t - from) as f64 / span) * (nb as f64)).floor() as usize;
             let idx = idx.min(nb - 1);
-            let replace = buckets[idx].is_none_or(|prev| pt.w >= prev.w);
+            let replace = buckets[idx].as_ref().is_none_or(|prev| pt.w >= prev.w);
             if replace {
+                let top = if !pt.top.is_empty() {
+                    pt.top.clone()
+                } else {
+                    buckets[idx]
+                        .as_ref()
+                        .map(|prev| prev.top.clone())
+                        .unwrap_or_default()
+                };
                 buckets[idx] = Some(ChartBucket {
                     t: pt.t,
                     w: pt.w,
                     cpu: pt.cpu,
                     gpu: pt.gpu,
+                    top,
                 });
             }
         }
 
         let mut sum_w = 0.0_f64;
         let mut count_b = 0usize;
-        let mut peak_bucket: Option<(usize, ChartBucket)> = None;
+        let mut peak_bucket: Option<(usize, f64)> = None;
         for (i, b) in buckets.iter().enumerate() {
-            if let Some(bk) = *b {
+            if let Some(ref bk) = *b {
                 sum_w += bk.w;
                 count_b += 1;
-                if peak_bucket.is_none_or(|(_, prev)| bk.w > prev.w) {
-                    peak_bucket = Some((i, bk));
+                if peak_bucket.is_none_or(|(_, prev_w)| bk.w > prev_w) {
+                    peak_bucket = Some((i, bk.w));
                 }
             }
         }
@@ -360,7 +571,7 @@ impl StromWidgetApp {
             let mut runs: Vec<Vec<Pos2>> = Vec::new();
             let mut last_i: Option<usize> = None;
             for (i, val) in buckets.iter().enumerate() {
-                let Some(bk) = *val else { continue };
+                let Some(ref bk) = *val else { continue };
                 let p = Pos2::new(
                     plot_rect.left() + (i as f32 + 0.5) * COL_W,
                     y_of(bk.w).min(plot_rect.bottom() - 1.5),
@@ -403,7 +614,7 @@ impl StromWidgetApp {
             }
         } else {
             for (i, val) in buckets.iter().enumerate() {
-                if let Some(bk) = *val {
+                if let Some(ref bk) = *val {
                     let bh = (bk.w / max_scale).clamp(0.03, 1.0) as f32 * plot_rect.height();
                     let x = plot_rect.left() + (i as f32) * COL_W;
                     draw_gradient_bar(
@@ -440,32 +651,70 @@ impl StromWidgetApp {
             );
         }
 
-        // Check interactive hover first so the static peak pill yields cleanly during scrubbing.
-        let hovered_bucket = hover.filter(|p| plot_rect.contains(*p)).and_then(|p| {
-            let at = ((p.x - plot_rect.left()) / COL_W).floor() as isize;
+        // Draw subtle accent guide line for an actively pinned chart moment.
+        if let Some(ref pm) = self.pinned_chart_moment {
+            if pm.t >= from && pm.t <= to {
+                let frac = ((pm.t - from) as f64 / span).clamp(0.0, 1.0) as f32;
+                let px = plot_rect.left() + frac * plot_rect.width();
+                let py_min = plot_rect.top() + 2.0;
+                let py_max = (plot_rect.bottom() - 2.0).max(py_min);
+                let py = y_of(pm.w).clamp(py_min, py_max);
+                painter.line_segment(
+                    [Pos2::new(px, plot_rect.top()), Pos2::new(px, plot_rect.bottom())],
+                    Stroke::new(1.2_f32, pal.action.gamma_multiply(0.75)),
+                );
+                painter.circle(
+                    Pos2::new(px, py),
+                    4.0,
+                    pal.ground,
+                    Stroke::new(2.0_f32, pal.action),
+                );
+            }
+        }
+
+        let find_nearest_bucket = |pos: Pos2| -> Option<(usize, &ChartBucket)> {
+            if !plot_rect.contains(pos) {
+                return None;
+            }
+            let at = ((pos.x - plot_rect.left()) / COL_W).floor() as isize;
             (0..=4)
                 .flat_map(|d| [at - d, at + d])
                 .filter(|i| *i >= 0 && (*i as usize) < nb)
-                .find_map(|i| buckets[i as usize].map(|bk| (i as usize, bk)))
+                .find_map(|i| buckets[i as usize].as_ref().map(|bk| (i as usize, bk)))
+        };
+
+        let clicked_moment = clicked.and_then(find_nearest_bucket).map(|(_, bk)| {
+            let ct_h = (bk.w / 1000.0) * self.settings.price_ct;
+            PinnedChartMoment {
+                t: bk.t,
+                w: bk.w,
+                cpu: bk.cpu,
+                gpu: bk.gpu,
+                ct_h,
+                top: bk.top.clone(),
+            }
         });
 
+        // Check interactive hover first so the static peak pill yields cleanly during scrubbing.
+        let hovered_bucket = hover.and_then(find_nearest_bucket);
+
         // Peak marker dot + numeric pill (shown when not hovering over the chart).
-        if let Some((pi, pbk)) = peak_bucket {
-            if pbk.w > 1.0 {
+        if let Some((pi, peak_w)) = peak_bucket {
+            if peak_w > 1.0 {
                 let px = plot_rect.left() + (pi as f32 + 0.5) * COL_W;
                 let py_min = plot_rect.top() + 2.0;
                 let py_max = (plot_rect.bottom() - 2.0).max(py_min);
-                let py = y_of(pbk.w).clamp(py_min, py_max);
+                let py = y_of(peak_w).clamp(py_min, py_max);
                 let peak_col = if is_brand() {
                     pal.warn
                 } else {
-                    load_color(pbk.w, pal)
+                    load_color(peak_w, pal)
                 };
                 painter.circle(Pos2::new(px, py), 3.2, pal.ground, Stroke::new(1.8_f32, peak_col));
 
                 if hovered_bucket.is_none() {
                     let pill_g = painter.layout_no_wrap(
-                        format!("{:.0} W", pbk.w),
+                        format!("{:.0} W", peak_w),
                         FontId::monospace(TYPE_XS),
                         pal.ink,
                     );
@@ -489,9 +738,9 @@ impl StromWidgetApp {
             }
         }
 
-        // Interactive hover crosshair + tabular nearest-bucket breakdown tooltip.
+        // Interactive hover crosshair + tabular nearest-bucket breakdown + top-3 app tooltip.
         let Some((i, bk)) = hovered_bucket else {
-            return;
+            return clicked_moment;
         };
         let x = plot_rect.left() + (i as f32 + 0.5) * COL_W;
         let y_min = plot_rect.top() + 2.0;
@@ -522,12 +771,40 @@ impl StromWidgetApp {
             _ => format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(bk.t), bk.w, cost_h),
         };
         let label = painter.layout_no_wrap(tip, FontId::monospace(TYPE_SM), pal.ink);
-        let ls = label.size() + Vec2::new(10.0, 6.0);
+
+        let mut app_galleys: Vec<(std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)> =
+            Vec::new();
+        let mut max_w = label.size().x;
+        let mut extra_h = 0.0_f32;
+        if !bk.top.is_empty() {
+            extra_h += 4.0;
+            for app in bk.top.iter().take(3) {
+                let ng = painter.layout_no_wrap(
+                    app.n.clone(),
+                    FontId::proportional(TYPE_XS),
+                    pal.ink,
+                );
+                let mg = painter.layout_no_wrap(
+                    fmt_moment_metrics(app),
+                    FontId::monospace(TYPE_XS),
+                    pal.ink_muted,
+                );
+                let row_w = ng.size().x + 10.0 + mg.size().x;
+                max_w = max_w.max(row_w);
+                extra_h += ng.size().y.max(mg.size().y) + 2.0;
+                app_galleys.push((ng, mg));
+            }
+        }
+
+        let ls = Vec2::new(
+            (max_w + 12.0).min(rect.width()),
+            (label.size().y + extra_h + 7.0).min(rect.height()),
+        );
         let bx = (x - ls.x * 0.5).clamp(rect.left(), (rect.right() - ls.x).max(rect.left()));
         let by = if y - ls.y - 8.0 >= rect.top() {
             y - ls.y - 8.0
         } else {
-            (y + 8.0).min(plot_rect.bottom() - ls.y)
+            (y + 8.0).clamp(rect.top(), (rect.bottom() - ls.y).max(rect.top()))
         };
         let box_rect = Rect::from_min_size(Pos2::new(bx, by), ls);
         painter.rect(
@@ -536,7 +813,44 @@ impl StromWidgetApp {
             pal.hover,
             Stroke::new(1.0_f32, pal.rule_strong),
         );
-        painter.galley(box_rect.min + Vec2::new(5.0, 3.0), label, pal.ink);
+        let clip_painter = painter.with_clip_rect(box_rect.shrink(2.0));
+        let mut cur_y = box_rect.top() + 3.5;
+        let hdr_h = label.size().y;
+        clip_painter.galley(Pos2::new(box_rect.left() + 6.0, cur_y), label, pal.ink);
+        cur_y += hdr_h;
+
+        if !app_galleys.is_empty() {
+            cur_y += 2.0;
+            clip_painter.line_segment(
+                [
+                    Pos2::new(box_rect.left() + 5.0, cur_y),
+                    Pos2::new(box_rect.right() - 5.0, cur_y),
+                ],
+                Stroke::new(1.0_f32, pal.rule),
+            );
+            cur_y += 2.0;
+            for (ng, mg) in app_galleys {
+                let rh = ng.size().y.max(mg.size().y);
+                let mw = mg.size().x;
+                let left_clip = Rect::from_min_max(
+                    Pos2::new(box_rect.left() + 6.0, cur_y),
+                    Pos2::new((box_rect.right() - 6.0 - mw - 6.0).max(box_rect.left() + 32.0), cur_y + rh),
+                );
+                clip_painter.with_clip_rect(left_clip).galley(
+                    Pos2::new(box_rect.left() + 6.0, cur_y),
+                    ng,
+                    pal.ink,
+                );
+                clip_painter.galley(
+                    Pos2::new(box_rect.right() - 6.0 - mw, cur_y),
+                    mg,
+                    pal.ink_muted,
+                );
+                cur_y += rh + 2.0;
+            }
+        }
+
+        clicked_moment
     }
 }
 
@@ -547,13 +861,13 @@ mod tests {
     #[test]
     fn chart_max_scale_uses_displayed_points_not_global_state() {
         let pts = vec![
-            ChartPoint { t: 1000, w: 120.0, cpu: Some(40.0), gpu: Some(25.0) },
-            ChartPoint { t: 2000, w: 580.0, cpu: Some(110.0), gpu: Some(360.0) },
+            ChartPoint { t: 1000, w: 120.0, cpu: Some(40.0), gpu: Some(25.0), top: Vec::new() },
+            ChartPoint { t: 2000, w: 580.0, cpu: Some(110.0), gpu: Some(360.0), top: Vec::new() },
         ];
         // 580 * 1.12 = 649.6 -> ceil to 700
         assert!((chart_max_scale(&pts) - 700.0).abs() < 1e-6);
 
-        let low = vec![ChartPoint { t: 1000, w: 80.0, cpu: None, gpu: None }];
+        let low = vec![ChartPoint { t: 1000, w: 80.0, cpu: None, gpu: None, top: Vec::new() }];
         assert!((chart_max_scale(&low) - 200.0).abs() < 1e-6);
     }
 }

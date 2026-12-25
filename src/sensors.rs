@@ -947,6 +947,7 @@ pub struct HardwareSampler {
     cached_disk_detail: Option<HoverDetailData>,
     cached_net_detail: Option<HoverDetailData>,
     cached_top_procs: Vec<TopProcSample>,
+    cached_top_moment: Vec<crate::session::MomentApp>,
     last_proc_sample_at: Option<Instant>,
     last_port_scan_at: Option<Instant>,
     last_ram_groups_at: Option<Instant>,
@@ -1123,6 +1124,7 @@ impl HardwareSampler {
             cached_disk_detail: None,
             cached_net_detail: None,
             cached_top_procs: Vec::new(),
+            cached_top_moment: Vec::new(),
             last_proc_sample_at: None,
             last_port_scan_at: None,
             last_ram_groups_at: None,
@@ -1875,7 +1877,7 @@ impl HardwareSampler {
         let mut system_raw_procs: Vec<ProcessEntry> = Vec::new();
         let mut system_pids_by_name: HashMap<String, Vec<u32>> = HashMap::new();
 
-        let top_vec = if run_full_procs {
+        let (top_vec, top_moment_vec) = if run_full_procs {
             self.last_proc_sample_at = Some(now_sample);
             self.cpu_by_name.clear();
             self.pid_to_meta.clear();
@@ -1997,9 +1999,37 @@ impl HardwareSampler {
             top.sort_by(|a, b| b.c.partial_cmp(&a.c).unwrap_or(std::cmp::Ordering::Equal));
             top.truncate(4);
             self.cached_top_procs = top.clone();
-            top
+
+            // Compact top-3 app snapshot (CPU% desc with RAM fallback) for clickable timeline moments.
+            let mut moment_candidates: Vec<(&str, f64, u64)> =
+                Vec::with_capacity(self.cpu_by_name.len().max(self.mem_by_name.len()));
+            for (name, &(_, cpu_pct)) in &self.cpu_by_name {
+                let mem_b = self.mem_by_name.get(name).map_or(0, |&(_, m)| m);
+                let cpu_r = (cpu_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+                if cpu_r > 0.0 || mem_b >= 1_048_576 {
+                    moment_candidates.push((name.as_str(), cpu_r, mem_b));
+                }
+            }
+            for (name, &(_, mem_b)) in &self.mem_by_name {
+                if !self.cpu_by_name.contains_key(name) && mem_b >= 1_048_576 {
+                    moment_candidates.push((name.as_str(), 0.0, mem_b));
+                }
+            }
+            moment_candidates.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let top_moment: Vec<crate::session::MomentApp> = moment_candidates
+                .into_iter()
+                .take(3)
+                .map(|(n, c, m)| crate::session::MomentApp::new(n, c, m))
+                .collect();
+            self.cached_top_moment = top_moment.clone();
+
+            (top, top_moment)
         } else {
-            self.cached_top_procs.clone()
+            (self.cached_top_procs.clone(), self.cached_top_moment.clone())
         };
 
         // 5. Foreground window process (only needed while expanded or during a sudden power jump)
@@ -2222,7 +2252,9 @@ impl HardwareSampler {
             gpu_source,
             battery,
             active_monitor_count: None,
+            wall_w: None,
             top: top_vec,
+            top_moment: top_moment_vec,
             fg,
         }
     }
