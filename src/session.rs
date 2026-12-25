@@ -443,16 +443,18 @@ impl SessionManager {
         Some(summary)
     }
 
-    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
-    /// Used when draining buffered samples captured while collapsed repaints were skipped.
-    pub fn add_with_timing(
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s),
+    /// returning serialized `(path, bytes)` checkpoint payloads instead of performing disk I/O
+    /// while holding the `session_mgr` mutex (`F-11`).
+    pub fn add_with_timing_deferred(
         &mut self,
         r: &ComputedReading,
         price_ct: f64,
         net: (f64, f64),
         now: u64,
         dt: f64,
-    ) -> Option<Spike> {
+    ) -> (Option<Spike>, Vec<(PathBuf, Vec<u8>)>) {
+        let mut pending_io = Vec::new();
         if now >= self.s.last {
             self.s.last = now;
         }
@@ -466,7 +468,9 @@ impl SessionManager {
             for p in &r.top {
                 *self.s.top_procs.entry(p.n.clone()).or_insert(0.0) += p.c * dt;
             }
-            self.days.add(now, dt, r.watts, price_ct, net.0, net.1);
+            if let Some(pair) = self.days.add_deferred(now, dt, r.watts, price_ct, net.0, net.1) {
+                pending_io.push(pair);
+            }
         }
         if r.watts.is_finite() && r.watts > 0.0 {
             self.s.min_w = Some(self.s.min_w.map_or(r.watts, |m| m.min(r.watts)));
@@ -516,7 +520,24 @@ impl SessionManager {
             .last_save_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
-            self.save();
+            pending_io.extend(self.prepare_save_bytes());
+        }
+        (evt, pending_io)
+    }
+
+    /// Adds one reading with an explicit wall-clock timestamp `now` (ms) and monotonic `dt` (s).
+    #[allow(dead_code)]
+    pub fn add_with_timing(
+        &mut self,
+        r: &ComputedReading,
+        price_ct: f64,
+        net: (f64, f64),
+        now: u64,
+        dt: f64,
+    ) -> Option<Spike> {
+        let (evt, pending_io) = self.add_with_timing_deferred(r, price_ct, net, now, dt);
+        for (path, bytes) in pending_io {
+            let _ = storage::atomic_write_bytes(&path, &bytes);
         }
         evt
     }
@@ -661,12 +682,26 @@ impl SessionManager {
         self.s.spikes.iter().filter(|x| !x.seen).count()
     }
 
-    pub fn save(&mut self) {
+    /// Serializes pending checkpoint files (`days.json` + `current.json`) in memory so disk I/O
+    /// can execute cleanly outside the `session_mgr` mutex.
+    pub fn prepare_save_bytes(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
         self.last_save_at = Some(Instant::now());
+        let mut out = Vec::with_capacity(2);
         if self.days.is_dirty() {
-            self.days.flush();
+            if let Some(pair) = self.days.prepare_flush_bytes() {
+                out.push(pair);
+            }
         }
-        let _ = storage::atomic_write_json(&self.current_file, &self.s);
+        if let Ok(bytes) = serde_json::to_vec(&self.s) {
+            out.push((self.current_file.clone(), bytes));
+        }
+        out
+    }
+
+    pub fn save(&mut self) {
+        for (path, bytes) in self.prepare_save_bytes() {
+            let _ = storage::atomic_write_bytes(&path, &bytes);
+        }
     }
 
     pub fn summary_of(&self, s: &SessionState, reason: &str) -> SessionSummary {

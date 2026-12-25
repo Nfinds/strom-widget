@@ -6,6 +6,7 @@
 //! - Guarantees immediate `DestroyIcon` / `DeleteObject` / `DeleteDC` cleanup on every exit path.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Gdi::{
@@ -19,18 +20,73 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+/// RAII STA COM initializer for threads calling Shell APIs (`SHGetFileInfoW`).
+/// Only balances with `CoUninitialize` when `CoInitializeEx` returned `S_OK` (0) or `S_FALSE` (1).
+pub struct ComStaGuard {
+    should_uninit: bool,
+}
+
+impl ComStaGuard {
+    pub fn init() -> Self {
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+        };
+        Self {
+            should_uninit: hr == 0 || hr == 1,
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub const ICON_PX: usize = 16;
 pub const ICON_BYTES: usize = ICON_PX * ICON_PX * 4;
 const MAX_CACHED_ICONS: usize = 32;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 struct CachedIcon {
     bgra_premul: Vec<u8>,
     last_used: u64,
 }
 
-/// LRU-bounded cache storing at most 32 premultiplied `16x16` BGRA icons (~32 KiB hard ceiling).
+enum IconEntry {
+    Icon(CachedIcon),
+    Missing { failed_at: Instant, last_used: u64 },
+}
+
+impl IconEntry {
+    fn last_used(&self) -> u64 {
+        match self {
+            Self::Icon(c) => c.last_used,
+            Self::Missing { last_used, .. } => *last_used,
+        }
+    }
+}
+
+/// LRU-bounded cache storing at most 32 premultiplied `16x16` BGRA icons (~32 KiB hard ceiling),
+/// with a 60-second TTL on negative (`Missing`) entries so transient lock failures recover.
 pub struct AppIconCache {
-    entries: HashMap<String, Option<CachedIcon>>,
+    entries: HashMap<String, IconEntry>,
     clock: u64,
 }
 
@@ -48,25 +104,57 @@ impl AppIconCache {
         }
     }
 
-    /// Returns cached premultiplied `16x16` BGRA pixels for `exe_path`, extracting on cache miss.
+    /// Warms the cache for `exe_path` if missing or expired (negative entry past 60 s TTL).
+    pub fn warm(&mut self, exe_path: &str) {
+        let _ = self.get_or_extract(exe_path);
+    }
+
+    /// Zero-allocation read-only lookup for already-warmed icon pixels (borrows directly).
+    pub fn get_cached(&self, exe_path: &str) -> Option<&[u8]> {
+        let key = exe_path.to_ascii_lowercase();
+        match self.entries.get(&key) {
+            Some(IconEntry::Icon(c)) => Some(&c.bgra_premul),
+            _ => None,
+        }
+    }
+
+    /// Returns cached premultiplied `16x16` BGRA pixels for `exe_path`, extracting on cache miss
+    /// or once a negative cache entry's 60-second TTL has elapsed.
     pub fn get_or_extract(&mut self, exe_path: &str) -> Option<&[u8]> {
         let key = exe_path.to_ascii_lowercase();
-        if self.entries.contains_key(&key) {
+        let hit_state = match self.entries.get(&key) {
+            Some(IconEntry::Icon(_)) => Some(true),
+            Some(IconEntry::Missing { failed_at, .. }) => {
+                if failed_at.elapsed() < NEGATIVE_CACHE_TTL {
+                    Some(false)
+                } else {
+                    None // expired negative entry -> retry extraction
+                }
+            }
+            None => None,
+        };
+        if let Some(has_icon) = hit_state {
             self.clock = self.clock.wrapping_add(1);
             let tick = self.clock;
-            if let Some(Some(entry)) = self.entries.get_mut(&key) {
-                entry.last_used = tick;
-                return Some(&entry.bgra_premul);
+            match self.entries.get_mut(&key) {
+                Some(IconEntry::Icon(entry)) if has_icon => {
+                    entry.last_used = tick;
+                    return Some(&entry.bgra_premul);
+                }
+                Some(IconEntry::Missing { last_used, .. }) => {
+                    *last_used = tick;
+                    return None;
+                }
+                _ => return None,
             }
-            return None;
         }
 
         let extracted = extract_small_icon_bgra_premul(exe_path);
         self.insert_raw(&key, extracted);
-        self.entries
-            .get(&key)
-            .and_then(|opt| opt.as_ref())
-            .map(|c| c.bgra_premul.as_slice())
+        match self.entries.get(&key) {
+            Some(IconEntry::Icon(c)) => Some(&c.bgra_premul),
+            _ => None,
+        }
     }
 
     fn insert_raw(&mut self, key: &str, pixels: Option<Vec<u8>>) {
@@ -76,16 +164,22 @@ impl AppIconCache {
             let victim = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.as_ref().map_or(0, |c| c.last_used))
+                .min_by_key(|(_, v)| v.last_used())
                 .map(|(k, _)| k.clone());
             if let Some(vk) = victim {
                 self.entries.remove(&vk);
             }
         }
-        let val = pixels.map(|p| CachedIcon {
-            bgra_premul: p,
-            last_used: tick,
-        });
+        let val = match pixels {
+            Some(p) => IconEntry::Icon(CachedIcon {
+                bgra_premul: p,
+                last_used: tick,
+            }),
+            None => IconEntry::Missing {
+                failed_at: Instant::now(),
+                last_used: tick,
+            },
+        };
         self.entries.insert(key.to_string(), val);
     }
 
@@ -293,5 +387,30 @@ mod tests {
         assert_eq!(cache.len(), MAX_CACHED_ICONS);
         assert!(!cache.entries.contains_key("c:\\app\\p0.exe"));
         assert!(cache.entries.contains_key("c:\\app\\p39.exe"));
+    }
+
+    #[test]
+    fn negative_icon_cache_entries_respect_ttl_and_com_guard_is_safe() {
+        let _guard = ComStaGuard::init();
+        let mut cache = AppIconCache::new();
+        let key = "c:\\nonexistent\\missing_app.exe";
+        // Fresh negative entry is cached.
+        assert!(cache.get_or_extract(key).is_none());
+        assert!(matches!(
+            cache.entries.get(key),
+            Some(IconEntry::Missing { .. })
+        ));
+        // Backdate failed_at past 60 s TTL and verify retry runs cleanly.
+        if let Some(IconEntry::Missing { failed_at, .. }) = cache.entries.get_mut(key) {
+            *failed_at = Instant::now()
+                .checked_sub(NEGATIVE_CACHE_TTL + Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+        }
+        assert!(cache.get_or_extract(key).is_none());
+        if let Some(IconEntry::Missing { failed_at, .. }) = cache.entries.get(key) {
+            assert!(failed_at.elapsed() < Duration::from_secs(5));
+        } else {
+            panic!("expected refreshed Missing entry");
+        }
     }
 }

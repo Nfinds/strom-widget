@@ -146,10 +146,18 @@ impl DayBook {
         }
     }
 
-    /// Adds one sample: `dt_s` seconds at `watts`, priced at `price_ct` per kWh, with the
-    /// network rates in bytes/s.
-    pub fn add(&mut self, now_ms: u64, dt_s: f64, watts: f64, price_ct: f64, rx_rate: f64, tx_rate: f64) {
-        let Some((day, hour)) = local_day_hour(now_ms) else { return };
+    /// Adds one sample without performing disk I/O; returns serialized `(path, bytes)` when a
+    /// periodic checkpoint is due so the caller can write outside any mutex lock (`F-11`).
+    pub fn add_deferred(
+        &mut self,
+        now_ms: u64,
+        dt_s: f64,
+        watts: f64,
+        price_ct: f64,
+        rx_rate: f64,
+        tx_rate: f64,
+    ) -> Option<(PathBuf, Vec<u8>)> {
+        let (day, hour) = local_day_hour(now_ms)?;
         let wh = watts * dt_s / 3600.0;
         let d = self.days.entry(day).or_default();
         d.wh += wh;
@@ -167,17 +175,46 @@ impl DayBook {
         self.generation = self.generation.wrapping_add(1);
         if now_ms.saturating_sub(self.last_save) > SAVE_EVERY_MS {
             self.last_save = now_ms;
-            self.flush();
+            return self.prepare_flush_bytes();
         }
+        None
+    }
+
+    /// Adds one sample: `dt_s` seconds at `watts`, priced at `price_ct` per kWh, with the
+    /// network rates in bytes/s.
+    pub fn add(
+        &mut self,
+        now_ms: u64,
+        dt_s: f64,
+        watts: f64,
+        price_ct: f64,
+        rx_rate: f64,
+        tx_rate: f64,
+    ) {
+        if let Some((path, bytes)) =
+            self.add_deferred(now_ms, dt_s, watts, price_ct, rx_rate, tx_rate)
+        {
+            let _ = storage::atomic_write_bytes(&path, &bytes);
+        }
+    }
+
+    /// Serializes `days.json` to bytes in memory and clears `dirty` so the caller can perform
+    /// atomic disk persistence + `sync_all` outside the `session_mgr` mutex.
+    pub fn prepare_flush_bytes(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        if self.load_failed {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&self.days).ok()?;
+        self.dirty = false;
+        Some((self.path.clone(), bytes))
     }
 
     /// Writes the file atomically and durably if anything changed.
     pub fn flush(&mut self) {
-        if self.load_failed {
-            return;
-        }
-        if storage::atomic_write_json(&self.path, &self.days).is_ok() {
-            self.dirty = false;
+        if let Some((path, bytes)) = self.prepare_flush_bytes() {
+            if storage::atomic_write_bytes(&path, &bytes).is_err() {
+                self.dirty = true;
+            }
         }
     }
 

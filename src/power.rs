@@ -77,6 +77,10 @@ pub struct Settings {
     pub display_id: Option<u64>,
     #[serde(default = "default_taskbar_offset")]
     pub taskbar_offset_x: i32,
+    /// Automatically dock the taskbar strip into the widest free taskbar zone (Win11 centered-aware).
+    /// Set to `false` automatically when the user manually drags or nudges the strip.
+    #[serde(default = "default_true")]
+    pub strip_auto_pos: bool,
     /// Which taskbar the strip docks into: "secondary" (second screen) or "primary".
     #[serde(default = "default_taskbar_display")]
     pub taskbar_display: String,
@@ -192,6 +196,7 @@ impl Default for Settings {
             bounds: None,
             display_id: None,
             taskbar_offset_x: 0,
+            strip_auto_pos: true,
             taskbar_display: default_taskbar_display(),
             auto_probe_web_uis: false,
             psu_rating: default_psu_rating(),
@@ -402,6 +407,13 @@ impl Settings {
                 }
                 if let Some(v) = obj.get("taskbarOffsetX").and_then(|x| x.as_i64()) {
                     s.taskbar_offset_x = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                }
+                if let Some(v) = obj.get("stripAutoPos").and_then(|x| x.as_bool()) {
+                    s.strip_auto_pos = v;
+                } else {
+                    // v2.6.0 migration: enable smart centered auto-pos for default users (offset == 0),
+                    // while preserving manually dragged offsets (offset != 0) without surprise jumps.
+                    s.strip_auto_pos = s.taskbar_offset_x == 0;
                 }
                 if let Some(v) = obj.get("taskbarDisplay").and_then(|x| x.as_str()) {
                     s.taskbar_display = if v == "secondary" { "secondary" } else { "primary" }.to_string();
@@ -1526,6 +1538,47 @@ mod tests {
         let min_loaded = Settings::load_from(&dir);
         assert!(!min_loaded.strip_gpu);
         assert!(!min_loaded.strip_sys);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_auto_pos_migrates_from_v26_json_by_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-settings-autopos-mig-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // v2.6.0 user with default offset 0 -> auto-pos enabled.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "taskbarOffsetX": 0}"#,
+        )
+        .unwrap();
+        let s_zero = Settings::load_from(&dir);
+        assert!(s_zero.strip_auto_pos);
+        assert_eq!(s_zero.taskbar_offset_x, 0);
+
+        // v2.6.0 user with manually dragged offset `-1728` -> auto-pos disabled, offset preserved.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "taskbarOffsetX": -1728}"#,
+        )
+        .unwrap();
+        let s_dragged = Settings::load_from(&dir);
+        assert!(!s_dragged.strip_auto_pos);
+        assert_eq!(s_dragged.taskbar_offset_x, -1728);
+
+        // Explicit `stripAutoPos: true` is honored even if offset is non-zero.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "taskbarOffsetX": -200, "stripAutoPos": true}"#,
+        )
+        .unwrap();
+        let s_explicit = Settings::load_from(&dir);
+        assert!(s_explicit.strip_auto_pos);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

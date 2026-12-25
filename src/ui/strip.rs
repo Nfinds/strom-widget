@@ -428,6 +428,7 @@ impl StromWidgetApp {
                     );
                     if next != self.settings.taskbar_offset_x {
                         self.settings.taskbar_offset_x = next;
+                        self.settings.strip_auto_pos = false;
                         self.sync_window_geometry(ctx, true);
                     }
                 }
