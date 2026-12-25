@@ -320,8 +320,25 @@ impl Settings {
 
     pub fn load_from(dir: &Path) -> Self {
         let file = dir.join("settings.json");
+        match storage::read_json_with_fallback::<serde_json::Value>(&file) {
+            Ok(Some(mut parsed)) => Self::from_json_value(&mut parsed),
+            _ => Self::default(),
+        }
+    }
+
+    /// Strictly read-only variant of `load_from` (never creates `.corrupt` / `.tmp` files).
+    #[allow(dead_code)]
+    pub fn load_from_readonly(dir: &Path) -> Self {
+        let file = dir.join("settings.json");
+        match storage::read_json_readonly::<serde_json::Value>(&file) {
+            Ok(Some(mut parsed)) => Self::from_json_value(&mut parsed),
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn from_json_value(parsed: &mut serde_json::Value) -> Self {
         let mut s = Self::default();
-        if let Ok(Some(mut parsed)) = storage::read_json_with_fallback::<serde_json::Value>(&file) {
+        {
             if let Some(obj) = parsed.as_object_mut() {
                 if let Some(v) = obj.get("priceCt").and_then(|x| x.as_f64()).filter(|v| v.is_finite() && *v > 0.0) {
                     s.price_ct = v.clamp(0.01, 500.0);

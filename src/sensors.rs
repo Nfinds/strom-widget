@@ -168,12 +168,12 @@ const BLOCKED_PROBE_PORTS: &[u16] = &[
 ];
 
 /// Core Windows system ports hidden from the user-facing "Used ports" list.
-const HIDDEN_SYSTEM_PORTS: &[u16] = &[
+pub(crate) const HIDDEN_SYSTEM_PORTS: &[u16] = &[
     135, 139, 445, 3389, 5040, 7680, 49664, 49665, 49666, 49667, 49668, 49669,
 ];
 
 /// Core Windows system processes hidden from the user-facing "Used ports" list.
-const HIDDEN_SYSTEM_PROCS: &[&str] = &[
+pub(crate) const HIDDEN_SYSTEM_PROCS: &[&str] = &[
     "svchost", "lsass", "wininit", "services", "spoolsv", "system",
 ];
 
@@ -299,7 +299,7 @@ pub(crate) fn compute_cpu_pct_from_perf_deltas(
 }
 
 /// Zero-admin, single-syscall CPU utilization sampler matching Windows Task Manager counters.
-struct CpuPerfSampler {
+pub(crate) struct CpuPerfSampler {
     count: usize,
     buf: Vec<CpuPerfRow>,
     prev: Vec<CpuPerfRow>,
@@ -307,7 +307,7 @@ struct CpuPerfSampler {
 }
 
 impl CpuPerfSampler {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut si = SYSTEM_INFO::default();
         unsafe { GetSystemInfo(&mut si) };
         let count = (si.dwNumberOfProcessors as usize).clamp(1, 256);
@@ -321,7 +321,7 @@ impl CpuPerfSampler {
         s
     }
 
-    fn sample(&mut self) -> Option<f64> {
+    pub(crate) fn sample(&mut self) -> Option<f64> {
         let byte_len = self.count.saturating_mul(std::mem::size_of::<CpuPerfRow>());
         let mut ret_len: u32 = 0;
         let status = unsafe {
@@ -357,7 +357,7 @@ impl CpuPerfSampler {
 }
 
 /// Direct Win32 `GlobalMemoryStatusEx` RAM utilization percentage (< 2 µs, zero allocation).
-fn query_ram_usage_pct() -> Option<f64> {
+pub(crate) fn query_ram_usage_pct() -> Option<f64> {
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -537,7 +537,7 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..nul]).trim().to_string()
 }
 
-struct NetSampler {
+pub(crate) struct NetSampler {
     prev: HashMap<u64, (u64, u64)>,
     next_prev: HashMap<u64, (u64, u64)>,
     last_at: Instant,
@@ -545,7 +545,7 @@ struct NetSampler {
 }
 
 impl NetSampler {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut s = Self {
             prev: HashMap::with_capacity(16),
             next_prev: HashMap::with_capacity(16),
@@ -556,7 +556,7 @@ impl NetSampler {
         s
     }
 
-    fn sample(&mut self) -> (f64, f64, Option<String>, u64, u32) {
+    pub(crate) fn sample(&mut self) -> (f64, f64, Option<String>, u64, u32) {
         let now = Instant::now();
         let dt_s = now.duration_since(self.last_at).as_secs_f64();
         self.last_at = now;
@@ -2740,7 +2740,7 @@ impl Drop for HardwareSampler {
     }
 }
 
-fn strip_exe_suffix(name: &str) -> &str {
+pub(crate) fn strip_exe_suffix(name: &str) -> &str {
     name.strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
         .unwrap_or(name)
@@ -2775,7 +2775,7 @@ impl Drop for OwnedDevInfo {
 }
 
 /// Resolves a single PID's executable basename in 1 Win32 syscall (`PROCESS_QUERY_LIMITED_INFORMATION`).
-fn query_process_image_basename(pid: u32) -> Option<String> {
+pub(crate) fn query_process_image_basename(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
     let _guard = OwnedHandle(handle);
     let mut buf = [0u16; 512];
@@ -3632,7 +3632,7 @@ pub(crate) fn passive_dev_hint(proc_name: &str, port: u16) -> Option<&'static st
     }
 }
 
-fn prefer_listener_addr(candidate: IpAddr, current: IpAddr) -> bool {
+pub(crate) fn prefer_listener_addr(candidate: IpAddr, current: IpAddr) -> bool {
     let rank = |a: IpAddr| -> u8 {
         match a {
             IpAddr::V4(v4) if v4.is_loopback() => 4,
@@ -3653,14 +3653,14 @@ fn probe_target_ip(addr: IpAddr) -> IpAddr {
     }
 }
 
-fn format_listener_addr(addr: IpAddr) -> String {
+pub(crate) fn format_listener_addr(addr: IpAddr) -> String {
     match addr {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => format!("[{}]", v6),
     }
 }
 
-fn format_listener_url(addr: IpAddr, port: u16) -> String {
+pub(crate) fn format_listener_url(addr: IpAddr, port: u16) -> String {
     match addr {
         IpAddr::V4(v4) if v4.is_unspecified() || v4.is_loopback() => {
             format!("http://localhost:{}/", port)
@@ -3684,7 +3684,7 @@ fn format_host_header(ip: IpAddr, port: u16) -> String {
     }
 }
 
-fn friendly_process_title(name: &str) -> String {
+pub(crate) fn friendly_process_title(name: &str) -> String {
     match name.to_lowercase().as_str() {
         "brave" => "Brave Browser".to_string(),
         "chrome" => "Google Chrome".to_string(),
@@ -3705,7 +3705,7 @@ fn friendly_process_title(name: &str) -> String {
 const _: () = assert!(std::mem::align_of::<MIB_TCPTABLE_OWNER_PID>() <= 4);
 const _: () = assert!(std::mem::align_of::<MIB_TCP6TABLE_OWNER_PID>() <= 4);
 
-fn get_listening_tcp_ports() -> Vec<(IpAddr, u16, u32)> {
+pub(crate) fn get_listening_tcp_ports() -> Vec<(IpAddr, u16, u32)> {
     let mut results = Vec::new();
     collect_listening_tcp4(&mut results);
     collect_listening_tcp6(&mut results);
@@ -3887,7 +3887,7 @@ fn read_cpu_registry_info() -> (String, u32) {
 }
 
 /// Single-syscall `GetPerformanceInfo` returning `(total_phys, used_phys, avail_phys, commit_bytes)`.
-fn query_memory_perf_info() -> Option<(u64, u64, u64, u64)> {
+pub(crate) fn query_memory_perf_info() -> Option<(u64, u64, u64, u64)> {
     let mut pi = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()

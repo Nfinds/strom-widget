@@ -38,12 +38,24 @@ pub fn corrupt_path(path: &Path) -> PathBuf {
     append_suffix(path, ".corrupt")
 }
 
-/// Session IDs are embedded into `sessions/<id>.json`; accept only non-empty ASCII `[A-Za-z0-9_-]`.
+/// Windows reserved DOS device names (case-insensitive) that must never be used as file stems.
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Session IDs are embedded into `sessions/<id>.json`; accept only 1..=64 ASCII `[A-Za-z0-9_-]`
+/// characters and reject Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`).
 pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= 64
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !RESERVED_WINDOWS_NAMES
+            .iter()
+            .any(|&reserved| id.eq_ignore_ascii_case(reserved))
 }
 
 fn win32_err_to_io(err: windows::core::Error) -> io::Error {
@@ -166,6 +178,70 @@ fn read_string_with_retry(path: &Path) -> io::Result<String> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("read failed")))
+}
+
+fn is_transient_sharing_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(32) | Some(33))
+}
+
+fn read_string_readonly_with_retry(path: &Path) -> io::Result<String> {
+    let mut last_err = None;
+    for attempt in 0..=RETRY_COUNT {
+        match fs::read_to_string(path) {
+            Ok(s) => return Ok(s),
+            Err(e) if !is_transient_sharing_error(&e) => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < RETRY_COUNT {
+                    std::thread::sleep(RETRY_BACKOFF);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("read failed")))
+}
+
+/// Strictly read-only JSON loader with `.bak` fallback (used by `--mcp` to eliminate any file
+/// race with a live GUI widget instance):
+/// - Retries up to 3x25 ms on transient sharing violations (`PermissionDenied` / `WouldBlock` /
+///   Win32 sharing/lock errors 32 & 33).
+/// - If `path` is missing (`NotFound`), unreadable, or contains invalid JSON, tries `<path>.bak`
+///   strictly read-only.
+/// - NEVER renames to `.corrupt`, NEVER writes `.tmp`, NEVER creates directories, and NEVER
+///   modifies any file on disk.
+pub fn read_json_readonly<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bak = backup_path(path);
+    match read_string_readonly_with_retry(path) {
+        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+            Ok(val) => Ok(Some(val)),
+            Err(parse_err) => {
+                if let Ok(bak_raw) = read_string_readonly_with_retry(&bak) {
+                    if let Ok(val) = serde_json::from_str::<T>(&bak_raw) {
+                        return Ok(Some(val));
+                    }
+                }
+                Err(io::Error::new(ErrorKind::InvalidData, parse_err))
+            }
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => match read_string_readonly_with_retry(&bak) {
+            Ok(bak_raw) => serde_json::from_str::<T>(&bak_raw)
+                .map(Some)
+                .map_err(|parse_err| io::Error::new(ErrorKind::InvalidData, parse_err)),
+            Err(be) if be.kind() == ErrorKind::NotFound => Ok(None),
+            Err(be) => Err(be),
+        },
+        Err(io_err) => {
+            if let Ok(bak_raw) = read_string_readonly_with_retry(&bak) {
+                if let Ok(val) = serde_json::from_str::<T>(&bak_raw) {
+                    return Ok(Some(val));
+                }
+            }
+            Err(io_err)
+        }
+    }
 }
 
 /// Reads and deserializes JSON from `path` with `.bak` fallback:
@@ -329,6 +405,8 @@ mod tests {
     fn session_id_validation() {
         assert!(is_valid_session_id("2026-11-18T13-09-04-425Z"));
         assert!(is_valid_session_id("abc_123-XYZ"));
+        assert!(is_valid_session_id(&"a".repeat(64)));
+        assert!(!is_valid_session_id(&"a".repeat(65)));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id(".."));
         assert!(!is_valid_session_id("../settings"));
@@ -336,6 +414,13 @@ mod tests {
         assert!(!is_valid_session_id("foo/bar"));
         assert!(!is_valid_session_id("foo.json"));
         assert!(!is_valid_session_id("with space"));
+        // Windows reserved DOS device names (case-insensitive) must be rejected.
+        for reserved in ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9"] {
+            assert!(
+                !is_valid_session_id(reserved),
+                "reserved Windows device name '{reserved}' must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -388,6 +473,102 @@ mod tests {
         atomic_write_bytes_no_backup(&path, b"a,b\n3,4\n").expect("write 2");
         assert_eq!(fs::read_to_string(&path).unwrap(), "a,b\n3,4\n");
         assert!(!backup_path(&path).exists(), "export must not leave .bak litter");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_readonly_valid_primary_and_missing_file() {
+        let dir = temp_dir("readonly_basic");
+        let missing = dir.join("does-not-exist.json");
+        let res: Option<Sample> = read_json_readonly(&missing).expect("missing is Ok(None)");
+        assert!(res.is_none());
+
+        let path = dir.join("valid.json");
+        let val = Sample {
+            count: 11,
+            label: "ok".to_string(),
+        };
+        atomic_write_json(&path, &val).expect("write");
+        let loaded: Sample = read_json_readonly(&path).expect("read").expect("some");
+        assert_eq!(loaded, val);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_readonly_corrupt_primary_uses_bak_with_zero_disk_writes() {
+        let dir = temp_dir("readonly_corrupt_bak");
+        let path = dir.join("days.json");
+        let good = Sample {
+            count: 77,
+            label: "backup-truth".to_string(),
+        };
+        atomic_write_json(&path, &good).expect("write 1");
+        atomic_write_json(&path, &good).expect("write 2 -> populates .bak");
+        fs::write(&path, b"{truncated-corrupt").expect("corrupt primary");
+
+        let mut before_entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        before_entries.sort();
+
+        let loaded: Sample = read_json_readonly(&path)
+            .expect("read-only fallback must succeed via .bak")
+            .expect("some");
+        assert_eq!(loaded, good);
+
+        // Strictly zero side effects on disk: no .corrupt, no .tmp*, primary untouched.
+        assert!(!corrupt_path(&path).exists(), "must never create .corrupt");
+        let mut after_entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        after_entries.sort();
+        assert_eq!(before_entries, after_entries, "directory entries must not change");
+        assert!(
+            !after_entries
+                .iter()
+                .any(|n| n.contains(".corrupt") || n.contains(".tmp")),
+            "must never leave .corrupt or .tmp files: {after_entries:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{truncated-corrupt",
+            "corrupt primary must remain untouched on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_readonly_missing_primary_uses_valid_bak_without_creating_files() {
+        let dir = temp_dir("readonly_missing_primary_bak");
+        let path = dir.join("current.json");
+        let bak = backup_path(&path);
+        let good = Sample {
+            count: 5,
+            label: "only-bak".to_string(),
+        };
+        fs::write(&bak, serde_json::to_vec(&good).unwrap()).expect("write bak");
+
+        let loaded: Sample = read_json_readonly(&path)
+            .expect("fallback to .bak")
+            .expect("some");
+        assert_eq!(loaded, good);
+        assert!(!path.exists(), "must not recreate missing primary");
+        assert!(!corrupt_path(&path).exists(), "must not create .corrupt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_readonly_corrupt_primary_without_bak_returns_error_without_side_effects() {
+        let dir = temp_dir("readonly_corrupt_no_bak");
+        let path = dir.join("broken.json");
+        fs::write(&path, b"not-json").expect("write broken");
+        let res: io::Result<Option<Sample>> = read_json_readonly(&path);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(!corrupt_path(&path).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not-json");
         let _ = fs::remove_dir_all(&dir);
     }
 }
