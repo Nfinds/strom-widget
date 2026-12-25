@@ -4,10 +4,21 @@
 //! sysinfo opens every process on its own for the same numbers. With ~450 processes that cost
 //! about 900 thread wakeups a second at one sample per 1.8 s; this costs about 3.
 
-use std::collections::HashMap;
+use crate::i18n::t;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+    STATUS_INFO_LENGTH_MISMATCH,
+};
+use windows::Win32::System::Threading::{
+    GetPriorityClass, GetProcessTimes, OpenProcess, SetPriorityClass, TerminateProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
+};
 
 // The offsets below are those of the 64-bit SYSTEM_PROCESS_INFORMATION.
 const _: () = assert!(std::mem::size_of::<usize>() == 8, "procs.rs reads the 64-bit layout");
@@ -30,7 +41,6 @@ const STACK_NAME_UNITS: usize = 260;
 pub struct ProcInfo {
     pub pid: u32,
     /// Parent process ID (`InheritedFromUniqueProcessId`); used by process-tree actions and tests.
-    #[allow(dead_code)]
     pub parent_pid: u32,
     /// Process creation timestamp (100 ns FILETIME ticks); disambiguates reused PIDs.
     pub create_time: u64,
@@ -292,6 +302,303 @@ fn parse_process_buffer_into(
     }
 }
 
+/// Snapshot of one running process exposed to the System tab process manager
+/// (populated ONLY while the System tab is open; zero idle allocation while collapsed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub create_time: u64,
+    /// Stripped basename (e.g. `"chrome"`).
+    pub name: String,
+    /// Friendly display title (e.g. `"Google Chrome"`).
+    pub title: String,
+    /// Full executable path (lazily cached in `HardwareSampler` by `(pid, create_time)`).
+    pub exe_path: Option<String>,
+    /// CPU usage in % of total system CPU (`0.0..=100.0`).
+    pub cpu: f64,
+    /// Working set memory in bytes.
+    pub mem: u64,
+    /// Combined process I/O read + write rate in bytes/sec.
+    pub disk_bps: f64,
+    /// Combined down + up bytes/sec when Admin ETW is active, else `None`.
+    pub net_bps: Option<f64>,
+}
+
+/// Safe Windows process priority classes (intentionally omits `REALTIME_PRIORITY_CLASS`,
+/// which can starve system input and freeze Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcPriority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl ProcPriority {
+    pub const ALL: [ProcPriority; 5] = [
+        ProcPriority::Idle,
+        ProcPriority::BelowNormal,
+        ProcPriority::Normal,
+        ProcPriority::AboveNormal,
+        ProcPriority::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcPriority::Idle => t("Niedrig", "Idle"),
+            ProcPriority::BelowNormal => t("Unter normal", "Below normal"),
+            ProcPriority::Normal => t("Normal", "Normal"),
+            ProcPriority::AboveNormal => t("\u{00dc}ber normal", "Above normal"),
+            ProcPriority::High => t("Hoch", "High"),
+        }
+    }
+
+    fn to_win32_class(self) -> PROCESS_CREATION_FLAGS {
+        match self {
+            ProcPriority::Idle => IDLE_PRIORITY_CLASS,
+            ProcPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+            ProcPriority::Normal => NORMAL_PRIORITY_CLASS,
+            ProcPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+            ProcPriority::High => HIGH_PRIORITY_CLASS,
+        }
+    }
+
+    fn from_win32_class(raw: u32) -> Option<Self> {
+        if raw == IDLE_PRIORITY_CLASS.0 {
+            Some(ProcPriority::Idle)
+        } else if raw == BELOW_NORMAL_PRIORITY_CLASS.0 {
+            Some(ProcPriority::BelowNormal)
+        } else if raw == NORMAL_PRIORITY_CLASS.0 {
+            Some(ProcPriority::Normal)
+        } else if raw == ABOVE_NORMAL_PRIORITY_CLASS.0 {
+            Some(ProcPriority::AboveNormal)
+        } else if raw == HIGH_PRIORITY_CLASS.0 {
+            Some(ProcPriority::High)
+        } else {
+            None
+        }
+    }
+}
+
+/// Critical Windows session/security basenames that must never be terminated or reprioritized.
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "csrss",
+    "smss",
+    "wininit",
+    "lsass",
+    "services",
+    "winlogon",
+    "dwm",
+    "registry",
+    "memory compression",
+    "ntoskrnl",
+];
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn format_win32_proc_error(err: &windows::core::Error) -> String {
+    let code = err.code().0 as u32;
+    let last = unsafe { GetLastError() };
+    if code == 0x8007_0005 || last == ERROR_ACCESS_DENIED {
+        t(
+            "Zugriff verweigert (Admin-Modus erforderlich)",
+            "Access denied (Admin Mode required)",
+        )
+        .to_string()
+    } else if code == 0x8007_0057 || last == ERROR_INVALID_PARAMETER {
+        t("Prozess bereits beendet", "Process already exited").to_string()
+    } else {
+        format!(
+            "{}: {}",
+            t("Prozessaktion fehlgeschlagen", "Process action failed"),
+            err.message()
+        )
+    }
+}
+
+/// Hard safety guard blocking termination or priority changes on critical OS processes,
+/// PID 0 (Idle), PID 4 (System), and Strom-Widget's own PID.
+pub fn is_protected_process(pid: u32, name: &str) -> bool {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return true;
+    }
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let low = base.to_ascii_lowercase();
+    let stripped = low.strip_suffix(".exe").unwrap_or(&low);
+    PROTECTED_PROCESS_NAMES.contains(&stripped)
+}
+
+/// Safely terminates a single process with protected-PID checks and creation-time verification
+/// (`GetProcessTimes`) to guarantee recycled PIDs are never killed by mistake.
+pub fn terminate_process_safe(
+    pid: u32,
+    name: &str,
+    expected_create_time: Option<u64>,
+) -> Result<(), String> {
+    if is_protected_process(pid, name) {
+        return Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string());
+    }
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| format_win32_proc_error(&e))?;
+    let _guard = OwnedHandle(handle);
+
+    if let Some(expected_ct) = expected_create_time.filter(|&v| v != 0) {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+                .map_err(|e| format_win32_proc_error(&e))?;
+        }
+        if filetime_to_u64(creation) != expected_ct {
+            return Err(t("Prozess bereits beendet", "Process already exited").to_string());
+        }
+    }
+
+    unsafe { TerminateProcess(handle, 1) }.map_err(|e| format_win32_proc_error(&e))
+}
+
+/// Collects `root_pid` and all valid descendant PIDs from `(pid, parent_pid, create_time)` nodes
+/// in post-order (deepest children first, `root_pid` last).
+///
+/// Safety guarantees:
+/// - Iterative DFS with a `visited` guard handles arbitrary cycles (`A -> B -> A`, `A -> A`).
+/// - Creation-time verification skips recycled-PID false children (`child_ct < parent_ct`
+///   whenever both timestamps are non-zero).
+pub fn collect_descendant_pids(root_pid: u32, nodes: &[(u32, u32, u64)]) -> Vec<u32> {
+    let mut create_time_by_pid: HashMap<u32, u64> = HashMap::with_capacity(nodes.len());
+    let mut children_by_parent: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+    for &(pid, parent_pid, create_time) in nodes {
+        create_time_by_pid.entry(pid).or_insert(create_time);
+        children_by_parent
+            .entry(parent_pid)
+            .or_default()
+            .push((pid, create_time));
+    }
+
+    let root_ct = create_time_by_pid.get(&root_pid).copied().unwrap_or(0);
+    let mut visited: HashSet<u32> = HashSet::with_capacity(16);
+    visited.insert(root_pid);
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(u32, u64, bool)> = vec![(root_pid, root_ct, false)];
+    while let Some((pid, parent_ct, expanded)) = stack.pop() {
+        if expanded {
+            out.push(pid);
+            continue;
+        }
+        stack.push((pid, parent_ct, true));
+        if let Some(children) = children_by_parent.get(&pid) {
+            for &(child_pid, child_ct) in children.iter().rev() {
+                let time_ok = child_ct == 0 || parent_ct == 0 || child_ct >= parent_ct;
+                if time_ok && visited.insert(child_pid) {
+                    stack.push((child_pid, child_ct, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Terminates a process tree bottom-up (deepest children first, root last), filtering out every
+/// protected PID and verifying creation FILETIMEs against `snapshot`. Returns the count killed.
+pub fn terminate_process_tree_safe(
+    root_pid: u32,
+    snapshot: &[ProcessEntry],
+) -> Result<usize, String> {
+    let by_pid: HashMap<u32, &ProcessEntry> = snapshot.iter().map(|p| (p.pid, p)).collect();
+    let root_name = by_pid.get(&root_pid).map_or("", |p| p.name.as_str());
+    if is_protected_process(root_pid, root_name) {
+        return Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string());
+    }
+
+    let nodes: Vec<(u32, u32, u64)> = snapshot
+        .iter()
+        .map(|p| (p.pid, p.parent_pid, p.create_time))
+        .collect();
+    let targets = collect_descendant_pids(root_pid, &nodes);
+
+    let mut killed = 0usize;
+    let mut last_err: Option<String> = None;
+    for pid in targets {
+        let entry = by_pid.get(&pid).copied();
+        let name = entry.map_or("", |p| p.name.as_str());
+        if is_protected_process(pid, name) {
+            continue;
+        }
+        let ct = entry.map(|p| p.create_time).filter(|&v| v != 0);
+        match terminate_process_safe(pid, name, ct) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if killed > 0 {
+        Ok(killed)
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            t(
+                "Kein beendbarer Prozess gefunden",
+                "No terminable process found",
+            )
+            .to_string()
+        }))
+    }
+}
+
+/// Queries the current safe priority class of `pid` (read-only).
+pub fn get_process_priority(pid: u32) -> Option<ProcPriority> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = OwnedHandle(handle);
+    let raw = unsafe { GetPriorityClass(handle) };
+    if raw == 0 {
+        return None;
+    }
+    ProcPriority::from_win32_class(raw)
+}
+
+/// Updates the priority class of `pid`, guarded by `is_protected_process`.
+pub fn set_process_priority_safe(
+    pid: u32,
+    name: &str,
+    prio: ProcPriority,
+) -> Result<(), String> {
+    if is_protected_process(pid, name) {
+        return Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format_win32_proc_error(&e))?;
+    let _guard = OwnedHandle(handle);
+    unsafe { SetPriorityClass(handle, prio.to_win32_class()) }
+        .map_err(|e| format_win32_proc_error(&e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +711,119 @@ mod tests {
         parse_process_buffer_into(&fake, &seen2, &mut seen3, &mut out, 1e7, 1.0);
         assert_eq!(out[0].disk_read_bps, 10000.0);
         assert_eq!(out[0].disk_write_bps, 5000.0);
+    }
+
+    #[test]
+    fn protected_process_guard_blocks_critical_os_and_self_pids() {
+        let me = std::process::id();
+        assert!(is_protected_process(0, ""));
+        assert!(is_protected_process(4, "System"));
+        assert!(is_protected_process(me, "strom-widget.exe"));
+        for critical in [
+            "csrss",
+            "CSRSS.EXE",
+            r"C:\Windows\System32\lsass.exe",
+            "wininit.exe",
+            "dwm",
+            "smss.exe",
+            "services",
+            "winlogon.exe",
+            "Registry",
+            "Memory Compression",
+            "ntoskrnl.exe",
+        ] {
+            assert!(
+                is_protected_process(9999, critical),
+                "expected '{critical}' to be protected"
+            );
+        }
+
+        // Normal user applications are not protected.
+        assert!(!is_protected_process(4120, "chrome.exe"));
+        assert!(!is_protected_process(4388, "node"));
+        assert!(!is_protected_process(5120, "code"));
+
+        // Terminate & priority APIs MUST refuse protected PIDs without touching Win32 handles.
+        for (pid, name) in [
+            (0u32, ""),
+            (4, "System"),
+            (me, "strom-widget"),
+            (500, "csrss.exe"),
+            (600, "lsass"),
+            (650, "wininit"),
+            (700, "dwm.exe"),
+        ] {
+            assert!(
+                terminate_process_safe(pid, name, None).is_err(),
+                "terminate_process_safe must refuse ({pid}, {name})"
+            );
+            assert!(
+                set_process_priority_safe(pid, name, ProcPriority::Normal).is_err(),
+                "set_process_priority_safe must refuse ({pid}, {name})"
+            );
+        }
+
+        // Process tree termination also refuses a protected root.
+        let snap = vec![ProcessEntry {
+            pid: me,
+            parent_pid: 1,
+            create_time: 100,
+            name: "strom-widget".into(),
+            title: "Strom-Widget".into(),
+            exe_path: None,
+            cpu: 0.1,
+            mem: 1024,
+            disk_bps: 0.0,
+            net_bps: None,
+        }];
+        assert!(terminate_process_tree_safe(me, &snap).is_err());
+
+        // Safe priority list never exposes REALTIME_PRIORITY_CLASS (0x100).
+        assert_eq!(ProcPriority::ALL.len(), 5);
+        for p in ProcPriority::ALL {
+            assert_ne!(p.to_win32_class().0, 0x0000_0100);
+            assert_eq!(ProcPriority::from_win32_class(p.to_win32_class().0), Some(p));
+        }
+        assert_eq!(ProcPriority::from_win32_class(0x0000_0100), None);
+    }
+
+    #[test]
+    fn collect_descendant_pids_is_cycle_safe_filters_reused_pids_and_orders_bottom_up() {
+        // 1. Multi-level tree: 100 -> (200 -> 300, 201) => deepest children first, root last.
+        let tree = vec![
+            (100, 1, 1000),
+            (200, 100, 1100),
+            (201, 100, 1200),
+            (300, 200, 1300),
+        ];
+        let order = collect_descendant_pids(100, &tree);
+        assert_eq!(order.last(), Some(&100));
+        let pos = |pid: u32| order.iter().position(|&x| x == pid).unwrap();
+        assert!(pos(300) < pos(200), "grandchild 300 must precede parent 200: {order:?}");
+        assert!(pos(200) < pos(100), "child 200 must precede root 100: {order:?}");
+        assert!(pos(201) < pos(100), "child 201 must precede root 100: {order:?}");
+        assert_eq!(order.len(), 4);
+
+        // 2. Mutual cycle A -> B -> A terminates cleanly without infinite loop.
+        let cycle = vec![(10, 20, 100), (20, 10, 100)];
+        let cyc_order = collect_descendant_pids(10, &cycle);
+        assert_eq!(cyc_order, vec![20, 10]);
+
+        // 3. Self-loop A -> A terminates cleanly.
+        let self_loop = vec![(42, 42, 100)];
+        assert_eq!(collect_descendant_pids(42, &self_loop), vec![42]);
+
+        // 4. PID-reuse timestamp filter: child created BEFORE parent (ct 500 < 900) is skipped!
+        let reused = vec![
+            (100, 1, 900),
+            (200, 100, 500),  // older than parent -> recycled PID, MUST be skipped
+            (201, 100, 950),  // newer than parent -> real child, included
+            (202, 100, 0),    // unknown timestamp (0) -> allowed
+        ];
+        let filtered = collect_descendant_pids(100, &reused);
+        assert!(!filtered.contains(&200), "reused PID 200 must be skipped: {filtered:?}");
+        assert!(filtered.contains(&201));
+        assert!(filtered.contains(&202));
+        assert_eq!(filtered.last(), Some(&100));
     }
 }

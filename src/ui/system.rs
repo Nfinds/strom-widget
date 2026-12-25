@@ -4,10 +4,12 @@
 
 use crate::format::{fmt_bytes, fmt_dec, fmt_rate};
 use crate::i18n::t;
-use crate::sensors::ListeningPortEntry;
+use crate::procs::{self, ProcPriority, ProcessEntry};
+use crate::sensors::{ListeningPortEntry, RamGroup};
 use crate::theme::{
-    card, draw_close_icon, draw_diag_arrow_icon, draw_shield_icon, draw_status_badge, pct_color,
-    skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
+    card, draw_chevron_icon, draw_close_icon, draw_diag_arrow_icon, draw_shield_icon,
+    draw_status_badge, pct_color, skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_MD,
+    TYPE_SM, TYPE_XS,
 };
 use crate::ui::bars::segmented;
 use crate::ui::{draw_meter_bar, two_columns};
@@ -16,6 +18,7 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
     Sense, Stroke, Vec2,
 };
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// Only `http://` and `https://` URLs without whitespace or control characters may be passed to
@@ -549,10 +552,36 @@ impl StromWidgetApp {
 
         let mut copied_msg: Option<String> = None;
         let mut ask_ram_clicked = false;
-        let mut next_proc_sort = self.proc_sort;
+        let mut proc_action = ProcUiAction::None;
+
+        // Clear expired 4 s End-Tree confirmation and 3 s action feedback toast.
+        if let Some((_, until)) = self.confirm_kill_tree {
+            if Instant::now() >= until {
+                self.confirm_kill_tree = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+        if let Some((_, _, at)) = self.proc_action_feedback {
+            if at.elapsed() >= Duration::from_secs(3) {
+                self.proc_action_feedback = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+
+        let mut proc_state = ProcPanelState {
+            proc_sort: &mut self.proc_sort,
+            proc_grouped: &mut self.proc_grouped,
+            selected_proc_key: &mut self.selected_proc_key,
+            confirm_kill_tree: &mut self.confirm_kill_tree,
+            proc_action_feedback: &mut self.proc_action_feedback,
+            selected_proc_priority: &mut self.selected_proc_priority,
+            demo_data: self.demo_data,
+        };
 
         if wide {
-            // Cockpit 2-column System workspace: Left = Web UIs & Ports (57%), Right = Biggest Processes (43%)
+            // Cockpit 2-column System workspace: Left = Web UIs & Ports (57%), Right = Processes (43%)
             two_columns(ui, 0.57, 12.0, |left, right| {
                 render_port_list(
                     left,
@@ -564,11 +593,15 @@ impl StromWidgetApp {
                 );
                 render_processes_card(
                     right,
+                    ctx,
                     pal,
                     &self.sys_view.top,
+                    &self.sys_view.processes,
+                    &self.sys_view.all_ports,
                     &query,
-                    &mut next_proc_sort,
+                    &mut proc_state,
                     true,
+                    &mut proc_action,
                 );
                 right.add_space(8.0);
                 if render_ask_ram_button(right, pal) {
@@ -588,11 +621,15 @@ impl StromWidgetApp {
             ui.add_space(10.0);
             render_processes_card(
                 ui,
+                ctx,
                 pal,
                 &self.sys_view.top,
+                &self.sys_view.processes,
+                &self.sys_view.all_ports,
                 &query,
-                &mut next_proc_sort,
+                &mut proc_state,
                 false,
+                &mut proc_action,
             );
             ui.add_space(8.0);
             if render_ask_ram_button(ui, pal) {
@@ -600,7 +637,21 @@ impl StromWidgetApp {
             }
         }
 
-        self.proc_sort = next_proc_sort;
+        match proc_action {
+            ProcUiAction::None => {}
+            ProcUiAction::FilterPorts(filter_text) => {
+                self.sys_port_filter = PortFilter::All;
+                self.sys_filter = filter_text;
+            }
+            ProcUiAction::RefreshProcesses => {
+                {
+                    let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.wake_now = true;
+                }
+                self.sensor_wake.notify_one();
+            }
+        }
+
         if let Some(msg) = copied_msg {
             self.copy_feedback = Some((msg, Instant::now()));
         }
@@ -851,104 +902,398 @@ fn render_port_list(
     }
 }
 
-/// Renders the "Biggest Processes" card with `RAM | CPU | Name` switch and harmonized category-colored bars.
-fn render_processes_card(
+enum ProcUiAction {
+    None,
+    FilterPorts(String),
+    RefreshProcesses,
+}
+
+struct ProcPanelState<'a> {
+    proc_sort: &'a mut ProcSort,
+    proc_grouped: &'a mut bool,
+    selected_proc_key: &'a mut Option<(bool, String, u32)>,
+    confirm_kill_tree: &'a mut Option<(u32, Instant)>,
+    proc_action_feedback: &'a mut Option<(String, bool, Instant)>,
+    selected_proc_priority: &'a mut Option<(u32, ProcPriority)>,
+    demo_data: bool,
+}
+
+struct ProcRowModel {
+    is_grouped: bool,
+    name: String,
+    title: String,
+    count: usize,
+    pid: u32,
+    pids: Vec<u32>,
+    create_time: Option<u64>,
+    exe_path: Option<String>,
+    cpu: f64,
+    mem: u64,
+    disk_bps: f64,
+    net_bps: Option<f64>,
+    has_ports: bool,
+}
+
+/// Left-aligned compact segmented switch drawn inside `row`; returns clicked index and total width.
+fn segmented_left(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
-    top: &[crate::sensors::RamGroup],
+    row: Rect,
+    id: &str,
+    items: &[&str],
+    selected: usize,
+) -> (Option<usize>, f32) {
+    let galleys: Vec<_> = items
+        .iter()
+        .map(|l| {
+            ui.painter()
+                .layout_no_wrap(l.to_string(), FontId::proportional(TYPE_XS), Color32::PLACEHOLDER)
+        })
+        .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 12.0).collect();
+    let h = 22.0;
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let outer = Rect::from_min_size(
+        Pos2::new(row.left(), row.center().y - h * 0.5),
+        Vec2::new(total, h),
+    );
+    ui.painter().rect(
+        outer,
+        Rounding::same(7.0),
+        pal.input_ground,
+        Stroke::new(1.0_f32, pal.rule),
+    );
+    let mut x = outer.left() + 2.0;
+    let mut clicked = None;
+    for (i, (g, bw)) in galleys.into_iter().zip(widths).enumerate() {
+        let r = Rect::from_min_size(Pos2::new(x, outer.top() + 2.0), Vec2::new(bw, h - 4.0));
+        let resp = ui
+            .interact(r, egui::Id::new((id, i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if i == selected {
+            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        }
+        let gs = g.size();
+        ui.painter().galley(
+            r.center() - gs * 0.5,
+            g,
+            if i == selected || resp.hovered() {
+                pal.ink
+            } else {
+                pal.ink_muted
+            },
+        );
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        x += bw;
+    }
+    (clicked, total)
+}
+
+fn fmt_disk_col(bps: f64) -> String {
+    if bps >= 1024.0 {
+        fmt_rate(bps)
+    } else {
+        "\u{2013}".to_string()
+    }
+}
+
+/// Renders the actionable Processes card with `[Grouped | PID]` toggle, `[RAM | CPU | Disk | Name]`
+/// sort control, adaptive columns across all 4 layouts, and an expandable inline action drawer.
+#[allow(clippy::too_many_arguments)]
+fn render_processes_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    pal: &ThemePalette,
+    top: &[RamGroup],
+    processes: &[ProcessEntry],
+    all_ports: &[ListeningPortEntry],
     query: &str,
-    proc_sort: &mut ProcSort,
+    state: &mut ProcPanelState<'_>,
     compact: bool,
+    action_out: &mut ProcUiAction,
 ) {
     card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
-        let (proc_hdr, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let avail_w = ui.available_width();
+
+        // Line 1: Title + right-aligned [Grouped | PID] toggle
+        let (hdr1, _) = ui.allocate_exact_size(Vec2::new(avail_w, 24.0), Sense::hover());
         ui.painter().text(
-            Pos2::new(proc_hdr.left(), proc_hdr.center().y),
+            Pos2::new(hdr1.left(), hdr1.center().y),
             egui::Align2::LEFT_CENTER,
-            t("Gr\u{00f6}\u{00df}te Prozesse", "Biggest processes"),
+            t("Prozesse", "Processes"),
             FontId::proportional(TYPE_MD),
             pal.ink,
         );
-        let sort_modes = [ProcSort::Ram, ProcSort::Cpu, ProcSort::Disk, ProcSort::Name];
-        let sel_sort = sort_modes
-            .iter()
-            .position(|s| *s == *proc_sort)
-            .unwrap_or(0);
+        let view_idx = if *state.proc_grouped { 0 } else { 1 };
         if let Some(i) = segmented(
             ui,
             pal,
-            proc_hdr,
+            hdr1,
+            "proc_view_mode",
+            &[t("Gruppiert", "Grouped"), "PID"],
+            view_idx,
+        ) {
+            let next_grouped = i == 0;
+            if *state.proc_grouped != next_grouped {
+                *state.proc_grouped = next_grouped;
+                *state.selected_proc_key = None;
+                *state.confirm_kill_tree = None;
+            }
+        }
+
+        ui.add_space(5.0);
+
+        let has_etw = processes.iter().any(|p| p.net_bps.is_some())
+            || top.iter().any(|g| g.net_bps.is_some());
+        let show_net_col = !compact && has_etw && avail_w >= 412.0;
+
+        // Shared column geometry aligned identically between headers and rows.
+        let chev_w: f32 = 18.0;
+        let net_w: f32 = if show_net_col { 52.0 } else { 0.0 };
+        let disk_w: f32 = 54.0;
+        let ram_w: f32 = 52.0;
+        let cpu_w: f32 = 40.0;
+        let compact_sec_w: f32 = 44.0;
+        let compact_pri_w: f32 = 58.0;
+
+        // Line 2: Sort segmented control [RAM | CPU | Disk | Name] + aligned column headers (vertical)
+        let (hdr2, _) = ui.allocate_exact_size(Vec2::new(avail_w, 22.0), Sense::hover());
+        let sort_modes = [ProcSort::Ram, ProcSort::Cpu, ProcSort::Disk, ProcSort::Name];
+        let sel_sort = sort_modes
+            .iter()
+            .position(|s| *s == *state.proc_sort)
+            .unwrap_or(0);
+        let (clicked_sort, sort_w) = segmented_left(
+            ui,
+            pal,
+            hdr2,
             "proc_sort",
             &["RAM", "CPU", "Disk", t("Name", "Name")],
             sel_sort,
-        ) {
-            *proc_sort = sort_modes[i];
+        );
+        if let Some(i) = clicked_sort {
+            *state.proc_sort = sort_modes[i];
         }
-        ui.add_space(7.0);
 
-        let mut proc_indices: Vec<usize> = top
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| matches_query(query, &[&g.title, &g.n]))
-            .map(|(i, _)| i)
-            .collect();
-        match *proc_sort {
+        let draw_col_headers = |painter: &egui::Painter, rect: Rect| {
+            let cy = rect.center().y;
+            let font = FontId::proportional(TYPE_XS);
+            if compact {
+                let (pri_lbl, sec_lbl) = match *state.proc_sort {
+                    ProcSort::Disk => ("Disk", "CPU"),
+                    ProcSort::Cpu => ("CPU", "RAM"),
+                    _ => ("RAM", "CPU"),
+                };
+                let sec_right = rect.right() - chev_w - 2.0;
+                let pri_right = sec_right - compact_sec_w - 4.0;
+                painter.text(
+                    Pos2::new(pri_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    pri_lbl,
+                    font.clone(),
+                    pal.ink_muted,
+                );
+                painter.text(
+                    Pos2::new(sec_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    sec_lbl,
+                    font,
+                    pal.ink_muted,
+                );
+            } else {
+                let net_right = rect.right() - chev_w - 2.0;
+                let disk_right = net_right - net_w;
+                let ram_right = disk_right - disk_w - 4.0;
+                let cpu_right = ram_right - ram_w - 4.0;
+                if show_net_col {
+                    painter.text(
+                        Pos2::new(net_right, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        t("Netz", "Net"),
+                        font.clone(),
+                        pal.ink_muted,
+                    );
+                }
+                painter.text(
+                    Pos2::new(disk_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    "Disk",
+                    font.clone(),
+                    pal.ink_muted,
+                );
+                painter.text(
+                    Pos2::new(ram_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    "RAM",
+                    font.clone(),
+                    pal.ink_muted,
+                );
+                painter.text(
+                    Pos2::new(cpu_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    "CPU",
+                    font,
+                    pal.ink_muted,
+                );
+            }
+        };
+
+        let vertical_cols_w = chev_w + 2.0 + net_w + disk_w + 4.0 + ram_w + 4.0 + cpu_w + 8.0;
+        if !compact && sort_w + vertical_cols_w <= avail_w {
+            draw_col_headers(ui.painter(), hdr2);
+        } else {
+            ui.add_space(3.0);
+            let (sub_hdr, _) = ui.allocate_exact_size(Vec2::new(avail_w, 14.0), Sense::hover());
+            draw_col_headers(ui.painter(), sub_hdr);
+        }
+
+        // Inline 3 s feedback toast for process actions (terminate, priority, copy, location)
+        if let Some((ref msg, is_err, _)) = *state.proc_action_feedback {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(msg)
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(if is_err { pal.danger } else { pal.ok }),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(5.0);
+
+        // Build filtered + sorted unified row models for Grouped vs Flat PID mode.
+        let mut rows: Vec<ProcRowModel> = if *state.proc_grouped {
+            top.iter()
+                .filter_map(|g| {
+                    let rep_entry = processes
+                        .iter()
+                        .find(|p| p.pid == g.rep_pid && g.rep_pid != 0)
+                        .or_else(|| processes.iter().find(|p| p.name.eq_ignore_ascii_case(&g.n)));
+                    let exe_path = rep_entry.and_then(|p| p.exe_path.clone());
+                    let create_time = rep_entry.map(|p| p.create_time).filter(|&v| v != 0);
+                    let rep_pid = if g.rep_pid != 0 {
+                        g.rep_pid
+                    } else {
+                        rep_entry.map_or(0, |p| p.pid)
+                    };
+                    let rep_pid_s = rep_pid.to_string();
+                    let exe_s = exe_path.as_deref().unwrap_or("");
+                    let pid_match = !query.is_empty()
+                        && g.pids.iter().any(|p| p.to_string().contains(query));
+                    if !pid_match && !matches_query(query, &[&g.title, &g.n, &rep_pid_s, exe_s]) {
+                        return None;
+                    }
+                    let has_ports = all_ports.iter().any(|port| {
+                        (rep_pid != 0 && port.pid == rep_pid)
+                            || g.pids.contains(&port.pid)
+                            || port.name.eq_ignore_ascii_case(&g.n)
+                    });
+                    Some(ProcRowModel {
+                        is_grouped: true,
+                        name: g.n.clone(),
+                        title: g.title.clone(),
+                        count: g.count.max(1),
+                        pid: rep_pid,
+                        pids: if g.pids.is_empty() && rep_pid != 0 {
+                            vec![rep_pid]
+                        } else {
+                            g.pids.clone()
+                        },
+                        create_time,
+                        exe_path,
+                        cpu: g.cpu,
+                        mem: g.mem,
+                        disk_bps: g.disk_bps,
+                        net_bps: g.net_bps,
+                        has_ports,
+                    })
+                })
+                .collect()
+        } else {
+            processes
+                .iter()
+                .filter_map(|p| {
+                    let pid_s = p.pid.to_string();
+                    let exe_s = p.exe_path.as_deref().unwrap_or("");
+                    if !matches_query(query, &[&p.title, &p.name, &pid_s, exe_s]) {
+                        return None;
+                    }
+                    let has_ports = all_ports.iter().any(|port| port.pid == p.pid);
+                    Some(ProcRowModel {
+                        is_grouped: false,
+                        name: p.name.clone(),
+                        title: p.title.clone(),
+                        count: 1,
+                        pid: p.pid,
+                        pids: vec![p.pid],
+                        create_time: (p.create_time != 0).then_some(p.create_time),
+                        exe_path: p.exe_path.clone(),
+                        cpu: p.cpu,
+                        mem: p.mem,
+                        disk_bps: p.disk_bps,
+                        net_bps: p.net_bps,
+                        has_ports,
+                    })
+                })
+                .collect()
+        };
+
+        match *state.proc_sort {
             ProcSort::Ram => {
-                proc_indices.sort_by(|&a, &b| top[b].mem.cmp(&top[a].mem));
+                rows.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.pid.cmp(&b.pid)));
             }
             ProcSort::Cpu => {
-                proc_indices.sort_by(|&a, &b| {
-                    top[b]
-                        .cpu
-                        .partial_cmp(&top[a].cpu)
+                rows.sort_by(|a, b| {
+                    b.cpu
+                        .partial_cmp(&a.cpu)
                         .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.mem.cmp(&a.mem))
                 });
             }
             ProcSort::Disk => {
-                proc_indices.sort_by(|&a, &b| {
-                    top[b]
-                        .disk_bps
-                        .partial_cmp(&top[a].disk_bps)
+                rows.sort_by(|a, b| {
+                    b.disk_bps
+                        .partial_cmp(&a.disk_bps)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| top[b].mem.cmp(&top[a].mem))
+                        .then_with(|| b.mem.cmp(&a.mem))
                 });
             }
             ProcSort::Name => {
-                proc_indices.sort_by(|&a, &b| {
-                    top[a]
-                        .title
+                rows.sort_by(|a, b| {
+                    a.title
                         .to_ascii_lowercase()
-                        .cmp(&top[b].title.to_ascii_lowercase())
+                        .cmp(&b.title.to_ascii_lowercase())
+                        .then_with(|| a.pid.cmp(&b.pid))
                 });
             }
         }
 
-        if proc_indices.is_empty() {
+        if rows.is_empty() {
+            let msg = if query.is_empty() {
+                t("Keine Prozesse verf\u{00fc}gbar.", "No processes available.")
+            } else {
+                t("Keine passenden Prozesse.", "No matching processes.")
+            };
             ui.label(
-                RichText::new(t("Keine passenden Prozesse.", "No matching processes."))
+                RichText::new(msg)
                     .font(FontId::proportional(TYPE_SM))
                     .color(pal.ink_muted),
             );
             return;
         }
 
-        let max_mem = proc_indices
+        let max_mem = rows.iter().map(|r| r.mem).max().unwrap_or(1).max(1) as f32;
+        let max_cpu = rows
             .iter()
-            .map(|&i| top[i].mem)
-            .max()
-            .unwrap_or(1)
-            .max(1) as f32;
-        let max_cpu = proc_indices
-            .iter()
-            .map(|&i| top[i].cpu)
+            .map(|r| r.cpu)
             .fold(1.0_f64, f64::max) as f32;
-        let max_disk = proc_indices
+        let max_disk = rows
             .iter()
-            .map(|&i| top[i].disk_bps)
+            .map(|r| r.disk_bps)
             .fold(1024.0_f64, f64::max) as f32;
-
-        // Harmonized Nativ+ category bar palette (`cat_cpu`, `cat_gpu`, `cat_rest`, `cat_mon`, `cat_psu`)
         let cat_palette = [
             pal.cat_cpu,
             pal.cat_gpu,
@@ -957,74 +1302,614 @@ fn render_processes_card(
             pal.cat_psu,
         ];
 
-        let name_w: f32 = if compact { 96.0 } else { 134.0 };
-        let cpu_w: f32 = 42.0;
-        let mem_w: f32 = if *proc_sort == ProcSort::Disk { 64.0 } else { 56.0 };
-        for (rank, idx) in proc_indices.into_iter().enumerate() {
-            if rank > 0 {
-                ui.add_space(4.0);
-            }
-            let g = &top[idx];
-            let (row, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
-            let cy = row.center().y;
-            let label = if g.count > 1 {
-                format!("{} ({})", g.title, g.count)
-            } else {
-                g.title.clone()
-            };
-            ui.painter()
-                .with_clip_rect(Rect::from_min_size(
-                    row.min,
-                    Vec2::new((name_w - 6.0).max(40.0), row.height()),
-                ))
-                .text(
-                    Pos2::new(row.left(), cy),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(TYPE_SM),
-                    pal.ink,
-                );
+        let max_list_h = if compact { 250.0 } else { 320.0 };
+        egui::ScrollArea::vertical()
+            .id_salt("sys_proc_list")
+            .max_height(max_list_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (rank, r) in rows.iter().enumerate() {
+                    if rank > 0 {
+                        ui.add_space(3.0);
+                    }
+                    let row_key = (r.is_grouped, r.name.clone(), r.pid);
+                    let is_open = state.selected_proc_key.as_ref() == Some(&row_key);
+                    let row_w = ui.available_width();
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                    let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
 
-            let bar_left = row.left() + name_w;
-            let bar_right = (row.right() - cpu_w - mem_w - 10.0).max(bar_left + 16.0);
-            let bar_rect = Rect::from_min_max(
-                Pos2::new(bar_left, cy - 3.0),
-                Pos2::new(bar_right, cy + 3.0),
-            );
-            let share = match *proc_sort {
-                ProcSort::Cpu => ((g.cpu as f32) / max_cpu).clamp(0.0, 1.0),
-                ProcSort::Disk => ((g.disk_bps as f32) / max_disk).clamp(0.0, 1.0),
-                _ => ((g.mem as f32) / max_mem).clamp(0.0, 1.0),
-            };
-            let bar_col = if *proc_sort == ProcSort::Disk {
-                pal.cat_disk
-            } else {
-                cat_palette[rank % cat_palette.len()]
-            };
-            draw_meter_bar(ui.painter(), bar_rect, share, bar_col, pal.input_ground);
+                    if is_open || row_resp.hovered() {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            Rounding::same(5.0),
+                            if is_open {
+                                pal.input_ground
+                            } else {
+                                pal.hover
+                            },
+                        );
+                    }
 
-            let primary_txt = if *proc_sort == ProcSort::Disk {
-                fmt_rate(g.disk_bps)
-            } else {
-                fmt_bytes(g.mem)
-            };
-            ui.painter().text(
-                Pos2::new(row.right() - cpu_w - 4.0, cy),
-                egui::Align2::RIGHT_CENTER,
-                primary_txt,
-                FontId::monospace(TYPE_SM),
-                pal.ink,
-            );
-            ui.painter().text(
-                Pos2::new(row.right(), cy),
-                egui::Align2::RIGHT_CENTER,
-                format!("{} %", fmt_dec(g.cpu, 1)),
-                FontId::monospace(TYPE_XS),
-                pal.ink_muted,
-            );
-        }
+                    let cy = row_rect.center().y - 1.0;
+                    let chev_center = Pos2::new(row_rect.right() - 9.0, cy);
+                    draw_chevron_icon(
+                        ui.painter(),
+                        chev_center,
+                        is_open,
+                        if is_open || row_resp.hovered() {
+                            pal.ink
+                        } else {
+                            pal.ink_muted
+                        },
+                    );
+
+                    let name_right = if compact {
+                        let sec_right = row_rect.right() - chev_w - 2.0;
+                        let pri_right = sec_right - compact_sec_w - 4.0;
+                        let (pri_txt, sec_txt) = match *state.proc_sort {
+                            ProcSort::Disk => (
+                                fmt_disk_col(r.disk_bps),
+                                format!("{}%", fmt_dec(r.cpu, 1)),
+                            ),
+                            ProcSort::Cpu => (
+                                format!("{}%", fmt_dec(r.cpu, 1)),
+                                fmt_bytes(r.mem),
+                            ),
+                            _ => (fmt_bytes(r.mem), format!("{}%", fmt_dec(r.cpu, 1))),
+                        };
+                        ui.painter().text(
+                            Pos2::new(pri_right, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            pri_txt,
+                            FontId::monospace(TYPE_XS),
+                            pal.ink,
+                        );
+                        ui.painter().text(
+                            Pos2::new(sec_right, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            sec_txt,
+                            FontId::monospace(TYPE_XS),
+                            pal.ink_muted,
+                        );
+                        (pri_right - compact_pri_w - 4.0).max(row_rect.left() + 60.0)
+                    } else {
+                        let net_right = row_rect.right() - chev_w - 2.0;
+                        let disk_right = net_right - net_w;
+                        let ram_right = disk_right - disk_w - 4.0;
+                        let cpu_right = ram_right - ram_w - 4.0;
+                        if show_net_col {
+                            let net_txt = r
+                                .net_bps
+                                .map(fmt_disk_col)
+                                .unwrap_or_else(|| "\u{2013}".to_string());
+                            ui.painter().text(
+                                Pos2::new(net_right, cy),
+                                egui::Align2::RIGHT_CENTER,
+                                net_txt,
+                                FontId::monospace(TYPE_XS),
+                                pal.ink_muted,
+                            );
+                        }
+                        ui.painter().text(
+                            Pos2::new(disk_right, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            fmt_disk_col(r.disk_bps),
+                            FontId::monospace(TYPE_XS),
+                            if *state.proc_sort == ProcSort::Disk {
+                                pal.ink
+                            } else {
+                                pal.ink_muted
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(ram_right, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            fmt_bytes(r.mem),
+                            FontId::monospace(TYPE_XS),
+                            if *state.proc_sort == ProcSort::Ram || *state.proc_sort == ProcSort::Name
+                            {
+                                pal.ink
+                            } else {
+                                pal.ink_muted
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(cpu_right, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{}%", fmt_dec(r.cpu, 1)),
+                            FontId::monospace(TYPE_XS),
+                            if *state.proc_sort == ProcSort::Cpu {
+                                pal.ink
+                            } else {
+                                pal.ink_muted
+                            },
+                        );
+                        (cpu_right - cpu_w - 6.0).max(row_rect.left() + 60.0)
+                    };
+
+                    let name_label = if r.is_grouped {
+                        if r.count > 1 {
+                            format!("{} ({})", r.title, r.count)
+                        } else {
+                            r.title.clone()
+                        }
+                    } else {
+                        format!("{}  #{}", r.title, r.pid)
+                    };
+                    let name_clip = Rect::from_min_max(
+                        Pos2::new(row_rect.left() + 4.0, row_rect.top()),
+                        Pos2::new(name_right, row_rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(name_clip).text(
+                        Pos2::new(row_rect.left() + 5.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        name_label,
+                        FontId::proportional(TYPE_SM),
+                        pal.ink,
+                    );
+
+                    // Subtle 2 px meter line along the bottom of the row
+                    let share = match *state.proc_sort {
+                        ProcSort::Cpu => ((r.cpu as f32) / max_cpu).clamp(0.0, 1.0),
+                        ProcSort::Disk => ((r.disk_bps as f32) / max_disk).clamp(0.0, 1.0),
+                        _ => ((r.mem as f32) / max_mem).clamp(0.0, 1.0),
+                    };
+                    let bar_col = if *state.proc_sort == ProcSort::Disk {
+                        pal.cat_disk
+                    } else {
+                        cat_palette[rank % cat_palette.len()]
+                    };
+                    let bar_rect = Rect::from_min_max(
+                        Pos2::new(row_rect.left() + 5.0, row_rect.bottom() - 2.5),
+                        Pos2::new((row_rect.right() - 5.0).max(row_rect.left() + 12.0), row_rect.bottom() - 0.5),
+                    );
+                    draw_meter_bar(ui.painter(), bar_rect, share, bar_col, pal.rule);
+
+                    if row_resp.clicked() {
+                        if is_open {
+                            *state.selected_proc_key = None;
+                            *state.confirm_kill_tree = None;
+                        } else {
+                            *state.selected_proc_key = Some(row_key);
+                            *state.confirm_kill_tree = None;
+                            if state.demo_data {
+                                *state.selected_proc_priority =
+                                    Some((r.pid, ProcPriority::Normal));
+                            } else if r.pid > 4 {
+                                if let Some(prio) = procs::get_process_priority(r.pid) {
+                                    *state.selected_proc_priority = Some((r.pid, prio));
+                                } else {
+                                    *state.selected_proc_priority = None;
+                                }
+                            } else {
+                                *state.selected_proc_priority = None;
+                            }
+                        }
+                    }
+
+                    // Expandable inline action drawer directly below the selected row
+                    if is_open {
+                        ui.add_space(3.0);
+                        render_proc_action_drawer(
+                            ui,
+                            ctx,
+                            pal,
+                            r,
+                            processes,
+                            state,
+                            action_out,
+                        );
+                        ui.add_space(3.0);
+                    }
+                }
+            });
     });
+}
+
+fn render_proc_action_drawer(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    pal: &ThemePalette,
+    row: &ProcRowModel,
+    snapshot: &[ProcessEntry],
+    state: &mut ProcPanelState<'_>,
+    action_out: &mut ProcUiAction,
+) {
+    let protected = procs::is_protected_process(row.pid, &row.name);
+    let prot_tip = t("Systemprozess gesch\u{00fc}tzt", "System process is protected");
+
+    egui::Frame::none()
+        .fill(pal.input_ground)
+        .stroke(Stroke::new(1.0_f32, pal.rule))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(120.0));
+
+            // Meta line: PID, CPU %, RAM, Disk, optional Net
+            let mut meta = format!(
+                "PID {} \u{00b7} CPU {}% \u{00b7} RAM {} \u{00b7} Disk {}",
+                row.pid,
+                fmt_dec(row.cpu, 1),
+                fmt_bytes(row.mem),
+                fmt_rate(row.disk_bps),
+            );
+            if let Some(net) = row.net_bps {
+                meta.push_str(&format!(
+                    " \u{00b7} {} {}",
+                    t("Netz", "Net"),
+                    fmt_rate(net)
+                ));
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(meta)
+                        .font(FontId::monospace(TYPE_XS))
+                        .color(pal.ink),
+                )
+                .wrap(),
+            );
+
+            // Truncated exe_path with full path tooltip on hover
+            if let Some(ref path) = row.exe_path {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path)
+                            .font(FontId::monospace(TYPE_XS))
+                            .color(pal.ink_muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
+            }
+
+            ui.add_space(6.0);
+
+            // Wrapped action bar (zero horizontal overflow across all 4 layouts)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+
+                // 1. End Task (disabled if protected; coral-red hover)
+                let end_lbl = t("Beenden", "End Task");
+                let end_resp = ui
+                    .add_enabled_ui(!protected, |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(end_lbl)
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(if protected { pal.ink_muted } else { pal.danger }),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if protected { pal.rule } else { pal.danger.gamma_multiply(0.55) },
+                        ))
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(0.0, 22.0));
+                        let resp = ui.add(btn);
+                        if resp.hovered() && !protected {
+                            ui.painter().rect(
+                                resp.rect,
+                                Rounding::same(5.0),
+                                pal.danger_solid,
+                                Stroke::new(1.0_f32, pal.danger_solid),
+                            );
+                            ui.painter().text(
+                                resp.rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                end_lbl,
+                                FontId::proportional(TYPE_XS),
+                                pal.danger_ink,
+                            );
+                        }
+                        resp
+                    })
+                    .inner;
+                let end_resp = if protected {
+                    end_resp.on_disabled_hover_text(prot_tip)
+                } else {
+                    end_resp.on_hover_cursor(CursorIcon::PointingHand)
+                };
+                if end_resp.clicked() && !protected {
+                    *state.confirm_kill_tree = None;
+                    match procs::terminate_process_safe(row.pid, &row.name, row.create_time) {
+                        Ok(()) => {
+                            *state.selected_proc_key = None;
+                            *state.proc_action_feedback = Some((
+                                tr!(
+                                    "Prozess {} (PID {}) beendet",
+                                    "Ended {} (PID {})",
+                                    row.title,
+                                    row.pid
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
+                            *action_out = ProcUiAction::RefreshProcesses;
+                        }
+                        Err(e) => {
+                            *state.proc_action_feedback = Some((e, true, Instant::now()));
+                        }
+                    }
+                }
+
+                // 2. End Tree (2-click 4 s armed confirmation turning danger_solid / danger_ink)
+                let armed = state
+                    .confirm_kill_tree
+                    .is_some_and(|(p, until)| p == row.pid && Instant::now() < until);
+                let tree_lbl = if armed {
+                    t(
+                        "Best\u{00e4}tigen: Baum beenden",
+                        "Confirm: End Tree",
+                    )
+                } else {
+                    t("Baum beenden", "End Tree")
+                };
+                let tree_resp = ui
+                    .add_enabled_ui(!protected, |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(tree_lbl)
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(if armed {
+                                    pal.danger_ink
+                                } else if protected {
+                                    pal.ink_muted
+                                } else {
+                                    pal.ink
+                                }),
+                        )
+                        .fill(if armed { pal.danger_solid } else { pal.card })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if armed { pal.danger_solid } else { pal.rule_strong },
+                        ))
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(0.0, 22.0));
+                        ui.add(btn)
+                    })
+                    .inner;
+                let tree_resp = if protected {
+                    tree_resp.on_disabled_hover_text(prot_tip)
+                } else {
+                    tree_resp.on_hover_cursor(CursorIcon::PointingHand)
+                };
+                if tree_resp.clicked() && !protected {
+                    if !armed {
+                        *state.confirm_kill_tree =
+                            Some((row.pid, Instant::now() + Duration::from_secs(4)));
+                    } else {
+                        *state.confirm_kill_tree = None;
+                        let res = execute_end_tree(row, snapshot);
+                        match res {
+                            Ok(killed) => {
+                                *state.selected_proc_key = None;
+                                *state.proc_action_feedback = Some((
+                                    tr!(
+                                        "{} Prozess(e) beendet",
+                                        "Ended {} process(es)",
+                                        killed
+                                    ),
+                                    false,
+                                    Instant::now(),
+                                ));
+                                *action_out = ProcUiAction::RefreshProcesses;
+                            }
+                            Err(e) => {
+                                *state.proc_action_feedback = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
+
+                // 3. Priority ComboBox (Idle / BelowNormal / Normal / AboveNormal / High — NO Realtime)
+                let cur_prio = state
+                    .selected_proc_priority
+                    .filter(|(p, _)| *p == row.pid)
+                    .map(|(_, prio)| prio);
+                let prio_text = cur_prio
+                    .map(ProcPriority::label)
+                    .unwrap_or_else(|| t("Priorit\u{00e4}t", "Priority"));
+                let mut picked_prio: Option<ProcPriority> = None;
+                let prio_resp = ui
+                    .add_enabled_ui(!protected, |ui| {
+                        egui::ComboBox::from_id_salt(("proc_prio", row.pid))
+                            .width(96.0)
+                            .selected_text(
+                                RichText::new(prio_text).font(FontId::proportional(TYPE_XS)),
+                            )
+                            .show_ui(ui, |ui| {
+                                for p in ProcPriority::ALL {
+                                    let is_cur = cur_prio == Some(p);
+                                    if ui.selectable_label(is_cur, p.label()).clicked() {
+                                        picked_prio = Some(p);
+                                    }
+                                }
+                            })
+                            .response
+                    })
+                    .inner;
+                if protected {
+                    let _ = prio_resp.on_disabled_hover_text(prot_tip);
+                }
+                if let Some(new_prio) = picked_prio {
+                    match procs::set_process_priority_safe(row.pid, &row.name, new_prio) {
+                        Ok(()) => {
+                            *state.selected_proc_priority = Some((row.pid, new_prio));
+                            *state.proc_action_feedback = Some((
+                                tr!(
+                                    "Priorit\u{00e4}t gesetzt: {}",
+                                    "Priority set: {}",
+                                    new_prio.label()
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => {
+                            *state.proc_action_feedback = Some((e, true, Instant::now()));
+                        }
+                    }
+                }
+
+                // 4. Open File Location (unelevated Explorer /select)
+                let has_path = row.exe_path.is_some();
+                let loc_btn = ui
+                    .add_enabled(
+                        has_path,
+                        egui::Button::new(
+                            RichText::new(t("Ordner", "Location"))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(if has_path { pal.ink } else { pal.ink_muted }),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if loc_btn.clicked() {
+                    if let Some(ref path) = row.exe_path {
+                        if crate::elevation::open_file_location_unelevated(path) {
+                            *state.proc_action_feedback = Some((
+                                t("Ordner ge\u{00f6}ffnet", "Opened location").to_string(),
+                                false,
+                                Instant::now(),
+                            ));
+                        } else {
+                            *state.proc_action_feedback = Some((
+                                t(
+                                    "Ordner konnte nicht ge\u{00f6}ffnet werden",
+                                    "Could not open file location",
+                                )
+                                .to_string(),
+                                true,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+
+                // 5. Copy PID & Copy path
+                let pid_btn = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(t("PID", "Copy PID"))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if pid_btn.clicked() {
+                    let pid_s = row.pid.to_string();
+                    ctx.copy_text(pid_s.clone());
+                    *state.proc_action_feedback = Some((
+                        tr!("PID kopiert: {}", "Copied PID: {}", pid_s),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+
+                let path_btn = ui
+                    .add_enabled(
+                        has_path,
+                        egui::Button::new(
+                            RichText::new(t("Pfad", "Copy path"))
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(if has_path { pal.ink } else { pal.ink_muted }),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if path_btn.clicked() {
+                    if let Some(ref path) = row.exe_path {
+                        ctx.copy_text(path.clone());
+                        *state.proc_action_feedback = Some((
+                            t("Pfad kopiert", "Copied path").to_string(),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+
+                // 6. Ports jump button (visible only when PID/group owns >= 1 listening port)
+                if row.has_ports {
+                    let ports_btn = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t("Ports", "Ports"))
+                                    .font(FontId::proportional(TYPE_XS))
+                                    .color(pal.action),
+                            )
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0_f32, pal.action.gamma_multiply(0.5)))
+                            .rounding(Rounding::same(5.0))
+                            .min_size(Vec2::new(0.0, 22.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if ports_btn.clicked() {
+                        let filter_text = if row.is_grouped {
+                            row.name.clone()
+                        } else {
+                            row.pid.to_string()
+                        };
+                        *action_out = ProcUiAction::FilterPorts(filter_text);
+                    }
+                }
+            });
+        });
+}
+
+fn execute_end_tree(row: &ProcRowModel, snapshot: &[ProcessEntry]) -> Result<usize, String> {
+    if !row.is_grouped || row.pids.len() <= 1 {
+        return procs::terminate_process_tree_safe(row.pid, snapshot);
+    }
+    // In grouped mode, collect post-order descendants across all PIDs in the group, deduplicating
+    // so children killed via an earlier root are never targeted twice.
+    let by_pid: std::collections::HashMap<u32, &ProcessEntry> =
+        snapshot.iter().map(|p| (p.pid, p)).collect();
+    let nodes: Vec<(u32, u32, u64)> = snapshot
+        .iter()
+        .map(|p| (p.pid, p.parent_pid, p.create_time))
+        .collect();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut total_killed = 0usize;
+    let mut last_err: Option<String> = None;
+    for &root in &row.pids {
+        for pid in procs::collect_descendant_pids(root, &nodes) {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let entry = by_pid.get(&pid).copied();
+            let name = entry.map_or(row.name.as_str(), |p| p.name.as_str());
+            if procs::is_protected_process(pid, name) {
+                continue;
+            }
+            let ct = entry.map(|p| p.create_time).filter(|&v| v != 0);
+            match procs::terminate_process_safe(pid, name, ct) {
+                Ok(()) => total_killed += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    if total_killed > 0 {
+        Ok(total_killed)
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            t(
+                "Kein beendbarer Prozess gefunden",
+                "No terminable process found",
+            )
+            .to_string()
+        }))
+    }
 }
 
 fn render_ask_ram_button(ui: &mut egui::Ui, pal: &ThemePalette) -> bool {
