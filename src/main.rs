@@ -987,9 +987,10 @@ struct StromWidgetApp {
     proc_sort: ProcSort,
     proc_grouped: bool,
     selected_proc_key: Option<(bool, String, u32)>,
-    confirm_kill_tree: Option<(u32, Instant)>,
+    confirm_kill_tree: Option<((bool, String, u32), Instant)>,
     proc_action_feedback: Option<(String, bool, Instant)>,
     selected_proc_priority: Option<(u32, procs::ProcPriority)>,
+    scroll_system_top: bool,
     web_scan_started_at: Option<Instant>,
     copy_feedback: Option<(String, Instant)>,
 
@@ -1739,6 +1740,7 @@ impl StromWidgetApp {
             confirm_kill_tree: None,
             proc_action_feedback: None,
             selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3095,6 +3097,36 @@ mod tests {
         let active_summary = Some(session_mgr.summary_of(&session_mgr.s, "Good night"));
         let mut sys_view = SysMonView::default();
         apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
         let reading = selftest::demo_reading();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
         let shared = Arc::new(Mutex::new(SharedSensorData {
@@ -3151,6 +3183,7 @@ mod tests {
             confirm_kill_tree: None,
             proc_action_feedback: None,
             selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3288,6 +3321,36 @@ mod tests {
         let sessions_cache = session_mgr.list_sessions(20);
         let mut sys_view = SysMonView::default();
         apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
         let reading = selftest::demo_reading();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
         let shared = Arc::new(Mutex::new(SharedSensorData {
@@ -3344,6 +3407,7 @@ mod tests {
             confirm_kill_tree: None,
             proc_action_feedback: None,
             selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3496,6 +3560,36 @@ mod tests {
         let sessions_cache = session_mgr.list_sessions(20);
         let mut sys_view = SysMonView::default();
         apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
         let reading = selftest::demo_reading();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
         let shared = Arc::new(Mutex::new(SharedSensorData {
@@ -3552,6 +3646,7 @@ mod tests {
             confirm_kill_tree: None,
             proc_action_feedback: Some(("Priority set: Normal".into(), false, Instant::now())),
             selected_proc_priority: Some((4388, procs::ProcPriority::Normal)),
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3614,7 +3709,13 @@ mod tests {
                     (
                         true,
                         ProcSort::Disk,
-                        Some((true, "code".to_string(), 4388u32)),
+                        Some((true, "code".to_string(), 0u32)),
+                        true,
+                    ),
+                    (
+                        true,
+                        ProcSort::Disk,
+                        Some((true, "robocopy".to_string(), 0u32)),
                         true,
                     ),
                     (
@@ -3632,18 +3733,20 @@ mod tests {
                     (
                         true,
                         ProcSort::Name,
-                        Some((true, "chrome".to_string(), 4120u32)),
+                        Some((true, "chrome".to_string(), 0u32)),
                         false,
                     ),
                 ] {
                     app.proc_grouped = grouped;
                     app.proc_sort = sort;
-                    app.selected_proc_key = sel_key;
                     app.confirm_kill_tree = if armed {
-                        Some((4388, Instant::now() + Duration::from_secs(4)))
+                        sel_key
+                            .clone()
+                            .map(|k| (k, Instant::now() + Duration::from_secs(4)))
                     } else {
                         None
                     };
+                    app.selected_proc_key = sel_key;
 
                     let mut max_w = 0.0_f32;
                     let input = egui::RawInput {
@@ -3672,6 +3775,25 @@ mod tests {
                         "System process manager horizontal overflow in skin={skin} en={en} grouped={grouped} sort={sort:?}: used {max_w:.1} pt > {inner_w:.1} pt"
                     );
                 }
+
+                // Verify `scroll_system_top` flag is cleanly consumed when rendering System flyout.
+                app.scroll_system_top = true;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(ew as f32, eh as f32),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_expanded_flyout(ui, ctx, &pal);
+                    });
+                });
+                assert!(
+                    !app.scroll_system_top,
+                    "scroll_system_top should be consumed on skin={skin}"
+                );
             }
         }
 

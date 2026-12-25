@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-    STATUS_INFO_LENGTH_MISMATCH,
-};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH};
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessTimes, OpenProcess, SetPriorityClass, TerminateProcess,
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
@@ -412,22 +409,18 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 }
 
 fn format_win32_proc_error(err: &windows::core::Error) -> String {
-    let code = err.code().0 as u32;
-    let last = unsafe { GetLastError() };
-    if code == 0x8007_0005 || last == ERROR_ACCESS_DENIED {
-        t(
+    match err.code().0 as u32 {
+        0x8007_0005 => t(
             "Zugriff verweigert (Admin-Modus erforderlich)",
             "Access denied (Admin Mode required)",
         )
-        .to_string()
-    } else if code == 0x8007_0057 || last == ERROR_INVALID_PARAMETER {
-        t("Prozess bereits beendet", "Process already exited").to_string()
-    } else {
-        format!(
+        .to_string(),
+        0x8007_0057 => t("Prozess bereits beendet", "Process already exited").to_string(),
+        _ => format!(
             "{}: {}",
             t("Prozessaktion fehlgeschlagen", "Process action failed"),
             err.message()
-        )
+        ),
     }
 }
 
@@ -489,6 +482,18 @@ pub fn terminate_process_safe(
 /// - Creation-time verification skips recycled-PID false children (`child_ct < parent_ct`
 ///   whenever both timestamps are non-zero).
 pub fn collect_descendant_pids(root_pid: u32, nodes: &[(u32, u32, u64)]) -> Vec<u32> {
+    collect_multi_root_descendant_pids(&[root_pid], nodes)
+}
+
+/// Collects deduplicated descendants across one or more `root_pids` in bottom-up post-order
+/// (deepest children strictly before parents/roots, regardless of `root_pids` order).
+pub(crate) fn collect_multi_root_descendant_pids(
+    root_pids: &[u32],
+    nodes: &[(u32, u32, u64)],
+) -> Vec<u32> {
+    if root_pids.is_empty() {
+        return Vec::new();
+    }
     let mut create_time_by_pid: HashMap<u32, u64> = HashMap::with_capacity(nodes.len());
     let mut children_by_parent: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
     for &(pid, parent_pid, create_time) in nodes {
@@ -499,23 +504,28 @@ pub fn collect_descendant_pids(root_pid: u32, nodes: &[(u32, u32, u64)]) -> Vec<
             .push((pid, create_time));
     }
 
-    let root_ct = create_time_by_pid.get(&root_pid).copied().unwrap_or(0);
-    let mut visited: HashSet<u32> = HashSet::with_capacity(16);
-    visited.insert(root_pid);
-
+    let mut visited: HashSet<u32> = HashSet::with_capacity(root_pids.len().saturating_mul(4).max(16));
     let mut out = Vec::new();
-    let mut stack: Vec<(u32, u64, bool)> = vec![(root_pid, root_ct, false)];
-    while let Some((pid, parent_ct, expanded)) = stack.pop() {
-        if expanded {
-            out.push(pid);
+    let mut stack: Vec<(u32, u64, bool)> = Vec::new();
+
+    for &root_pid in root_pids {
+        if !visited.insert(root_pid) {
             continue;
         }
-        stack.push((pid, parent_ct, true));
-        if let Some(children) = children_by_parent.get(&pid) {
-            for &(child_pid, child_ct) in children.iter().rev() {
-                let time_ok = child_ct == 0 || parent_ct == 0 || child_ct >= parent_ct;
-                if time_ok && visited.insert(child_pid) {
-                    stack.push((child_pid, child_ct, false));
+        let root_ct = create_time_by_pid.get(&root_pid).copied().unwrap_or(0);
+        stack.push((root_pid, root_ct, false));
+        while let Some((pid, parent_ct, expanded)) = stack.pop() {
+            if expanded {
+                out.push(pid);
+                continue;
+            }
+            stack.push((pid, parent_ct, true));
+            if let Some(children) = children_by_parent.get(&pid) {
+                for &(child_pid, child_ct) in children.iter().rev() {
+                    let time_ok = child_ct == 0 || parent_ct == 0 || child_ct >= parent_ct;
+                    if time_ok && visited.insert(child_pid) {
+                        stack.push((child_pid, child_ct, false));
+                    }
                 }
             }
         }
@@ -523,34 +533,163 @@ pub fn collect_descendant_pids(root_pid: u32, nodes: &[(u32, u32, u64)]) -> Vec<
     out
 }
 
-/// Terminates a process tree bottom-up (deepest children first, root last), filtering out every
-/// protected PID and verifying creation FILETIMEs against `snapshot`. Returns the count killed.
-pub fn terminate_process_tree_safe(
-    root_pid: u32,
-    snapshot: &[ProcessEntry],
-) -> Result<usize, String> {
-    let by_pid: HashMap<u32, &ProcessEntry> = snapshot.iter().map(|p| (p.pid, p)).collect();
-    let root_name = by_pid.get(&root_pid).map_or("", |p| p.name.as_str());
-    if is_protected_process(root_pid, root_name) {
+#[derive(Debug, Clone)]
+struct LiveProcNode {
+    pid: u32,
+    parent_pid: u32,
+    create_time: u64,
+    name: String,
+}
+
+/// One-shot live `NtQuerySystemInformation(SystemProcessInformation)` snapshot executed strictly
+/// on explicit process-tree termination (zero idle cost). Captures EVERY running PID with its
+/// live image name, `parent_pid`, and `create_time` (no top-150 truncation and no stale CT).
+fn query_live_process_nodes() -> Option<Vec<LiveProcNode>> {
+    let mut buf = vec![0u64; 64 * 1024]; // 512 KiB, 8-byte aligned
+    let mut valid_len = 0usize;
+    let mut ok = false;
+    for _ in 0..6 {
+        let mut need = 0u32;
+        let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+        let buf_u32 = u32::try_from(buf_bytes).unwrap_or(u32::MAX);
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr().cast(),
+                buf_u32,
+                &mut need,
+            )
+        };
+        if status.is_ok() {
+            valid_len = if need == 0 {
+                buf_bytes
+            } else {
+                (need as usize).min(buf_bytes)
+            };
+            ok = true;
+            break;
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        let target_bytes = (need as usize)
+            .max(buf_bytes)
+            .saturating_add(128 * 1024)
+            .min(MAX_BUFFER_BYTES);
+        let target_words = target_bytes.div_ceil(std::mem::size_of::<u64>());
+        if target_words <= buf.len() {
+            return None;
+        }
+        buf.resize(target_words, 0);
+    }
+    if !ok {
+        return None;
+    }
+
+    let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    let raw = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_len.min(buf_bytes))
+    };
+    let prev = HashMap::new();
+    let mut seen = HashMap::new();
+    let mut parsed = Vec::with_capacity(512);
+    parse_process_buffer_into(raw, &prev, &mut seen, &mut parsed, 0.0, 0.0);
+    Some(
+        parsed
+            .into_iter()
+            .map(|p| LiveProcNode {
+                pid: p.pid,
+                parent_pid: p.parent_pid,
+                create_time: p.create_time,
+                name: p.name,
+            })
+            .collect(),
+    )
+}
+
+/// Terminates one or more process trees bottom-up using ONE fresh full live
+/// `NtQuerySystemInformation(SystemProcessInformation)` snapshot (zero idle cost).
+///
+/// Guarantees:
+/// - Descendants outside the top-150 UI slice are included (no orphan children).
+/// - Every targeted PID uses its live image name and creation FILETIME (no stale TOCTOU `ct = None`
+///   and protected OS process names can never fall back to `""`).
+/// - Targets are deduplicated across all roots in bottom-up post-order and every protected PID is filtered out.
+pub fn terminate_process_trees_live_safe(root_pids: &[u32]) -> Result<usize, String> {
+    if root_pids.is_empty() {
+        return Err(t(
+            "Kein beendbarer Prozess gefunden",
+            "No terminable process found",
+        )
+        .to_string());
+    }
+    if root_pids.iter().all(|&pid| is_protected_process(pid, "")) {
         return Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string());
     }
 
-    let nodes: Vec<(u32, u32, u64)> = snapshot
+    let live_nodes = query_live_process_nodes().ok_or_else(|| {
+        t(
+            "Live-Prozessliste konnte nicht gelesen werden",
+            "Could not query live process list",
+        )
+        .to_string()
+    })?;
+    let live_by_pid: HashMap<u32, &LiveProcNode> = live_nodes.iter().map(|p| (p.pid, p)).collect();
+
+    let mut valid_roots = Vec::with_capacity(root_pids.len());
+    let mut saw_protected_root = false;
+    let mut saw_exited_root = false;
+    for &root in root_pids {
+        if is_protected_process(root, "") {
+            saw_protected_root = true;
+            continue;
+        }
+        let Some(node) = live_by_pid.get(&root) else {
+            saw_exited_root = true;
+            continue;
+        };
+        if is_protected_process(node.pid, &node.name) {
+            saw_protected_root = true;
+            continue;
+        }
+        valid_roots.push(node.pid);
+    }
+
+    if valid_roots.is_empty() {
+        return if saw_protected_root {
+            Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string())
+        } else if saw_exited_root {
+            Err(t("Prozess bereits beendet", "Process already exited").to_string())
+        } else {
+            Err(t(
+                "Kein beendbarer Prozess gefunden",
+                "No terminable process found",
+            )
+            .to_string())
+        };
+    }
+
+    let tuples: Vec<(u32, u32, u64)> = live_nodes
         .iter()
         .map(|p| (p.pid, p.parent_pid, p.create_time))
         .collect();
-    let targets = collect_descendant_pids(root_pid, &nodes);
+    let targets = if valid_roots.len() == 1 {
+        collect_descendant_pids(valid_roots[0], &tuples)
+    } else {
+        collect_multi_root_descendant_pids(&valid_roots, &tuples)
+    };
 
     let mut killed = 0usize;
     let mut last_err: Option<String> = None;
     for pid in targets {
-        let entry = by_pid.get(&pid).copied();
-        let name = entry.map_or("", |p| p.name.as_str());
-        if is_protected_process(pid, name) {
+        let Some(node) = live_by_pid.get(&pid) else {
+            continue;
+        };
+        if is_protected_process(node.pid, &node.name) {
             continue;
         }
-        let ct = entry.map(|p| p.create_time).filter(|&v| v != 0);
-        match terminate_process_safe(pid, name, ct) {
+        let ct = (node.create_time != 0).then_some(node.create_time);
+        match terminate_process_safe(node.pid, &node.name, ct) {
             Ok(()) => killed += 1,
             Err(e) => last_err = Some(e),
         }
@@ -567,6 +706,22 @@ pub fn terminate_process_tree_safe(
             .to_string()
         }))
     }
+}
+
+/// Terminates a single process tree bottom-up using a fresh full live OS snapshot, after first
+/// checking `snapshot` for any known protected process name on `root_pid`.
+pub fn terminate_process_tree_safe(
+    root_pid: u32,
+    snapshot: &[ProcessEntry],
+) -> Result<usize, String> {
+    let root_name = snapshot
+        .iter()
+        .find(|p| p.pid == root_pid)
+        .map_or("", |p| p.name.as_str());
+    if is_protected_process(root_pid, root_name) {
+        return Err(t("Systemprozess gesch\u{00fc}tzt", "System process is protected").to_string());
+    }
+    terminate_process_trees_live_safe(&[root_pid])
 }
 
 /// Queries the current safe priority class of `pid` (read-only).
@@ -825,5 +980,32 @@ mod tests {
         assert!(filtered.contains(&201));
         assert!(filtered.contains(&202));
         assert_eq!(filtered.last(), Some(&100));
+
+        // 5. Multi-root deduplication preserves bottom-up order regardless of root order.
+        let forest = vec![
+            (100, 1, 1000),
+            (200, 100, 1100),
+            (300, 200, 1200),
+            (400, 1, 1000),
+            (401, 400, 1100),
+        ];
+        for roots in [&[100u32, 200, 400][..], &[200u32, 100, 400][..]] {
+            let m = collect_multi_root_descendant_pids(roots, &forest);
+            let mpos = |pid: u32| m.iter().position(|&x| x == pid).unwrap();
+            assert_eq!(m.len(), 5, "deduplicated target count mismatch: {m:?}");
+            assert!(mpos(300) < mpos(200) && mpos(200) < mpos(100));
+            assert!(mpos(401) < mpos(400));
+        }
+
+        // 6. Live multi-root helper refuses empty & protected roots and live snapshot finds self.
+        assert!(terminate_process_trees_live_safe(&[]).is_err());
+        assert!(terminate_process_trees_live_safe(&[0, 4, std::process::id()]).is_err());
+        let live = query_live_process_nodes().expect("live snapshot succeeds");
+        let me_live = live
+            .iter()
+            .find(|n| n.pid == std::process::id())
+            .expect("own process present in live snapshot");
+        assert!(me_live.create_time > 0);
+        assert!(!me_live.name.is_empty());
     }
 }

@@ -18,7 +18,6 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
     Sense, Stroke, Vec2,
 };
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// Only `http://` and `https://` URLs without whitespace or control characters may be passed to
@@ -497,11 +496,11 @@ impl StromWidgetApp {
             });
         });
 
-        // Brief clipboard copy confirmation banner (auto-clears after 2 s)
+        // Brief feedback banner for clipboard copy & port filter jump (auto-clears after 3 s)
         let show_copy = self
             .copy_feedback
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
             .map(|(msg, _)| msg.clone());
         if let Some(msg) = show_copy {
             ui.add_space(4.0);
@@ -555,8 +554,8 @@ impl StromWidgetApp {
         let mut proc_action = ProcUiAction::None;
 
         // Clear expired 4 s End-Tree confirmation and 3 s action feedback toast.
-        if let Some((_, until)) = self.confirm_kill_tree {
-            if Instant::now() >= until {
+        if let Some((_, until)) = self.confirm_kill_tree.as_ref() {
+            if Instant::now() >= *until {
                 self.confirm_kill_tree = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(400));
@@ -641,7 +640,13 @@ impl StromWidgetApp {
             ProcUiAction::None => {}
             ProcUiAction::FilterPorts(filter_text) => {
                 self.sys_port_filter = PortFilter::All;
-                self.sys_filter = filter_text;
+                self.sys_filter = filter_text.clone();
+                self.copy_feedback = Some((
+                    tr!("Ports gefiltert: {}", "Filtered ports: {}", filter_text),
+                    Instant::now(),
+                ));
+                self.scroll_system_top = true;
+                ctx.request_repaint();
             }
             ProcUiAction::RefreshProcesses => {
                 {
@@ -912,7 +917,7 @@ struct ProcPanelState<'a> {
     proc_sort: &'a mut ProcSort,
     proc_grouped: &'a mut bool,
     selected_proc_key: &'a mut Option<(bool, String, u32)>,
-    confirm_kill_tree: &'a mut Option<(u32, Instant)>,
+    confirm_kill_tree: &'a mut Option<((bool, String, u32), Instant)>,
     proc_action_feedback: &'a mut Option<(String, bool, Instant)>,
     selected_proc_priority: &'a mut Option<(u32, ProcPriority)>,
     demo_data: bool,
@@ -991,11 +996,13 @@ fn segmented_left(
     (clicked, total)
 }
 
-fn fmt_disk_col(bps: f64) -> String {
-    if bps >= 1024.0 {
-        fmt_rate(bps)
-    } else {
+pub(crate) fn fmt_disk_col(bps: f64) -> String {
+    if !bps.is_finite() || bps < 1024.0 {
         "\u{2013}".to_string()
+    } else if (100.0 * 1_048_576.0..1_073_741_824.0).contains(&bps) {
+        format!("{:.0} MB/s", bps / 1_048_576.0)
+    } else {
+        fmt_rate(bps)
     }
 }
 
@@ -1047,16 +1054,17 @@ fn render_processes_card(
 
         let has_etw = processes.iter().any(|p| p.net_bps.is_some())
             || top.iter().any(|g| g.net_bps.is_some());
-        let show_net_col = !compact && has_etw && avail_w >= 412.0;
+        let show_net_col = !compact && has_etw && avail_w >= 436.0;
 
         // Shared column geometry aligned identically between headers and rows.
+        // `disk_w` / `net_w` / `compact_pri_w` = 64 pt accommodates high-throughput rates cleanly.
         let chev_w: f32 = 18.0;
-        let net_w: f32 = if show_net_col { 52.0 } else { 0.0 };
-        let disk_w: f32 = 54.0;
-        let ram_w: f32 = 52.0;
+        let net_w: f32 = if show_net_col { 64.0 } else { 0.0 };
+        let disk_w: f32 = 64.0;
+        let ram_w: f32 = 54.0;
         let cpu_w: f32 = 40.0;
         let compact_sec_w: f32 = 44.0;
-        let compact_pri_w: f32 = 58.0;
+        let compact_pri_w: f32 = 64.0;
 
         // Line 2: Sort segmented control [RAM | CPU | Disk | Name] + aligned column headers (vertical)
         let (hdr2, _) = ui.allocate_exact_size(Vec2::new(avail_w, 22.0), Sense::hover());
@@ -1168,17 +1176,14 @@ fn render_processes_card(
         let mut rows: Vec<ProcRowModel> = if *state.proc_grouped {
             top.iter()
                 .filter_map(|g| {
-                    let rep_entry = processes
-                        .iter()
-                        .find(|p| p.pid == g.rep_pid && g.rep_pid != 0)
-                        .or_else(|| processes.iter().find(|p| p.name.eq_ignore_ascii_case(&g.n)));
+                    // Only attach `create_time` and `exe_path` when `rep_pid` matches an exact
+                    // entry in `processes` (never mix PID A with PID B's creation time or path).
+                    let rep_pid = g.rep_pid;
+                    let rep_entry = (rep_pid != 0)
+                        .then(|| processes.iter().find(|p| p.pid == rep_pid))
+                        .flatten();
                     let exe_path = rep_entry.and_then(|p| p.exe_path.clone());
                     let create_time = rep_entry.map(|p| p.create_time).filter(|&v| v != 0);
-                    let rep_pid = if g.rep_pid != 0 {
-                        g.rep_pid
-                    } else {
-                        rep_entry.map_or(0, |p| p.pid)
-                    };
                     let rep_pid_s = rep_pid.to_string();
                     let exe_s = exe_path.as_deref().unwrap_or("");
                     let pid_match = !query.is_empty()
@@ -1312,7 +1317,13 @@ fn render_processes_card(
                     if rank > 0 {
                         ui.add_space(3.0);
                     }
-                    let row_key = (r.is_grouped, r.name.clone(), r.pid);
+                    // Stable drawer key: grouped rows key by app name `(true, name, 0)` so RAM
+                    // rank swaps between instances never collapse the drawer or disarm confirmation.
+                    let row_key = if r.is_grouped {
+                        (true, r.name.clone(), 0u32)
+                    } else {
+                        (false, r.name.clone(), r.pid)
+                    };
                     let is_open = state.selected_proc_key.as_ref() == Some(&row_key);
                     let row_w = ui.available_width();
                     let (row_rect, row_resp) =
@@ -1471,7 +1482,7 @@ fn render_processes_card(
                             *state.selected_proc_key = None;
                             *state.confirm_kill_tree = None;
                         } else {
-                            *state.selected_proc_key = Some(row_key);
+                            *state.selected_proc_key = Some(row_key.clone());
                             *state.confirm_kill_tree = None;
                             if state.demo_data {
                                 *state.selected_proc_priority =
@@ -1496,6 +1507,7 @@ fn render_processes_card(
                             ctx,
                             pal,
                             r,
+                            &row_key,
                             processes,
                             state,
                             action_out,
@@ -1507,17 +1519,25 @@ fn render_processes_card(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_proc_action_drawer(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     pal: &ThemePalette,
     row: &ProcRowModel,
+    row_key: &(bool, String, u32),
     snapshot: &[ProcessEntry],
     state: &mut ProcPanelState<'_>,
     action_out: &mut ProcUiAction,
 ) {
     let protected = procs::is_protected_process(row.pid, &row.name);
     let prot_tip = t("Systemprozess gesch\u{00fc}tzt", "System process is protected");
+    let group_multi = row.is_grouped && row.count > 1;
+    let tree_count = if row.is_grouped {
+        row.pids.len().max(1)
+    } else {
+        1
+    };
 
     egui::Frame::none()
         .fill(pal.input_ground)
@@ -1527,10 +1547,20 @@ fn render_proc_action_drawer(
         .show(ui, |ui| {
             ui.set_width((ui.available_width()).max(120.0));
 
-            // Meta line: PID, CPU %, RAM, Disk, optional Net
+            // Meta line: explicit single-PID vs grouped instance scope
+            let pid_head = if group_multi {
+                tr!(
+                    "PID {} (1 von {})",
+                    "PID {} (1 of {})",
+                    row.pid,
+                    row.count
+                )
+            } else {
+                format!("PID {}", row.pid)
+            };
             let mut meta = format!(
-                "PID {} \u{00b7} CPU {}% \u{00b7} RAM {} \u{00b7} Disk {}",
-                row.pid,
+                "{} \u{00b7} CPU {}% \u{00b7} RAM {} \u{00b7} Disk {}",
+                pid_head,
                 fmt_dec(row.cpu, 1),
                 fmt_bytes(row.mem),
                 fmt_rate(row.disk_bps),
@@ -1571,12 +1601,16 @@ fn render_proc_action_drawer(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
 
-                // 1. End Task (disabled if protected; coral-red hover)
-                let end_lbl = t("Beenden", "End Task");
+                // 1. End Task (explicit single-PID scope on grouped rows; disabled if protected)
+                let end_lbl = if group_multi {
+                    tr!("PID {} beenden", "End PID {}", row.pid)
+                } else {
+                    t("Beenden", "End Task").to_string()
+                };
                 let end_resp = ui
                     .add_enabled_ui(!protected, |ui| {
                         let btn = egui::Button::new(
-                            RichText::new(end_lbl)
+                            RichText::new(&end_lbl)
                                 .font(FontId::proportional(TYPE_XS))
                                 .color(if protected { pal.ink_muted } else { pal.danger }),
                         )
@@ -1598,7 +1632,7 @@ fn render_proc_action_drawer(
                             ui.painter().text(
                                 resp.rect.center(),
                                 egui::Align2::CENTER_CENTER,
-                                end_lbl,
+                                &end_lbl,
                                 FontId::proportional(TYPE_XS),
                                 pal.danger_ink,
                             );
@@ -1634,22 +1668,34 @@ fn render_proc_action_drawer(
                     }
                 }
 
-                // 2. End Tree (2-click 4 s armed confirmation turning danger_solid / danger_ink)
+                // 2. End Tree (2-click 4 s armed confirmation; explicit count on multi-PID groups)
                 let armed = state
                     .confirm_kill_tree
-                    .is_some_and(|(p, until)| p == row.pid && Instant::now() < until);
+                    .as_ref()
+                    .is_some_and(|(k, until)| k == row_key && Instant::now() < *until);
                 let tree_lbl = if armed {
-                    t(
-                        "Best\u{00e4}tigen: Baum beenden",
-                        "Confirm: End Tree",
+                    if tree_count > 1 {
+                        tr!(
+                            "Best\u{00e4}tigen: {} B\u{00e4}ume beenden",
+                            "Confirm: End {} trees",
+                            tree_count
+                        )
+                    } else {
+                        t("Best\u{00e4}tigen: Baum beenden", "Confirm: End Tree").to_string()
+                    }
+                } else if tree_count > 1 {
+                    tr!(
+                        "Alle {} B\u{00e4}ume beenden",
+                        "End all {} trees",
+                        tree_count
                     )
                 } else {
-                    t("Baum beenden", "End Tree")
+                    t("Baum beenden", "End Tree").to_string()
                 };
                 let tree_resp = ui
                     .add_enabled_ui(!protected, |ui| {
                         let btn = egui::Button::new(
-                            RichText::new(tree_lbl)
+                            RichText::new(&tree_lbl)
                                 .font(FontId::proportional(TYPE_XS))
                                 .color(if armed {
                                     pal.danger_ink
@@ -1677,7 +1723,7 @@ fn render_proc_action_drawer(
                 if tree_resp.clicked() && !protected {
                     if !armed {
                         *state.confirm_kill_tree =
-                            Some((row.pid, Instant::now() + Duration::from_secs(4)));
+                            Some((row_key.clone(), Instant::now() + Duration::from_secs(4)));
                     } else {
                         *state.confirm_kill_tree = None;
                         let res = execute_end_tree(row, snapshot);
@@ -1868,47 +1914,10 @@ fn render_proc_action_drawer(
 }
 
 fn execute_end_tree(row: &ProcRowModel, snapshot: &[ProcessEntry]) -> Result<usize, String> {
-    if !row.is_grouped || row.pids.len() <= 1 {
-        return procs::terminate_process_tree_safe(row.pid, snapshot);
-    }
-    // In grouped mode, collect post-order descendants across all PIDs in the group, deduplicating
-    // so children killed via an earlier root are never targeted twice.
-    let by_pid: std::collections::HashMap<u32, &ProcessEntry> =
-        snapshot.iter().map(|p| (p.pid, p)).collect();
-    let nodes: Vec<(u32, u32, u64)> = snapshot
-        .iter()
-        .map(|p| (p.pid, p.parent_pid, p.create_time))
-        .collect();
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut total_killed = 0usize;
-    let mut last_err: Option<String> = None;
-    for &root in &row.pids {
-        for pid in procs::collect_descendant_pids(root, &nodes) {
-            if !seen.insert(pid) {
-                continue;
-            }
-            let entry = by_pid.get(&pid).copied();
-            let name = entry.map_or(row.name.as_str(), |p| p.name.as_str());
-            if procs::is_protected_process(pid, name) {
-                continue;
-            }
-            let ct = entry.map(|p| p.create_time).filter(|&v| v != 0);
-            match procs::terminate_process_safe(pid, name, ct) {
-                Ok(()) => total_killed += 1,
-                Err(e) => last_err = Some(e),
-            }
-        }
-    }
-    if total_killed > 0 {
-        Ok(total_killed)
+    if row.is_grouped && row.pids.len() > 1 {
+        procs::terminate_process_trees_live_safe(&row.pids)
     } else {
-        Err(last_err.unwrap_or_else(|| {
-            t(
-                "Kein beendbarer Prozess gefunden",
-                "No terminable process found",
-            )
-            .to_string()
-        }))
+        procs::terminate_process_tree_safe(row.pid, snapshot)
     }
 }
 
@@ -2082,5 +2091,16 @@ mod tests {
         assert_eq!(filter, PortFilter::All);
         assert!(query.is_empty());
         assert!(!has_active_port_filter(filter, &query));
+    }
+
+    #[test]
+    fn disk_column_formatter_keeps_high_throughput_rates_compact() {
+        assert_eq!(fmt_disk_col(0.0), "\u{2013}");
+        assert_eq!(fmt_disk_col(512.0), "\u{2013}");
+        assert_eq!(fmt_disk_col(f64::NAN), "\u{2013}");
+        let hi = fmt_disk_col(999.9 * 1_048_576.0);
+        assert_eq!(hi, "1000 MB/s");
+        assert!(hi.len() <= 9, "expected compact high-rate string, got '{hi}'");
+        assert_eq!(fmt_disk_col(150.4 * 1_048_576.0), "150 MB/s");
     }
 }

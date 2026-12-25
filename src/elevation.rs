@@ -77,17 +77,33 @@ pub fn quote_explorer_arg(path: &str) -> String {
     }
 }
 
-/// Validates an absolute filesystem path and formats `/select,"<path>"` for `explorer.exe`.
-/// Rejects empty strings, control characters, embedded quotes, and non-absolute paths.
+/// Validates an absolute local drive path and formats `/select,"<path>"` for `explorer.exe`.
+/// Rejects empty strings, control characters, embedded quotes, non-absolute paths, and UNC
+/// network paths (`\\server\share\...`, `\\?\UNC\...`) to prevent outbound SMB/NTLMv2 leaks.
+/// Strips a leading extended-length drive prefix (`\\?\C:\...` -> `C:\...`) before quoting.
 pub(crate) fn format_explorer_select_arg(exe_path: &str) -> Option<String> {
     if exe_path.is_empty()
         || exe_path.chars().any(|c| c.is_control())
         || exe_path.contains('"')
-        || !Path::new(exe_path).is_absolute()
     {
         return None;
     }
-    Some(format!("/select,{}", quote_explorer_arg(exe_path)))
+    let normalized = exe_path.strip_prefix(r"\\?\").unwrap_or(exe_path);
+    if normalized.starts_with(r"\\") || normalized.starts_with("//") {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    if !Path::new(normalized).is_absolute() {
+        return None;
+    }
+    Some(format!("/select,{}", quote_explorer_arg(normalized)))
 }
 
 struct OwnedHandle(HANDLE);
@@ -525,8 +541,13 @@ mod tests {
             format_explorer_select_arg(r"C:\Program Files\App\a.exe"),
             Some(r#"/select,"C:\Program Files\App\a.exe""#.to_string())
         );
+        // Extended-length local drive prefix `\\?\C:\...` is normalized to `C:\...`.
+        assert_eq!(
+            format_explorer_select_arg(r"\\?\C:\Program Files\App\a.exe"),
+            Some(r#"/select,"C:\Program Files\App\a.exe""#.to_string())
+        );
 
-        // Negative cases: empty, relative, drive-relative, quotes, and control chars all rejected.
+        // Negative cases: empty, relative, drive-relative, UNC/SMB, device paths, quotes, and control chars.
         for bad in [
             "",
             "   ",
@@ -535,6 +556,10 @@ mod tests {
             r"..\Windows\notepad.exe",
             r"C:relative.exe",
             r"\Windows\notepad.exe",
+            r"\\server\share\a.exe",
+            r"\\?\UNC\server\share\a.exe",
+            r"\\.\C:\Windows\notepad.exe",
+            "//server/share/a.exe",
             "C:\\Program Files\\\"evil\"\\a.exe",
             "C:\\Program Files\\App\\a.exe\r\n",
             "C:\\Program Files\\App\\a\0.exe",
