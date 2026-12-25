@@ -983,6 +983,10 @@ impl StromWidgetApp {
                 )
                 .changed()
             {
+                self.reset_smartplug_test_state();
+                if self.settings.smart_plug.enabled {
+                    self.commit_smartplug_host_buf(true);
+                }
                 self.save_settings_now();
             }
             if self.settings.smart_plug.enabled {
@@ -1004,10 +1008,7 @@ impl StromWidgetApp {
                                 .clicked()
                             {
                                 self.settings.smart_plug.kind = code.to_string();
-                                *self
-                                    .smartplug_test_state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
+                                self.reset_smartplug_test_state();
                                 self.save_settings_now();
                             }
                         }
@@ -1027,16 +1028,18 @@ impl StromWidgetApp {
                     let resp = ui.add_sized(
                         [host_edit_w, 22.0],
                         egui::TextEdit::singleline(&mut self.smartplug_host_buf)
+                            .char_limit(253)
                             .hint_text("192.168.1.50 / shelly.local"),
                     );
                     if resp.changed() {
-                        self.settings.smart_plug.host =
-                            self.smartplug_host_buf.trim().chars().take(253).collect();
-                        *self
-                            .smartplug_test_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
-                        self.mark_settings_dirty();
+                        // Never trigger LAN polling on keystrokes; only clear stale test feedback
+                        // and invalidate any in-flight test until Enter, blur, or Test click.
+                        self.reset_smartplug_test_state();
+                    }
+                    let pressed_enter =
+                        resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if resp.lost_focus() || pressed_enter {
+                        self.commit_smartplug_host_buf(false);
                     }
 
                     let test_btn = egui::Button::new(
@@ -1057,9 +1060,14 @@ impl StromWidgetApp {
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
-                        let kind = smartplug::SmartPlugKind::from_str_id(&self.settings.smart_plug.kind);
-                        let host = self.smartplug_host_buf.trim().to_string();
+                        self.commit_smartplug_host_buf(true);
+                        let kind =
+                            smartplug::SmartPlugKind::from_str_id(&self.settings.smart_plug.kind);
+                        let host = self.settings.smart_plug.host.clone();
                         let state_bg = std::sync::Arc::clone(&self.smartplug_test_state);
+                        let gen_bg = std::sync::Arc::clone(&self.smartplug_test_gen);
+                        let my_gen =
+                            gen_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                         let ctx_bg = ctx.clone();
                         {
                             *state_bg.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1069,13 +1077,15 @@ impl StromWidgetApp {
                             .name("smartplug-test".into())
                             .spawn(move || {
                                 let res = smartplug::fetch_smartplug_watts(kind, &host);
-                                {
+                                if gen_bg.load(std::sync::atomic::Ordering::Acquire) == my_gen {
                                     let mut g =
                                         state_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                    *g = match res {
-                                        Ok(w) => SmartPlugTestState::Ok(w),
-                                        Err(e) => SmartPlugTestState::Err(e),
-                                    };
+                                    if gen_bg.load(std::sync::atomic::Ordering::Acquire) == my_gen {
+                                        *g = match res {
+                                            Ok(w) => SmartPlugTestState::Ok(w),
+                                            Err(e) => SmartPlugTestState::Err(e),
+                                        };
+                                    }
                                 }
                                 ctx_bg.request_repaint();
                             });

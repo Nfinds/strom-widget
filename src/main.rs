@@ -41,7 +41,7 @@ use sensors::{HardwareSampler, PortScanOpts, SysMonView};
 use session::{SessionManager, SessionSummary, Spike};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::{
@@ -1051,6 +1051,7 @@ struct StromWidgetApp {
     smartplug_host_buf: String,
     smartplug_poller: Arc<smartplug::SmartPlugPoller>,
     smartplug_test_state: Arc<Mutex<SmartPlugTestState>>,
+    smartplug_test_gen: Arc<AtomicU64>,
     settings_dirty_since: Option<Instant>,
 
     // Claude state
@@ -1805,6 +1806,7 @@ impl StromWidgetApp {
             smartplug_host_buf,
             smartplug_poller,
             smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             settings_dirty_since: None,
             claude_bar_open: false,
             claude_input: String::new(),
@@ -1911,6 +1913,29 @@ impl StromWidgetApp {
             if force || since.elapsed() >= SETTINGS_DEBOUNCE {
                 self.settings.save();
                 self.settings_dirty_since = None;
+            }
+        }
+    }
+
+    /// Invalidates any in-flight Smart Plug test request and clears visible test feedback.
+    pub(crate) fn reset_smartplug_test_state(&self) -> u64 {
+        let next = self.smartplug_test_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .smartplug_test_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
+        next
+    }
+
+    /// Commits `smartplug_host_buf` into `settings.smart_plug.host` (never called on keystrokes).
+    pub(crate) fn commit_smartplug_host_buf(&mut self, save_now: bool) {
+        let next: String = self.smartplug_host_buf.trim().chars().take(253).collect();
+        if self.settings.smart_plug.host != next {
+            self.settings.smart_plug.host = next;
+            if save_now {
+                self.save_settings_now();
+            } else {
+                self.mark_settings_dirty();
             }
         }
     }
@@ -2423,6 +2448,9 @@ impl StromWidgetApp {
         let next = want.unwrap_or(!self.expanded);
         if !next {
             self.pinned_chart_moment = None;
+            if self.active_tab == ActiveTab::Settings {
+                self.commit_smartplug_host_buf(true);
+            }
             {
                 let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
                 mgr.mark_seen();
@@ -2467,6 +2495,7 @@ impl StromWidgetApp {
     pub(crate) fn switch_tab(&mut self, tab_id: ActiveTab) {
         self.pinned_chart_moment = None;
         if self.active_tab == ActiveTab::Settings && tab_id != ActiveTab::Settings {
+            self.commit_smartplug_host_buf(true);
             self.flush_settings_if_dirty(true);
         }
         if self.active_tab == ActiveTab::Summary && tab_id != ActiveTab::Summary {
@@ -3207,6 +3236,7 @@ mod tests {
             smartplug_host_buf: String::new(),
             smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
             smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
@@ -3435,6 +3465,7 @@ mod tests {
             smartplug_host_buf: String::new(),
             smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
             smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
@@ -3612,6 +3643,36 @@ mod tests {
                     app.pinned_chart_moment = None;
                     app.reading.wall_measured = false;
 
+                    // Verify archived Claude context isolates archived session from live session data.
+                    app.active_tab = ActiveTab::Summary;
+                    app.frozen_chart = Some(FrozenChart {
+                        points: vec![ChartPoint {
+                            t: 1_700_000_000_000,
+                            w: 210.0,
+                            cpu: Some(60.0),
+                            gpu: Some(80.0),
+                            top: vec![session::MomentApp { n: "blender".into(), c: 70.0, m: 3200 }],
+                        }],
+                        from: 1_700_000_000_000,
+                        to: 1_700_000_060_000,
+                        spikes: Vec::new(),
+                        label: "Session 10:00\u{2013}12:00".into(),
+                    });
+                    let arch_ctx = app.build_claude_context(None);
+                    assert_eq!(arch_ctx["contextKind"], "archivedSession");
+                    assert!(arch_ctx.get("now").is_none());
+                    assert_eq!(arch_ctx["chartLabel"], "Session 10:00\u{2013}12:00");
+                    app.frozen_chart = None;
+                    app.active_tab = ActiveTab::Live;
+                    let live_ctx = app.build_claude_context(None);
+                    assert_eq!(live_ctx["contextKind"], "liveSession");
+                    assert!(live_ctx.get("now").is_some());
+
+                    // Verify smartplug test generation counter advances monotonically on reset.
+                    let g0 = app.smartplug_test_gen.load(Ordering::Acquire);
+                    let g1 = app.reset_smartplug_test_state();
+                    assert_eq!(g1, g0 + 1);
+
                     // Verify secondary tabs (Settings + History) and strip with strip_sys toggled both ways render cleanly.
                     for tab in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings] {
                         app.active_tab = tab;
@@ -3743,6 +3804,7 @@ mod tests {
             smartplug_host_buf: String::new(),
             smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
             smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,

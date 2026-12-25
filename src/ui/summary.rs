@@ -42,6 +42,41 @@ enum SummaryAction {
     Close,
 }
 
+/// Builds chart points from archived `CompactMinute`s.
+/// For v2.8+ archives where `compact_minutes_with_dedup` elided steady unchanged minutes,
+/// carries forward the nearest preceding non-empty anchor's `top` so clicking any minute shows
+/// the active apps. True legacy v2.6.0 archives (zero `top` anywhere) remain empty.
+pub(crate) fn archived_minutes_to_chart_points(
+    minutes: &[crate::session::CompactMinute],
+) -> Vec<ChartPoint> {
+    let has_any_top = minutes.iter().any(|m| !m.top.is_empty());
+    let mut last_top: Vec<crate::session::MomentApp> = Vec::new();
+    minutes
+        .iter()
+        .map(|m| {
+            let top = if has_any_top {
+                if !m.top.is_empty() {
+                    last_top = m.top.clone();
+                }
+                if !m.top.is_empty() {
+                    m.top.clone()
+                } else {
+                    last_top.clone()
+                }
+            } else {
+                Vec::new()
+            };
+            ChartPoint {
+                t: m.t + 30_000,
+                w: m.avg,
+                cpu: Some(m.cpu),
+                gpu: Some(m.gpu),
+                top,
+            }
+        })
+        .collect()
+}
+
 impl StromWidgetApp {
     // =========================================================================
     // TAB 6: SESSION SUMMARY ("Good night" Receipt / Archived Session)
@@ -197,17 +232,7 @@ impl StromWidgetApp {
                 mgr.load_session_detail(&s.id)
             };
             if let Some(detail) = detail {
-                let pts: Vec<ChartPoint> = detail
-                    .minutes
-                    .iter()
-                    .map(|m| ChartPoint {
-                        t: m.t + 30_000,
-                        w: m.avg,
-                        cpu: Some(m.cpu),
-                        gpu: Some(m.gpu),
-                        top: m.top.clone(),
-                    })
-                    .collect();
+                let pts = archived_minutes_to_chart_points(&detail.minutes);
                 self.frozen_chart = Some(FrozenChart {
                     points: pts,
                     from: s.start,
@@ -617,5 +642,59 @@ mod tests {
         let s = exe.to_string_lossy().to_ascii_lowercase();
         assert!(s.ends_with(r"\system32\shutdown.exe"), "unexpected path: {s}");
         assert!(exe.is_absolute());
+    }
+
+    #[test]
+    fn archived_minutes_carry_forward_v28_dedup_and_preserve_legacy_v26_empty() {
+        use crate::session::{CompactMinute, MomentApp};
+
+        // v2.8+ archived session: steady minutes elided by dedup inherit nearest preceding anchor.
+        let v28 = vec![
+            CompactMinute {
+                t: 60_000,
+                avg: 150.0,
+                max: 155.0,
+                cpu: 30.0,
+                gpu: 20.0,
+                top: vec![MomentApp { n: "code".into(), c: 8.5, m: 1200 }],
+            },
+            CompactMinute {
+                t: 120_000,
+                avg: 151.0,
+                max: 156.0,
+                cpu: 31.0,
+                gpu: 20.0,
+                top: Vec::new(), // deduped steady minute
+            },
+            CompactMinute {
+                t: 180_000,
+                avg: 240.0,
+                max: 270.0,
+                cpu: 90.0,
+                gpu: 60.0,
+                top: vec![MomentApp { n: "blender".into(), c: 72.0, m: 3400 }],
+            },
+            CompactMinute {
+                t: 240_000,
+                avg: 242.0,
+                max: 250.0,
+                cpu: 88.0,
+                gpu: 60.0,
+                top: Vec::new(), // deduped steady minute after new anchor
+            },
+        ];
+        let pts_v28 = archived_minutes_to_chart_points(&v28);
+        assert_eq!(pts_v28[0].top[0].n, "code");
+        assert_eq!(pts_v28[1].top[0].n, "code");
+        assert_eq!(pts_v28[2].top[0].n, "blender");
+        assert_eq!(pts_v28[3].top[0].n, "blender");
+
+        // True legacy v2.6.0 archive (zero `top` anywhere): all points remain empty.
+        let v26 = vec![
+            CompactMinute { t: 60_000, avg: 150.0, max: 160.0, cpu: 30.0, gpu: 20.0, top: Vec::new() },
+            CompactMinute { t: 120_000, avg: 180.0, max: 190.0, cpu: 40.0, gpu: 30.0, top: Vec::new() },
+        ];
+        let pts_v26 = archived_minutes_to_chart_points(&v26);
+        assert!(pts_v26.iter().all(|p| p.top.is_empty()));
     }
 }

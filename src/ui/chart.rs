@@ -45,6 +45,58 @@ fn fmt_moment_metrics(app: &MomentApp) -> String {
     }
 }
 
+fn moment_hw_parts(pm: &PinnedChartMoment) -> Option<String> {
+    match (pm.cpu, pm.gpu) {
+        (Some(c), Some(g)) if c > 0.0 || g > 0.0 => {
+            Some(format!("CPU {:.0} W \u{00b7} GPU {:.0} W", c, g))
+        }
+        (Some(c), None) if c > 0.0 => Some(format!("CPU {:.0} W", c)),
+        (None, Some(g)) if g > 0.0 => Some(format!("GPU {:.0} W", g)),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_pinned_moment_prompt(
+    pm: &PinnedChartMoment,
+    frozen_label: Option<&str>,
+) -> String {
+    let cost_h = format!("{}/h", fmt_money_ct(pm.ct_h));
+    let power_desc = match moment_hw_parts(pm) {
+        Some(hw) => format!("{:.0} W ({hw})", pm.w),
+        None => format!("{:.0} W", pm.w),
+    };
+    let apps_desc = if pm.top.is_empty() {
+        t("keine App-Daten", "no app data").to_string()
+    } else {
+        pm.top
+            .iter()
+            .take(3)
+            .map(|a| format!("{} ({})", a.n, fmt_moment_metrics(a)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(lbl) = frozen_label {
+        tr!(
+            "Analysiere diesen Zeitpunkt aus der archivierten Session ({}, {}): {}, {}, Top-Apps: {}. Was k\u{00f6}nnte diese Last verursacht haben?",
+            "Analyze this moment from the archived session ({}, {}): {}, {}, top apps: {}. What likely caused this load?",
+            lbl,
+            fmt_clock(pm.t),
+            power_desc,
+            cost_h,
+            apps_desc
+        )
+    } else {
+        tr!(
+            "Analysiere diesen Zeitpunkt aus dem Leistungsverlauf ({}): {}, {}, Top-Apps: {}. Was k\u{00f6}nnte diese Last verursacht haben?",
+            "Analyze this moment from the power timeline ({}): {}, {}, top apps: {}. What likely caused this load?",
+            fmt_clock(pm.t),
+            power_desc,
+            cost_h,
+            apps_desc
+        )
+    }
+}
+
 /// Computes a clean Y-axis ceiling strictly from the displayed points (fixes frozen-chart scaling).
 pub(crate) fn chart_max_scale(points: &[ChartPoint]) -> f64 {
     let peak = points
@@ -189,14 +241,7 @@ impl StromWidgetApp {
 
         let cost_h = format!("{}/h", fmt_money_ct(pm.ct_h));
         let header_txt = format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(pm.t), pm.w, cost_h);
-        let sub_parts = match (pm.cpu, pm.gpu) {
-            (Some(c), Some(g)) if c > 0.0 || g > 0.0 => {
-                Some(format!("CPU {:.0} W \u{00b7} GPU {:.0} W", c, g))
-            }
-            (Some(c), None) if c > 0.0 => Some(format!("CPU {:.0} W", c)),
-            (None, Some(g)) if g > 0.0 => Some(format!("GPU {:.0} W", g)),
-            _ => None,
-        };
+        let sub_parts = moment_hw_parts(pm);
 
         egui::Frame::none()
             .fill(pal.input_ground)
@@ -245,25 +290,9 @@ impl StromWidgetApp {
                             )
                             .on_hover_cursor(CursorIcon::PointingHand);
                         if ask_resp.clicked() {
-                            let apps_desc = if pm.top.is_empty() {
-                                t("keine App-Daten", "no app data").to_string()
-                            } else {
-                                pm.top
-                                    .iter()
-                                    .take(3)
-                                    .map(|a| format!("{} ({})", a.n, fmt_moment_metrics(a)))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            let hw_desc = sub_parts.as_deref().unwrap_or("-");
-                            let q = tr!(
-                                "Analysiere diesen Zeitpunkt aus dem Leistungsverlauf ({}): {:.0} W ({}), {}, Top-Apps: {}. Was k\u{00f6}nnte diese Last verursacht haben?",
-                                "Analyze this moment from the power timeline ({}): {:.0} W ({}), {}, top apps: {}. What likely caused this load?",
-                                fmt_clock(pm.t),
-                                pm.w,
-                                hw_desc,
-                                cost_h,
-                                apps_desc
+                            let q = format_pinned_moment_prompt(
+                                pm,
+                                self.frozen_chart.as_ref().map(|fz| fz.label.as_str()),
                             );
                             let lbl = format!("{} \u{00b7} {:.0} W", fmt_clock(pm.t), pm.w);
                             ask_claude_q = Some((q, lbl));
@@ -832,17 +861,21 @@ impl StromWidgetApp {
             for (ng, mg) in app_galleys {
                 let rh = ng.size().y.max(mg.size().y);
                 let mw = mg.size().x;
-                let left_clip = Rect::from_min_max(
-                    Pos2::new(box_rect.left() + 6.0, cur_y),
-                    Pos2::new((box_rect.right() - 6.0 - mw - 6.0).max(box_rect.left() + 32.0), cur_y + rh),
-                );
-                clip_painter.with_clip_rect(left_clip).galley(
-                    Pos2::new(box_rect.left() + 6.0, cur_y),
-                    ng,
-                    pal.ink,
-                );
+                let left_x = box_rect.left() + 6.0;
+                let right_x = box_rect.right() - 6.0 - mw;
+                if right_x - 4.0 > left_x + 12.0 {
+                    let left_clip = Rect::from_min_max(
+                        Pos2::new(left_x, cur_y),
+                        Pos2::new(right_x - 4.0, cur_y + rh),
+                    );
+                    clip_painter.with_clip_rect(left_clip).galley(
+                        Pos2::new(left_x, cur_y),
+                        ng,
+                        pal.ink,
+                    );
+                }
                 clip_painter.galley(
-                    Pos2::new(box_rect.right() - 6.0 - mw, cur_y),
+                    Pos2::new(right_x.max(left_x), cur_y),
                     mg,
                     pal.ink_muted,
                 );
@@ -869,5 +902,24 @@ mod tests {
 
         let low = vec![ChartPoint { t: 1000, w: 80.0, cpu: None, gpu: None, top: Vec::new() }];
         assert!((chart_max_scale(&low) - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pinned_moment_prompt_omits_dash_placeholder_and_labels_archived_sessions() {
+        let pm_no_hw = PinnedChartMoment {
+            t: 1_700_000_000_000,
+            w: 185.0,
+            cpu: None,
+            gpu: None,
+            ct_h: 6.5,
+            top: Vec::new(),
+        };
+        let live_q = format_pinned_moment_prompt(&pm_no_hw, None);
+        assert!(!live_q.contains("(-)"), "unexpected dash placeholder: {live_q}");
+        assert!(live_q.contains("185 W"));
+
+        let arch_q = format_pinned_moment_prompt(&pm_no_hw, Some("Session 10:00\u{2013}12:00"));
+        assert!(!arch_q.contains("(-)"), "unexpected dash placeholder: {arch_q}");
+        assert!(arch_q.contains("Session 10:00\u{2013}12:00"));
     }
 }

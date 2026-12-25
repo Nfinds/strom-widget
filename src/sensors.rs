@@ -2005,7 +2005,11 @@ impl HardwareSampler {
                 Vec::with_capacity(self.cpu_by_name.len().max(self.mem_by_name.len()));
             for (name, &(_, cpu_pct)) in &self.cpu_by_name {
                 let mem_b = self.mem_by_name.get(name).map_or(0, |&(_, m)| m);
-                let cpu_r = (cpu_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+                let cpu_r = if cpu_pct.is_finite() {
+                    (cpu_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
                 if cpu_r > 0.0 || mem_b >= 1_048_576 {
                     moment_candidates.push((name.as_str(), cpu_r, mem_b));
                 }

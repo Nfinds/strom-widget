@@ -3,15 +3,17 @@
 //! Pure `std::net::TcpStream` HTTP/1.1 client (0 external crates) with a strict SSRF and
 //! CRLF-injection firewall:
 //! - Accepts ONLY RFC 1918 private LAN IPv4 addresses (`10/8`, `172.16/12`, `192.168/16`)
-//!   or `.local` mDNS hostnames that resolve strictly to RFC 1918 IPv4 addresses.
+//!   or `.local` mDNS hostnames whose resolved IPv4 addresses are ALL RFC 1918 private LAN.
 //! - Rejects loopback, cloud metadata (`169.254/16`), CGNAT (`100.64/10`), public IPs,
 //!   IPv6 literals, credentials, paths, whitespace, and control characters.
-//! - Enforces 1000 ms connect/read/write timeouts, 16 KiB response cap, HTTP 200-only
-//!   (no redirects), bounded chunked transfer decoding, and `0..=4000 W` sanity bounds.
-//! - Spawns ZERO background threads when disabled or host is empty.
+//! - Enforces a single total wall-clock 1000 ms read deadline (no slow-trickle hang),
+//!   `Content-Length` & `Transfer-Encoding: chunked` early completion, 16 KiB hard cap,
+//!   strict `HTTP/1.0|1.1` + exact `"200"` (no redirects), and `0..=4000 W` sanity bounds.
+//! - Spawns ZERO background threads when disabled or host is invalid/empty, with `Drop` cleanup.
 
+use crate::i18n::t;
 use crate::power::SmartPlugConfig;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -70,33 +72,57 @@ pub fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
 pub fn validate_smartplug_host(raw: &str) -> Result<ValidatedPlugHost, String> {
     // Reject any ASCII control character (including \r, \n, \t, \0) before trimming.
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("Invalid control character in host".to_string());
+        return Err(t(
+            "Ung\u{00fc}ltiges Steuerzeichen im Hostnamen",
+            "Invalid control character in host",
+        )
+        .to_string());
     }
     let trimmed = raw.trim_matches(' ');
     if trimmed.is_empty() || trimmed.len() > 253 {
-        return Err("Host must be between 1 and 253 characters".to_string());
+        return Err(t(
+            "Host muss zwischen 1 und 253 Zeichen lang sein",
+            "Host must be between 1 and 253 characters",
+        )
+        .to_string());
     }
     // Strict ASCII allowlist blocks spaces, /, ?, #, @, %, [, ], credentials, and injection chars.
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
     {
-        return Err("Host contains disallowed characters".to_string());
+        return Err(t(
+            "Host enth\u{00e4}lt unzul\u{00e4}ssige Zeichen",
+            "Host contains disallowed characters",
+        )
+        .to_string());
     }
 
     let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
     if colon_count > 1 {
-        return Err("IPv6 literals and multiple colons are not allowed".to_string());
+        return Err(t(
+            "IPv6-Literale und mehrere Doppelpunkte sind nicht erlaubt",
+            "IPv6 literals and multiple colons are not allowed",
+        )
+        .to_string());
     }
     let (host_part, port) = if let Some((h, p_str)) = trimmed.split_once(':') {
         if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Invalid port number".to_string());
+            return Err(t("Ung\u{00fc}ltige Portnummer", "Invalid port number").to_string());
         }
-        let p: u16 = p_str
-            .parse()
-            .map_err(|_| "Port out of range (1..=65535)".to_string())?;
+        let p: u16 = p_str.parse().map_err(|_| {
+            t(
+                "Port au\u{00df}erhalb des Bereichs (1..=65535)",
+                "Port out of range (1..=65535)",
+            )
+            .to_string()
+        })?;
         if p == 0 {
-            return Err("Port must be between 1 and 65535".to_string());
+            return Err(t(
+                "Port muss zwischen 1 und 65535 liegen",
+                "Port must be between 1 and 65535",
+            )
+            .to_string());
         }
         (h, p)
     } else {
@@ -104,7 +130,7 @@ pub fn validate_smartplug_host(raw: &str) -> Result<ValidatedPlugHost, String> {
     };
 
     if host_part.is_empty() || host_part.len() > 253 {
-        return Err("Hostname is empty".to_string());
+        return Err(t("Hostname ist leer", "Hostname is empty").to_string());
     }
 
     // Branch 1: IPv4 literal (strictly RFC 1918 private LAN).
@@ -116,7 +142,11 @@ pub fn validate_smartplug_host(raw: &str) -> Result<ValidatedPlugHost, String> {
                 is_mdns: false,
             });
         }
-        return Err("Only private LAN IPv4 addresses are allowed".to_string());
+        return Err(t(
+            "Nur private LAN-IPv4-Adressen sind erlaubt",
+            "Only private LAN IPv4 addresses are allowed",
+        )
+        .to_string());
     }
 
     // Branch 2: `.local` mDNS hostname (valid DNS labels, no empty `..`, no leading/trailing `-`).
@@ -124,20 +154,32 @@ pub fn validate_smartplug_host(raw: &str) -> Result<ValidatedPlugHost, String> {
     if lower.ends_with(".local") {
         let labels: Vec<&str> = lower.split('.').collect();
         if labels.len() < 2 {
-            return Err("Invalid .local hostname".to_string());
+            return Err(t("Ung\u{00fc}ltiger .local-Hostname", "Invalid .local hostname").to_string());
         }
         for label in &labels {
             if label.is_empty() || label.len() > 63 {
-                return Err("Invalid DNS label in .local hostname".to_string());
+                return Err(t(
+                    "Ung\u{00fc}ltiges DNS-Label im .local-Hostnamen",
+                    "Invalid DNS label in .local hostname",
+                )
+                .to_string());
             }
             if label.starts_with('-') || label.ends_with('-') {
-                return Err("DNS labels cannot start or end with '-'".to_string());
+                return Err(t(
+                    "DNS-Labels d\u{00fc}rfen nicht mit '-' beginnen oder enden",
+                    "DNS labels cannot start or end with '-'",
+                )
+                .to_string());
             }
             if !label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
-                return Err("Invalid character in DNS label".to_string());
+                return Err(t(
+                    "Ung\u{00fc}ltiges Zeichen im DNS-Label",
+                    "Invalid character in DNS label",
+                )
+                .to_string());
             }
         }
         return Ok(ValidatedPlugHost {
@@ -147,22 +189,61 @@ pub fn validate_smartplug_host(raw: &str) -> Result<ValidatedPlugHost, String> {
         });
     }
 
-    Err("Host must be a private LAN IPv4 address or .local hostname".to_string())
+    Err(t(
+        "Nur private LAN-IPv4 oder .local-Hostname erlaubt",
+        "Host must be a private LAN IPv4 address or .local hostname",
+    )
+    .to_string())
+}
+
+/// Filters DNS resolution results strictly for private LAN IPv4 addresses:
+/// - Ignores IPv6 AAAA records (common with mDNS).
+/// - Rejects the ENTIRE resolution if ANY resolved IPv4 address lies outside RFC 1918.
+/// - Rejects if zero private IPv4 addresses remain.
+pub(crate) fn filter_resolved_lan_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut v4_addrs = Vec::new();
+    for sa in addrs {
+        if let IpAddr::V4(v4) = sa.ip() {
+            if !is_private_lan_ipv4(v4) {
+                return Err(t(
+                    "Host l\u{00f6}st au\u{00df}erhalb des privaten LAN auf",
+                    "Host resolved outside private LAN",
+                )
+                .to_string());
+            }
+            v4_addrs.push(sa);
+        }
+    }
+    if v4_addrs.is_empty() {
+        return Err(t(
+            "Host l\u{00f6}st au\u{00df}erhalb des privaten LAN auf",
+            "Host resolved outside private LAN",
+        )
+        .to_string());
+    }
+    Ok(v4_addrs)
 }
 
 fn validate_watts(w: f64) -> Result<f64, String> {
     if w.is_finite() && (0.0..=MAX_VALID_WATTS).contains(&w) {
         Ok(w)
     } else {
-        Err(format!("Power reading out of range (0..={MAX_VALID_WATTS:.0} W)"))
+        Err(tr!(
+            "Leistungswert au\u{00df}erhalb des Bereichs (0..={:.0} W)",
+            "Power reading out of range (0..={:.0} W)",
+            MAX_VALID_WATTS
+        ))
     }
 }
 
 /// Extracts active wattage from a Shelly Gen2/Gen3 `/rpc/Shelly.GetStatus` JSON payload.
 /// Tries `switch:0.apower` -> `pm1:0.apower` -> `em1:0.act_power` -> `em:0.total_act_power`.
 pub fn parse_shelly_gen2_watts(json_body: &str) -> Result<f64, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(json_body).map_err(|_| "Invalid Shelly JSON response".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(json_body).map_err(|_| {
+        t("Ung\u{00fc}ltige Shelly-JSON-Antwort", "Invalid Shelly JSON response").to_string()
+    })?;
     let val = root
         .get("switch:0")
         .and_then(|v| v.get("apower"))
@@ -182,42 +263,77 @@ pub fn parse_shelly_gen2_watts(json_body: &str) -> Result<f64, String> {
                 .and_then(|v| v.get("total_act_power"))
                 .and_then(|v| v.as_f64())
         })
-        .ok_or_else(|| "No Shelly power field found in JSON".to_string())?;
+        .ok_or_else(|| {
+            t(
+                "Kein Shelly-Leistungsfeld im JSON gefunden",
+                "No Shelly power field found in JSON",
+            )
+            .to_string()
+        })?;
     validate_watts(val)
 }
 
 /// Extracts active wattage from a Tasmota `/cm?cmnd=Status%208` JSON payload.
 /// Supports scalar `StatusSNS.ENERGY.Power` or summing a multi-channel numeric array.
 pub fn parse_tasmota_watts(json_body: &str) -> Result<f64, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(json_body).map_err(|_| "Invalid Tasmota JSON response".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(json_body).map_err(|_| {
+        t("Ung\u{00fc}ltige Tasmota-JSON-Antwort", "Invalid Tasmota JSON response").to_string()
+    })?;
     let power = root
         .get("StatusSNS")
         .and_then(|v| v.get("ENERGY"))
         .and_then(|v| v.get("Power"))
-        .ok_or_else(|| "Missing StatusSNS.ENERGY.Power in JSON".to_string())?;
+        .ok_or_else(|| {
+            t(
+                "Feld StatusSNS.ENERGY.Power fehlt im JSON",
+                "Missing StatusSNS.ENERGY.Power in JSON",
+            )
+            .to_string()
+        })?;
 
     let w = match power {
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| "Non-finite Tasmota power number".to_string())?,
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| {
+            t(
+                "Ung\u{00fc}ltiger Tasmota-Leistungswert",
+                "Non-finite Tasmota power number",
+            )
+            .to_string()
+        })?,
         serde_json::Value::Array(arr) => {
             if arr.is_empty() {
-                return Err("Empty Tasmota Power array".to_string());
+                return Err(t(
+                    "Leeres Tasmota-Power-Array",
+                    "Empty Tasmota Power array",
+                )
+                .to_string());
             }
             let mut sum = 0.0_f64;
             for item in arr {
-                let v = item
-                    .as_f64()
-                    .ok_or_else(|| "Non-numeric element in Tasmota Power array".to_string())?;
+                let v = item.as_f64().ok_or_else(|| {
+                    t(
+                        "Nicht-numerischer Wert im Tasmota-Power-Array",
+                        "Non-numeric element in Tasmota Power array",
+                    )
+                    .to_string()
+                })?;
                 if !v.is_finite() || v < 0.0 {
-                    return Err("Invalid negative or non-finite Tasmota channel power".to_string());
+                    return Err(t(
+                        "Ung\u{00fc}ltiger negativer Tasmota-Kanalwert",
+                        "Invalid negative or non-finite Tasmota channel power",
+                    )
+                    .to_string());
                 }
                 sum += v;
             }
             sum
         }
-        _ => return Err("Unsupported Tasmota Power JSON type".to_string()),
+        _ => {
+            return Err(t(
+                "Nicht unterst\u{00fc}tzter JSON-Typ f\u{00fc}r Tasmota Power",
+                "Unsupported Tasmota Power JSON type",
+            )
+            .to_string());
+        }
     };
     validate_watts(w)
 }
@@ -226,114 +342,255 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Pure bounded HTTP/1.1 `Transfer-Encoding: chunked` decoder (strict 16 KiB output cap).
-fn decode_chunked_body(raw: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkScanState {
+    Complete(Vec<u8>),
+    Incomplete,
+}
+
+/// Pure bounded HTTP/1.1 `Transfer-Encoding: chunked` scanner/decoder (strict 16 KiB output cap).
+/// Requires a complete terminating zero-chunk (`0\r\n\r\n`, or `0\r\n<trailers>\r\n\r\n`).
+fn scan_chunked_body(raw: &[u8], max_out: usize) -> Result<ChunkScanState, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
 
     loop {
-        let rem = raw
-            .get(pos..)
-            .ok_or_else(|| "Unexpected end of chunked stream".to_string())?;
-        let line_end = find_subslice(rem, b"\r\n")
-            .ok_or_else(|| "Malformed chunk size line".to_string())?;
-        let line_str = std::str::from_utf8(&rem[..line_end])
-            .map_err(|_| "Non-UTF-8 chunk size line".to_string())?;
+        let Some(rem) = raw.get(pos..) else {
+            return Ok(ChunkScanState::Incomplete);
+        };
+        let Some(line_end) = find_subslice(rem, b"\r\n") else {
+            return Ok(ChunkScanState::Incomplete);
+        };
+        let line_str = std::str::from_utf8(&rem[..line_end]).map_err(|_| {
+            t(
+                "Ung\u{00fc}ltige Chunk-Gr\u{00f6}\u{00df}enzeile",
+                "Non-UTF-8 chunk size line",
+            )
+            .to_string()
+        })?;
         let size_hex = line_str
             .split(';')
             .next()
             .unwrap_or("")
             .trim_matches(|c: char| c == ' ' || c == '\t');
-        if size_hex.is_empty() || size_hex.len() > 8 || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        if size_hex.is_empty()
+            || size_hex.len() > 8
+            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err("Invalid hex chunk size".to_string());
+            return Err(t(
+                "Ung\u{00fc}ltige Hex-Chunk-Gr\u{00f6}\u{00df}e",
+                "Invalid hex chunk size",
+            )
+            .to_string());
         }
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "Overflow parsing chunk size".to_string())?;
-        pos = pos
-            .checked_add(line_end + 2)
-            .ok_or_else(|| "Chunk offset overflow".to_string())?;
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            t("Chunk-Gr\u{00f6}\u{00df}en\u{00fc}berlauf", "Overflow parsing chunk size").to_string()
+        })?;
+        pos = pos.checked_add(line_end + 2).ok_or_else(|| {
+            t("Chunk-Offset-\u{00dc}berlauf", "Chunk offset overflow").to_string()
+        })?;
 
         if chunk_len == 0 {
-            return Ok(out);
+            let tail = raw.get(pos..).unwrap_or(&[]);
+            // RFC 9112: empty trailer ends immediately with `\r\n`, non-empty trailers end with `\r\n\r\n`.
+            if tail.starts_with(b"\r\n") || find_subslice(tail, b"\r\n\r\n").is_some() {
+                return Ok(ChunkScanState::Complete(out));
+            }
+            return Ok(ChunkScanState::Incomplete);
         }
 
-        let new_len = out
-            .len()
-            .checked_add(chunk_len)
-            .ok_or_else(|| "Chunked body size overflow".to_string())?;
+        let new_len = out.len().checked_add(chunk_len).ok_or_else(|| {
+            t("Chunk-Gr\u{00f6}\u{00df}en\u{00fc}berlauf", "Chunked body size overflow").to_string()
+        })?;
         if new_len > max_out {
-            return Err("Chunked response exceeded 16 KiB limit".to_string());
+            return Err(t(
+                "Chunked-Antwort \u{00fc}berschreitet 16-KiB-Limit",
+                "Chunked response exceeded 16 KiB limit",
+            )
+            .to_string());
         }
 
-        let data_end = pos
-            .checked_add(chunk_len)
-            .ok_or_else(|| "Chunk bounds overflow".to_string())?;
+        let data_end = pos.checked_add(chunk_len).ok_or_else(|| {
+            t("Chunk-Bereichs\u{00fc}berlauf", "Chunk bounds overflow").to_string()
+        })?;
         if data_end + 2 > raw.len() {
-            return Err("Truncated chunk payload".to_string());
+            return Ok(ChunkScanState::Incomplete);
         }
         if &raw[data_end..data_end + 2] != b"\r\n" {
-            return Err("Missing CRLF after chunk payload".to_string());
+            return Err(t(
+                "Fehlendes CRLF nach Chunk-Daten",
+                "Missing CRLF after chunk payload",
+            )
+            .to_string());
         }
         out.extend_from_slice(&raw[pos..data_end]);
         pos = data_end + 2;
     }
 }
 
-/// Parses an HTTP/1.x response buffer into `(status_code, utf8_body)`, decoding
-/// `Transfer-Encoding: chunked` when present and enforcing the 16 KiB size cap.
-pub fn decode_http_response_body(raw: &[u8]) -> Result<(u16, String), String> {
-    if raw.is_empty() {
-        return Err("Empty HTTP response".to_string());
+fn decode_chunked_body(raw: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    match scan_chunked_body(raw, max_out)? {
+        ChunkScanState::Complete(bytes) => Ok(bytes),
+        ChunkScanState::Incomplete => Err(t(
+            "Unvollst\u{00e4}ndige Chunked-Antwort",
+            "Incomplete chunked response",
+        )
+        .to_string()),
     }
-    if raw.len() > MAX_RESPONSE_BYTES {
-        return Err("HTTP response exceeded 16 KiB limit".to_string());
-    }
+}
 
-    let (hdr_bytes, body_bytes) = if let Some(idx) = find_subslice(raw, b"\r\n\r\n") {
-        (&raw[..idx], &raw[idx + 4..])
-    } else if let Some(idx) = find_subslice(raw, b"\n\n") {
-        (&raw[..idx], &raw[idx + 2..])
-    } else {
-        return Err("Incomplete HTTP headers".to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedHeaderFraming {
+    Chunked,
+    ContentLength(usize),
+    CloseDelimited,
+}
+
+struct ParsedHeaders {
+    status: u16,
+    framing: ParsedHeaderFraming,
+    header_end: usize,
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    find_subslice(raw, b"\r\n\r\n")
+        .map(|idx| (idx, idx + 4))
+        .or_else(|| find_subslice(raw, b"\n\n").map(|idx| (idx, idx + 2)))
+}
+
+fn parse_http_headers(raw: &[u8]) -> Result<Option<ParsedHeaders>, String> {
+    let Some((hdr_end_idx, body_start)) = find_header_end(raw) else {
+        return Ok(None);
     };
-
-    let hdr_str = std::str::from_utf8(hdr_bytes)
-        .map_err(|_| "Non-UTF-8 HTTP headers".to_string())?;
+    let hdr_bytes = &raw[..hdr_end_idx];
+    let hdr_str = std::str::from_utf8(hdr_bytes).map_err(|_| {
+        t("HTTP-Header sind kein g\u{00fc}ltiges UTF-8", "Non-UTF-8 HTTP headers").to_string()
+    })?;
     let mut lines = hdr_str.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "Missing HTTP status line".to_string())?;
+    let status_line = lines.next().ok_or_else(|| {
+        t("HTTP-Statuszeile fehlt", "Missing HTTP status line").to_string()
+    })?;
     let mut parts = status_line.split_whitespace();
     let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
-        return Err("Unsupported HTTP version".to_string());
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(t("Nicht unterst\u{00fc}tzte HTTP-Version", "Unsupported HTTP version").to_string());
     }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "Invalid HTTP status code".to_string())?;
+    let status_token = parts.next().unwrap_or("");
+    if status_token.len() != 3
+        || status_token.starts_with('0')
+        || !status_token.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(t("Ung\u{00fc}ltiger HTTP-Statuscode", "Invalid HTTP status code").to_string());
+    }
+    let status: u16 = status_token.parse().map_err(|_| {
+        t("Ung\u{00fc}ltiger HTTP-Statuscode", "Invalid HTTP status code").to_string()
+    })?;
 
     let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            } else if key.eq_ignore_ascii_case("content-length") {
+                for tok in v.split(',') {
+                    let s = tok.trim();
+                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(t(
+                            "Ung\u{00fc}ltiger Content-Length-Header",
+                            "Invalid Content-Length header",
+                        )
+                        .to_string());
+                    }
+                    let parsed: usize = s.parse().map_err(|_| {
+                        t(
+                            "Ung\u{00fc}ltiger Content-Length-Header",
+                            "Invalid Content-Length header",
+                        )
+                        .to_string()
+                    })?;
+                    if let Some(prev) = content_len {
+                        if prev != parsed {
+                            return Err(t(
+                                "Widerspr\u{00fc}chliche Content-Length-Header",
+                                "Conflicting Content-Length headers",
+                            )
+                            .to_string());
+                        }
+                    } else {
+                        content_len = Some(parsed);
+                    }
+                }
             }
         }
     }
 
-    let decoded_body = if is_chunked {
-        decode_chunked_body(body_bytes, MAX_RESPONSE_BYTES)?
+    let framing = if is_chunked {
+        ParsedHeaderFraming::Chunked
+    } else if let Some(cl) = content_len {
+        let total = body_start.checked_add(cl).ok_or_else(|| {
+            t(
+                "Antwort \u{00fc}berschreitet 16-KiB-Limit",
+                "HTTP response exceeded 16 KiB limit",
+            )
+            .to_string()
+        })?;
+        if total > MAX_RESPONSE_BYTES {
+            return Err(t(
+                "Antwort \u{00fc}berschreitet 16-KiB-Limit",
+                "HTTP response exceeded 16 KiB limit",
+            )
+            .to_string());
+        }
+        ParsedHeaderFraming::ContentLength(cl)
     } else {
-        body_bytes.to_vec()
+        ParsedHeaderFraming::CloseDelimited
     };
 
-    let body_str = String::from_utf8(decoded_body)
-        .map_err(|_| "HTTP body is not valid UTF-8".to_string())?;
-    Ok((status, body_str))
+    Ok(Some(ParsedHeaders {
+        status,
+        framing,
+        header_end: body_start,
+    }))
+}
+
+/// Parses an HTTP/1.0 or HTTP/1.1 response buffer into `(status_code, utf8_body)`, decoding
+/// `Transfer-Encoding: chunked`, validating `Content-Length`, and enforcing the 16 KiB cap.
+pub fn decode_http_response_body(raw: &[u8]) -> Result<(u16, String), String> {
+    if raw.is_empty() {
+        return Err(t("Leere HTTP-Antwort", "Empty HTTP response").to_string());
+    }
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return Err(t(
+            "Antwort \u{00fc}berschreitet 16-KiB-Limit",
+            "HTTP response exceeded 16 KiB limit",
+        )
+        .to_string());
+    }
+
+    let parsed = parse_http_headers(raw)?.ok_or_else(|| {
+        t("Unvollst\u{00e4}ndige HTTP-Header", "Incomplete HTTP headers").to_string()
+    })?;
+    let body_bytes = &raw[parsed.header_end..];
+
+    let decoded_body = match parsed.framing {
+        ParsedHeaderFraming::Chunked => decode_chunked_body(body_bytes, MAX_RESPONSE_BYTES)?,
+        ParsedHeaderFraming::ContentLength(cl) => {
+            if body_bytes.len() < cl {
+                return Err(t("Abgeschnittene HTTP-Antwort", "Truncated HTTP response").to_string());
+            }
+            body_bytes[..cl].to_vec()
+        }
+        ParsedHeaderFraming::CloseDelimited => body_bytes.to_vec(),
+    };
+
+    let body_str = String::from_utf8(decoded_body).map_err(|_| {
+        t("HTTP-Antwort ist kein g\u{00fc}ltiges UTF-8", "HTTP body is not valid UTF-8").to_string()
+    })?;
+    Ok((parsed.status, body_str))
 }
 
 /// Internal socket transport used by production (`fetch_smartplug_watts`) after SSRF
@@ -343,10 +600,19 @@ pub(crate) fn fetch_from_socket_addr(
     addr: SocketAddr,
     host_hdr: &str,
 ) -> Result<f64, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("Connection failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    fetch_from_socket_addr_with_timeout(kind, addr, host_hdr, IO_TIMEOUT)
+}
+
+fn fetch_from_socket_addr_with_timeout(
+    kind: SmartPlugKind,
+    addr: SocketAddr,
+    host_hdr: &str,
+    io_timeout: Duration,
+) -> Result<f64, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
+        tr!("Verbindung fehlgeschlagen: {}", "Connection failed: {}", e)
+    })?;
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
@@ -355,21 +621,81 @@ pub(crate) fn fetch_from_socket_addr(
     );
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| format!("Write failed: {e}"))?;
+        .map_err(|e| tr!("Senden fehlgeschlagen: {}", "Write failed: {}", e))?;
     let _ = stream.flush();
 
+    let deadline = Instant::now() + io_timeout;
     let mut buf = Vec::with_capacity(2048);
-    stream
-        .take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Read failed: {e}"))?;
-    if buf.len() > MAX_RESPONSE_BYTES {
-        return Err("Response exceeded 16 KiB cap".to_string());
+    let mut scratch = [0u8; 2048];
+    let mut parsed_headers: Option<ParsedHeaders> = None;
+
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(t(
+                "Zeit\u{00fc}berschreitung beim Lesen vom Smart Plug",
+                "Timed out reading from Smart Plug",
+            )
+            .to_string());
+        };
+        if rem.is_zero() {
+            return Err(t(
+                "Zeit\u{00fc}berschreitung beim Lesen vom Smart Plug",
+                "Timed out reading from Smart Plug",
+            )
+            .to_string());
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                    return Err(t(
+                        "Antwort \u{00fc}berschreitet 16-KiB-Limit",
+                        "Response exceeded 16 KiB cap",
+                    )
+                    .to_string());
+                }
+                buf.extend_from_slice(&scratch[..n]);
+
+                if parsed_headers.is_none() {
+                    parsed_headers = parse_http_headers(&buf)?;
+                }
+                if let Some(ref hdrs) = parsed_headers {
+                    match hdrs.framing {
+                        ParsedHeaderFraming::ContentLength(cl) => {
+                            if buf.len() >= hdrs.header_end + cl {
+                                break;
+                            }
+                        }
+                        ParsedHeaderFraming::Chunked => {
+                            if let ChunkScanState::Complete(_) =
+                                scan_chunked_body(&buf[hdrs.header_end..], MAX_RESPONSE_BYTES)?
+                            {
+                                break;
+                            }
+                        }
+                        ParsedHeaderFraming::CloseDelimited => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(t(
+                    "Zeit\u{00fc}berschreitung beim Lesen vom Smart Plug",
+                    "Timed out reading from Smart Plug",
+                )
+                .to_string());
+            }
+            Err(e) => {
+                return Err(tr!("Lesefehler: {}", "Read failed: {}", e));
+            }
+        }
     }
 
     let (status, body) = decode_http_response_body(&buf)?;
     if status != 200 {
-        return Err(format!("HTTP {status}"));
+        return Err(tr!("HTTP-Fehler {}", "HTTP {}", status));
     }
 
     match kind {
@@ -378,7 +704,7 @@ pub(crate) fn fetch_from_socket_addr(
     }
 }
 
-/// Validates host, re-validates resolved IPv4 addresses against RFC 1918 (post-DNS
+/// Validates host, re-validates ALL resolved IPv4 addresses against RFC 1918 (post-DNS
 /// rebinding defense), and fetches active wall watts over plain HTTP/1.1.
 pub fn fetch_smartplug_watts(kind: SmartPlugKind, raw_host: &str) -> Result<f64, String> {
     let validated = validate_smartplug_host(raw_host)?;
@@ -386,22 +712,26 @@ pub fn fetch_smartplug_watts(kind: SmartPlugKind, raw_host: &str) -> Result<f64,
         let ip: Ipv4Addr = validated
             .host
             .parse()
-            .map_err(|_| "Invalid IPv4 host".to_string())?;
+            .map_err(|_| t("Ung\u{00fc}ltige IPv4-Adresse", "Invalid IPv4 host").to_string())?;
         if !is_private_lan_ipv4(ip) {
-            return Err("Host resolved outside private LAN".to_string());
+            return Err(t(
+                "Host l\u{00f6}st au\u{00df}erhalb des privaten LAN auf",
+                "Host resolved outside private LAN",
+            )
+            .to_string());
         }
         vec![SocketAddr::new(IpAddr::V4(ip), validated.port)]
     } else {
         let resolved = (validated.host.as_str(), validated.port)
             .to_socket_addrs()
-            .map_err(|e| format!("DNS resolve failed: {e}"))?;
-        let filtered: Vec<SocketAddr> = resolved
-            .filter(|sa| matches!(sa.ip(), IpAddr::V4(v4) if is_private_lan_ipv4(v4)))
-            .collect();
-        if filtered.is_empty() {
-            return Err("Host resolved outside private LAN".to_string());
-        }
-        filtered
+            .map_err(|e| {
+                tr!(
+                    "DNS-Aufl\u{00f6}sung fehlgeschlagen: {}",
+                    "DNS resolve failed: {}",
+                    e
+                )
+            })?;
+        filter_resolved_lan_addrs(resolved)?
     };
 
     let host_hdr = if validated.port == 80 {
@@ -410,7 +740,7 @@ pub fn fetch_smartplug_watts(kind: SmartPlugKind, raw_host: &str) -> Result<f64,
         format!("{}:{}", validated.host, validated.port)
     };
 
-    let mut last_err = "Connection failed".to_string();
+    let mut last_err = t("Verbindung fehlgeschlagen", "Connection failed").to_string();
     for addr in addrs {
         match fetch_from_socket_addr(kind, addr, &host_hdr) {
             Ok(w) => return Ok(w),
@@ -430,7 +760,8 @@ struct PollerShared {
 }
 
 /// Manages the opt-in background `smartplug-poller` thread.
-/// Guarantees ZERO spawned threads when disabled or when `host` is empty.
+/// Guarantees ZERO spawned threads when disabled or when `host` is invalid/empty,
+/// and cleanly shuts down its thread on `Drop`.
 pub struct SmartPlugPoller {
     shared: Arc<Mutex<PollerShared>>,
     wake: Arc<Condvar>,
@@ -454,19 +785,38 @@ impl SmartPlugPoller {
     }
 
     /// Synchronizes poller state with `SmartPlugConfig`, spawning the dedicated thread ONLY
-    /// when `cfg.enabled && !cfg.host.trim().is_empty()`.
+    /// when `cfg.enabled && validate_smartplug_host(cfg.host.trim()).is_ok()`.
+    /// Zero allocations on the disabled fast path.
     pub fn sync_config(&self, cfg: &SmartPlugConfig) {
-        let trimmed_host = cfg.host.trim().to_string();
-        let want_active = cfg.enabled && !trimmed_host.is_empty() && !self.shutdown.load(Ordering::Acquire);
+        if !cfg.enabled || self.shutdown.load(Ordering::Acquire) {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.enabled || g.latest.is_some() {
+                g.enabled = false;
+                g.config_gen = g.config_gen.wrapping_add(1);
+                g.latest = None;
+                self.wake.notify_all();
+            }
+            return;
+        }
+
+        let trimmed_host = cfg.host.trim();
+        let want_active = validate_smartplug_host(trimmed_host).is_ok();
         let next_kind = SmartPlugKind::from_str_id(&cfg.kind);
 
         let should_spawn = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = g.enabled != want_active || g.kind != next_kind || g.host != trimmed_host;
+            let changed = g.enabled != want_active
+                || g.kind != next_kind
+                || (want_active && g.host != trimmed_host);
             if changed {
                 g.enabled = want_active;
                 g.kind = next_kind;
-                g.host = trimmed_host;
+                if want_active {
+                    g.host.clear();
+                    g.host.push_str(trimmed_host);
+                } else {
+                    g.host.clear();
+                }
                 g.config_gen = g.config_gen.wrapping_add(1);
                 g.latest = None;
                 self.wake.notify_all();
@@ -519,6 +869,12 @@ impl SmartPlugPoller {
             g.latest = None;
         }
         self.wake.notify_all();
+    }
+}
+
+impl Drop for SmartPlugPoller {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -591,7 +947,7 @@ fn run_poller_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv6Addr, TcpListener};
 
     fn spawn_mock_http(response: Vec<u8>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
@@ -653,13 +1009,34 @@ mod tests {
         }
 
         let p1 = validate_smartplug_host("192.168.1.50").expect("192.168.1.50");
-        assert_eq!(p1, ValidatedPlugHost { host: "192.168.1.50".into(), port: 80, is_mdns: false });
+        assert_eq!(
+            p1,
+            ValidatedPlugHost {
+                host: "192.168.1.50".into(),
+                port: 80,
+                is_mdns: false
+            }
+        );
 
         let p2 = validate_smartplug_host("10.0.0.12:8080").expect("10.0.0.12:8080");
-        assert_eq!(p2, ValidatedPlugHost { host: "10.0.0.12".into(), port: 8080, is_mdns: false });
+        assert_eq!(
+            p2,
+            ValidatedPlugHost {
+                host: "10.0.0.12".into(),
+                port: 8080,
+                is_mdns: false
+            }
+        );
 
         let p3 = validate_smartplug_host("172.16.5.9").expect("172.16.5.9");
-        assert_eq!(p3, ValidatedPlugHost { host: "172.16.5.9".into(), port: 80, is_mdns: false });
+        assert_eq!(
+            p3,
+            ValidatedPlugHost {
+                host: "172.16.5.9".into(),
+                port: 80,
+                is_mdns: false
+            }
+        );
 
         let p4 = validate_smartplug_host("172.31.255.1").expect("172.31.255.1");
         assert_eq!(p4.port, 80);
@@ -673,6 +1050,47 @@ mod tests {
                 is_mdns: true
             }
         );
+    }
+
+    #[test]
+    fn smartplug_errors_are_localized_in_german_and_english() {
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+
+        crate::i18n::set_en(false);
+        let de_host = validate_smartplug_host("8.8.8.8").unwrap_err();
+        assert!(de_host.contains("private LAN"), "de_host={de_host}");
+        let de_range = parse_shelly_gen2_watts(r#"{"switch:0":{"apower":5000}}"#).unwrap_err();
+        assert!(de_range.contains("Leistungswert"), "de_range={de_range}");
+
+        crate::i18n::set_en(true);
+        let en_host = validate_smartplug_host("8.8.8.8").unwrap_err();
+        assert!(en_host.contains("Only private LAN"), "en_host={en_host}");
+        let en_range = parse_shelly_gen2_watts(r#"{"switch:0":{"apower":5000}}"#).unwrap_err();
+        assert!(en_range.contains("Power reading"), "en_range={en_range}");
+
+        crate::i18n::set_en(prev_en);
+    }
+
+    #[test]
+    fn strict_multi_a_record_filter_rejects_mixed_public_or_loopback_ipv4() {
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 80);
+        let pub_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80);
+        let lo_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 80);
+        let v6_ll = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 80);
+
+        // Private IPv4 alongside mDNS IPv6 AAAA succeeds (IPv6 ignored).
+        let ok = filter_resolved_lan_addrs([v6_ll, lan]).expect("private IPv4 + AAAA allowed");
+        assert_eq!(ok, vec![lan]);
+
+        // Mixed RFC 1918 + public IPv4 MUST reject entire resolution.
+        assert!(filter_resolved_lan_addrs([lan, pub_ip]).is_err());
+
+        // Mixed RFC 1918 + loopback IPv4 MUST reject entire resolution.
+        assert!(filter_resolved_lan_addrs([lan, lo_ip]).is_err());
+
+        // IPv6-only resolution with zero IPv4 MUST reject.
+        assert!(filter_resolved_lan_addrs([v6_ll]).is_err());
     }
 
     #[test]
@@ -728,7 +1146,77 @@ mod tests {
     }
 
     #[test]
-    fn mock_tcp_rejects_oversized_response_non_200_and_out_of_range_watts() {
+    fn mock_tcp_keepalive_content_length_returns_fast_and_rejects_truncated_and_trickle() {
+        // (a) Keep-alive server with Content-Length that does NOT close the socket for 2 s:
+        // client MUST stop reading as soon as header_end + content_len bytes arrive (< 400 ms)!
+        let body = r#"{"switch:0":{"apower":211.4}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive mock");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                // Deliberately keep socket open past IO_TIMEOUT.
+                std::thread::sleep(Duration::from_millis(2000));
+            }
+        });
+        let t0 = Instant::now();
+        let w = fetch_from_socket_addr(SmartPlugKind::ShellyGen2, addr, "192.168.1.50")
+            .expect("keepalive Content-Length must succeed immediately");
+        assert!((w - 211.4).abs() < 1e-6);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "keep-alive response took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // (b) Truncated Content-Length body (claims 60 bytes, closes after 15 bytes) MUST error.
+        let trunc_addr = spawn_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n{\"switch:0\":{}".to_vec(),
+        );
+        assert!(fetch_from_socket_addr(SmartPlugKind::ShellyGen2, trunc_addr, "192.168.1.50").is_err());
+
+        // (c) Slow-trickling socket sending 1 byte every 60 ms MUST abort within total wall-clock deadline!
+        let trickle_listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle mock");
+        let trickle_addr = trickle_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = trickle_listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let payload = b"HTTP/1.1 200 OK\r\n\r\n{\"switch:0\":{\"apower\":123.4}}";
+                for &b in payload {
+                    if stream.write_all(&[b]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        });
+        let t_tr = Instant::now();
+        let tr_res = fetch_from_socket_addr_with_timeout(
+            SmartPlugKind::ShellyGen2,
+            trickle_addr,
+            "192.168.1.50",
+            Duration::from_millis(250),
+        );
+        assert!(tr_res.is_err(), "trickling socket must time out");
+        assert!(
+            t_tr.elapsed() < Duration::from_millis(750),
+            "trickling socket exceeded bounded wall-clock timeout: {:?}",
+            t_tr.elapsed()
+        );
+    }
+
+    #[test]
+    fn mock_tcp_rejects_oversized_non_200_bad_http_version_truncated_chunk_and_out_of_range() {
         // 1. > 16 KiB response rejected cleanly without OOM
         let mut huge = b"HTTP/1.1 200 OK\r\n\r\n{\"switch:0\":{\"apower\":100.0,\"pad\":\"".to_vec();
         huge.resize(20_000, b'A');
@@ -746,20 +1234,44 @@ mod tests {
         );
         assert!(fetch_from_socket_addr(SmartPlugKind::ShellyGen2, addr, "192.168.1.50").is_err());
 
-        // 4. Out-of-range > 4000 W rejected
+        // 4. Strict HTTP/1.0|1.1 version & exact 3-digit status token checks
+        assert!(decode_http_response_body(b"HTTP/1.999 200 OK\r\n\r\n{}").is_err());
+        assert!(decode_http_response_body(b"HTTP/1.1 0200 OK\r\n\r\n{}").is_err());
+        assert!(decode_http_response_body(b"HTTP/1.0 200 OK\r\n\r\n{}").is_ok());
+
+        // 5. Truncated chunk terminator (`0\r\n` without final `\r\n`) rejected
+        assert!(decode_http_response_body(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+        )
+        .is_err());
+        // Valid chunked trailer terminated by `\r\n\r\n` accepted
+        let (st, body) = decode_http_response_body(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Check: 1\r\n\r\n",
+        )
+        .expect("chunked with trailer");
+        assert_eq!(st, 200);
+        assert_eq!(body, "{}");
+
+        // 6. Conflicting Content-Length headers rejected
+        assert!(decode_http_response_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"
+        )
+        .is_err());
+
+        // 7. Out-of-range > 4000 W / negative rejected
         assert!(parse_shelly_gen2_watts(r#"{"switch:0":{"apower":4000.1}}"#).is_err());
         assert!(parse_shelly_gen2_watts(r#"{"switch:0":{"apower":-1.0}}"#).is_err());
         assert!(parse_tasmota_watts(r#"{"StatusSNS":{"ENERGY":{"Power":5000}}}"#).is_err());
         assert!(parse_tasmota_watts(r#"{"StatusSNS":{"ENERGY":{"Power":[2500, 2000]}}}"#).is_err());
         assert!(parse_tasmota_watts(r#"{"StatusSNS":{"ENERGY":{"Power":[-5, 100]}}}"#).is_err());
 
-        // 5. Malformed chunked size overflow rejected
+        // 8. Malformed chunked size overflow rejected
         assert!(decode_http_response_body(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n"
         )
         .is_err());
 
-        // 6. Production fetch_smartplug_watts blocks loopback and public IPs end-to-end
+        // 9. Production fetch_smartplug_watts blocks loopback and public IPs end-to-end
         assert!(fetch_smartplug_watts(SmartPlugKind::ShellyGen2, "127.0.0.1:80").is_err());
         assert!(fetch_smartplug_watts(SmartPlugKind::Tasmota, "8.8.8.8").is_err());
         assert!(fetch_smartplug_watts(SmartPlugKind::ShellyGen2, "169.254.169.254").is_err());
@@ -768,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn poller_spawns_zero_threads_when_disabled() {
+    fn poller_spawns_zero_threads_when_disabled_empty_or_invalid_host() {
         let poller = SmartPlugPoller::new();
         let cfg = SmartPlugConfig::default();
         poller.sync_config(&cfg);
@@ -783,6 +1295,20 @@ mod tests {
         };
         poller.sync_config(&empty_host);
         assert!(!poller.shared.lock().unwrap().thread_active);
-        poller.shutdown();
+
+        // Enabled with invalid/public/partial host MUST NOT spawn a thread.
+        for bad in ["1", "192.168.1", "8.8.8.8", "127.0.0.1", "evil.com"] {
+            let bad_cfg = SmartPlugConfig {
+                enabled: true,
+                host: bad.into(),
+                ..Default::default()
+            };
+            poller.sync_config(&bad_cfg);
+            assert!(
+                !poller.shared.lock().unwrap().thread_active,
+                "invalid host '{bad}' must never spawn poller thread"
+            );
+        }
+        // Drop triggers clean shutdown automatically.
     }
 }

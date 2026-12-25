@@ -187,7 +187,45 @@ impl StromWidgetApp {
             });
     }
 
-    pub(crate) fn ask_claude(&mut self, question: &str, spike_idx: Option<usize>, label: &str) {
+    pub(crate) fn build_claude_context(&self, spike_idx: Option<usize>) -> serde_json::Value {
+        // When invoked from an archived session receipt (Summary tab with frozen chart),
+        // attach ONLY that archived session's summary, timeline, and spikes so Claude never
+        // confuses an unrelated live session with the clicked historical moment.
+        if self.active_tab == crate::ActiveTab::Summary {
+            if let Some(ref fz) = self.frozen_chart {
+                let mins: Vec<serde_json::Value> = fz
+                    .points
+                    .iter()
+                    .rev()
+                    .take(180)
+                    .rev()
+                    .map(|p| {
+                        serde_json::json!({
+                            "t": p.t,
+                            "w": p.w.round(),
+                            "cpu": p.cpu.map(f64::round),
+                            "gpu": p.gpu.map(f64::round),
+                            "top": p.top,
+                        })
+                    })
+                    .collect();
+                let spikes: Vec<Spike> = fz.spikes.iter().rev().take(25).cloned().collect();
+                let asked_spike = spike_idx.and_then(|i| fz.spikes.get(i).cloned());
+                return serde_json::json!({
+                    "contextKind": "archivedSession",
+                    "chartLabel": fz.label,
+                    "priceCtPerKwh": self.settings.price_ct,
+                    "currency": self.settings.currency,
+                    "mode": self.settings.mode,
+                    "psuRating": self.settings.psu_rating,
+                    "session": self.active_summary,
+                    "minutes": mins,
+                    "spikes": spikes,
+                    "askedSpike": asked_spike,
+                });
+            }
+        }
+
         let (cur_sum, mins, spikes, asked_spike) = {
             let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             let cur_sum = mgr.current_summary();
@@ -205,7 +243,8 @@ impl StromWidgetApp {
             (cur_sum, mins, spikes, asked_spike)
         };
 
-        let ctx_val = serde_json::json!({
+        serde_json::json!({
+            "contextKind": "liveSession",
             "now": {
                 "totalWatts": self.reading.watts.round(),
                 "measuredWatts": self.reading.measured_w.round(),
@@ -217,6 +256,7 @@ impl StromWidgetApp {
                 "gpuTempC": self.reading.gpu_temp,
                 "cpuSource": self.reading.cpu_source,
                 "gpuSource": self.reading.gpu_source,
+                "wallMeasured": self.reading.wall_measured,
                 "battery": self.reading.battery,
                 "foreground": self.reading.fg,
                 "topProcesses": self.reading.top,
@@ -230,7 +270,11 @@ impl StromWidgetApp {
             "spikes": spikes,
             "askedSpike": asked_spike,
             "system": if self.settings.sys_addon { Some(&self.sys_view) } else { None },
-        });
+        })
+    }
+
+    pub(crate) fn ask_claude(&mut self, question: &str, spike_idx: Option<usize>, label: &str) {
+        let ctx_val = self.build_claude_context(spike_idx);
 
         let hist = {
             let h = self.claude_history.lock().unwrap_or_else(|e| e.into_inner());
