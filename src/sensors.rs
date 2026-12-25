@@ -7,7 +7,7 @@ use crate::gpu_vendors::{select_gpu_reading, VendorGpuProbe, VendorGpuReading};
 use crate::hover_layout::{split_top_and_rest, GroupedAppItem, HoverKind};
 use crate::net_etw::NetEtwMonitor;
 use crate::power::{BatteryInfo, CpuSource, GpuSource, RawSensorSample, TopProcSample};
-use crate::procs::ProcTable;
+use crate::procs::{ProcTable, ProcessEntry};
 use nvml_wrapper::Nvml;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -681,6 +681,12 @@ pub struct RamGroup {
     pub cpu: f64,
     #[serde(default)]
     pub disk_bps: f64,
+    #[serde(default)]
+    pub net_bps: Option<f64>,
+    #[serde(default)]
+    pub rep_pid: u32,
+    #[serde(default)]
+    pub pids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +757,8 @@ pub struct SysMonView {
     pub net_if_type: u32,
     #[serde(default, with = "arc_vec")]
     pub top: Arc<Vec<RamGroup>>,
+    #[serde(default, with = "arc_vec")]
+    pub processes: Arc<Vec<ProcessEntry>>,
     #[serde(default, with = "arc_vec")]
     pub web: Arc<Vec<WebServiceInfo>>,
     #[serde(default, with = "arc_vec")]
@@ -1204,6 +1212,7 @@ impl HardwareSampler {
     }
 
     fn resolve_exe_path_cached(&mut self, pid: u32) -> Option<String> {
+        const MAX_EXE_PATH_CACHE: usize = 256;
         if pid <= 4 {
             return None;
         }
@@ -1212,8 +1221,15 @@ impl HardwareSampler {
         if let Some(cached) = self.exe_path_cache.get(&key) {
             return cached.clone();
         }
-        if self.exe_path_cache.len() >= 128 {
-            self.exe_path_cache.clear();
+        if self.exe_path_cache.len() >= MAX_EXE_PATH_CACHE {
+            self.exe_path_cache.retain(|&(p, c), _| {
+                self.pid_to_meta
+                    .get(&p)
+                    .is_some_and(|&(_, cur_ct)| cur_ct == c)
+            });
+            if self.exe_path_cache.len() >= MAX_EXE_PATH_CACHE {
+                self.exe_path_cache.clear();
+            }
         }
         let resolved = resolve_process_exe_path(pid);
         self.exe_path_cache.insert(key, resolved.clone());
@@ -1837,6 +1853,12 @@ impl HardwareSampler {
         self.last_hw_w = approx_hw_w;
 
         let system_tab_open = port_opts.expanded && port_opts.ports_wanted;
+        let opened_system_now = system_tab_open && !self.ports_were_wanted;
+        let ram_groups_due = self
+            .last_ram_groups_at
+            .is_none_or(|t| now_sample.duration_since(t) >= Duration::from_secs(3));
+        let rebuild_system_procs = sys_addon && system_tab_open && (opened_system_now || ram_groups_due);
+
         let proc_due = self
             .last_proc_sample_at
             .is_none_or(|t| now_sample.duration_since(t) >= COLLAPSED_PROC_INTERVAL);
@@ -1849,6 +1871,9 @@ impl HardwareSampler {
             || proc_due
             || power_jump
             || (port_opts.expanded && port_opts.scan_web_requested);
+
+        let mut system_raw_procs: Vec<ProcessEntry> = Vec::new();
+        let mut system_pids_by_name: HashMap<String, Vec<u32>> = HashMap::new();
 
         let top_vec = if run_full_procs {
             self.last_proc_sample_at = Some(now_sample);
@@ -1875,10 +1900,35 @@ impl HardwareSampler {
                         .insert(clean.to_string(), (proc_info.pid, proc_info.mem));
                 }
 
+                let c = (proc_info.cpu / self.num_cores).clamp(0.0, 100.0);
+                let proc_disk_bps = proc_info.disk_read_bps + proc_info.disk_write_bps;
+
+                if rebuild_system_procs
+                    && (proc_info.mem > 0 || c > 0.05 || proc_disk_bps > 0.0)
+                {
+                    system_raw_procs.push(ProcessEntry {
+                        pid: proc_info.pid,
+                        parent_pid: proc_info.parent_pid,
+                        create_time: proc_info.create_time,
+                        name: clean.to_string(),
+                        title: friendly_process_title(clean),
+                        exe_path: None,
+                        cpu: (c * 10.0).round() / 10.0,
+                        mem: proc_info.mem,
+                        disk_bps: proc_disk_bps,
+                        net_bps: None,
+                    });
+                }
+
                 if is_skip_proc(clean) {
                     continue;
                 }
-                let c = proc_info.cpu / self.num_cores;
+                if rebuild_system_procs {
+                    system_pids_by_name
+                        .entry(clean.to_string())
+                        .or_default()
+                        .push(proc_info.pid);
+                }
                 if c > 0.05 || want_hover_cpu {
                     if let Some(e) = self.cpu_by_name.get_mut(clean) {
                         e.0 += 1;
@@ -1896,8 +1946,7 @@ impl HardwareSampler {
                             .insert(clean.to_string(), (1, proc_info.mem));
                     }
                 }
-                if proc_info.disk_read_bps > 0.0 || proc_info.disk_write_bps > 0.0 || want_hover_disk
-                {
+                if proc_info.disk_read_bps > 0.0 || proc_info.disk_write_bps > 0.0 {
                     if let Some(d) = self.disk_by_name.get_mut(clean) {
                         d.0 += 1;
                         d.1 += proc_info.disk_read_bps;
@@ -1909,6 +1958,15 @@ impl HardwareSampler {
                         );
                     }
                 }
+            }
+
+            // Prune `exe_path_cache` to alive `(pid, create_time)` keys on each full process sample.
+            if !self.exe_path_cache.is_empty() {
+                self.exe_path_cache.retain(|&(pid, ct), _| {
+                    self.pid_to_meta
+                        .get(&pid)
+                        .is_some_and(|&(_, cur_ct)| cur_ct == ct)
+                });
             }
 
             // Keep warm CPU, RAM & Disk top-5 hover details updated from this process sample (zero extra
@@ -2011,13 +2069,11 @@ impl HardwareSampler {
             self.last_sys_view.down = best_down;
             self.last_sys_view.up = best_up;
 
-            // Rebuild `sys_view.top` RAM groups ONLY while expanded & viewing the System tab.
-            let opened_system_now = system_tab_open && !self.ports_were_wanted;
-            let ram_groups_due = self
-                .last_ram_groups_at
-                .is_none_or(|t| now_sample.duration_since(t) >= Duration::from_secs(3));
-            if system_tab_open && (opened_system_now || ram_groups_due) {
+            // Rebuild `sys_view.top` (up to 30 grouped apps) and `sys_view.processes` (up to 150
+            // non-idle PIDs) ONLY while expanded & viewing the System tab (zero idle cost!).
+            if rebuild_system_procs {
                 self.last_ram_groups_at = Some(now_sample);
+                let etw_active = self.net_etw.is_some();
                 let mut all_groups: Vec<RamGroup> = self
                     .mem_by_name
                     .iter()
@@ -2027,6 +2083,17 @@ impl HardwareSampler {
                             .disk_by_name
                             .get(n)
                             .map_or(0.0, |&(_, r, w)| r + w);
+                        let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+                        let pids = system_pids_by_name.remove(n).unwrap_or_default();
+                        let net_bps = etw_active.then(|| {
+                            pids.iter()
+                                .map(|pid| {
+                                    self.last_etw_rates
+                                        .get(pid)
+                                        .map_or(0.0, |&(d, u)| d + u)
+                                })
+                                .sum()
+                        });
                         RamGroup {
                             title: friendly_process_title(n),
                             n: n.clone(),
@@ -2034,6 +2101,9 @@ impl HardwareSampler {
                             mem,
                             cpu: (c * 10.0).round() / 10.0,
                             disk_bps,
+                            net_bps,
+                            rep_pid,
+                            pids,
                         }
                     })
                     .collect();
@@ -2041,6 +2111,17 @@ impl HardwareSampler {
                 for (n, &(count, r, w)) in &self.disk_by_name {
                     if !self.mem_by_name.contains_key(n) && (r + w) > 0.0 {
                         let c = self.cpu_by_name.get(n).map_or(0.0, |&(_, pct)| pct);
+                        let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+                        let pids = system_pids_by_name.remove(n).unwrap_or_default();
+                        let net_bps = etw_active.then(|| {
+                            pids.iter()
+                                .map(|pid| {
+                                    self.last_etw_rates
+                                        .get(pid)
+                                        .map_or(0.0, |&(d, u)| d + u)
+                                })
+                                .sum()
+                        });
                         all_groups.push(RamGroup {
                             title: friendly_process_title(n),
                             n: n.clone(),
@@ -2048,6 +2129,9 @@ impl HardwareSampler {
                             mem: 0,
                             cpu: (c * 10.0).round() / 10.0,
                             disk_bps: r + w,
+                            net_bps,
+                            rep_pid,
+                            pids,
                         });
                     }
                 }
@@ -2056,6 +2140,17 @@ impl HardwareSampler {
                         && !self.disk_by_name.contains_key(n)
                         && pct > 0.0
                     {
+                        let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+                        let pids = system_pids_by_name.remove(n).unwrap_or_default();
+                        let net_bps = etw_active.then(|| {
+                            pids.iter()
+                                .map(|pid| {
+                                    self.last_etw_rates
+                                        .get(pid)
+                                        .map_or(0.0, |&(d, u)| d + u)
+                                })
+                                .sum()
+                        });
                         all_groups.push(RamGroup {
                             title: friendly_process_title(n),
                             n: n.clone(),
@@ -2063,10 +2158,28 @@ impl HardwareSampler {
                             mem: 0,
                             cpu: (pct * 10.0).round() / 10.0,
                             disk_bps: 0.0,
+                            net_bps,
+                            rep_pid,
+                            pids,
                         });
                     }
                 }
-                self.last_sys_view.top = Arc::new(select_top_process_groups(all_groups, 8));
+                self.last_sys_view.top = Arc::new(select_top_process_groups(all_groups, 30));
+
+                if etw_active {
+                    for entry in &mut system_raw_procs {
+                        let bps = self
+                            .last_etw_rates
+                            .get(&entry.pid)
+                            .map_or(0.0, |&(d, u)| d + u);
+                        entry.net_bps = Some(bps);
+                    }
+                }
+                let mut selected_procs = select_top_process_entries(system_raw_procs, 150);
+                for entry in &mut selected_procs {
+                    entry.exe_path = self.resolve_exe_path_cached(entry.pid);
+                }
+                self.last_sys_view.processes = Arc::new(selected_procs);
             }
 
             // Stage 1 & Stage 2 port discovery: NEVER runs while collapsed!
@@ -2730,14 +2843,14 @@ unsafe fn read_pdh_double_array(counter: isize, buf: &mut Vec<u64>) -> Vec<(Stri
     Vec::new()
 }
 
-/// Builds the deduplicated union of top-`per_metric_limit` RAM, CPU, and Disk process groups
-/// (`P1-3`) so sorting by Disk or CPU in the System tab always shows high-I/O or high-CPU
-/// low-RAM utilities (e.g. `robocopy`, `7z`, `cargo`, `git`, `ffmpeg`).
+/// Builds the deduplicated union of top RAM, CPU, and Disk process groups capped at `max_groups`
+/// so sorting by Disk or CPU in the System tab always shows high-I/O or high-CPU low-RAM
+/// utilities (e.g. `robocopy`, `7z`, `cargo`, `git`, `ffmpeg`).
 pub(crate) fn select_top_process_groups(
     groups: Vec<RamGroup>,
-    per_metric_limit: usize,
+    max_groups: usize,
 ) -> Vec<RamGroup> {
-    if groups.is_empty() || per_metric_limit == 0 {
+    if groups.is_empty() || max_groups == 0 {
         return Vec::new();
     }
     let mut by_ram: Vec<usize> = (0..groups.len()).collect();
@@ -2762,26 +2875,93 @@ pub(crate) fn select_top_process_groups(
     });
 
     let mut picked_names: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(per_metric_limit * 3);
-    let mut picked_idx: Vec<usize> = Vec::with_capacity(per_metric_limit * 3);
-    for list in [&by_ram, &by_cpu, &by_disk] {
-        for &idx in list.iter().take(per_metric_limit) {
+        std::collections::HashSet::with_capacity(max_groups);
+    let mut keep = vec![false; groups.len()];
+    let metric_quota = (max_groups / 3).max(2);
+
+    for list in [
+        &by_disk[..by_disk.len().min(metric_quota)],
+        &by_cpu[..by_cpu.len().min(metric_quota)],
+        &by_ram[..],
+    ] {
+        for &idx in list {
+            if picked_names.len() >= max_groups {
+                break;
+            }
             if picked_names.insert(groups[idx].n.clone()) {
-                picked_idx.push(idx);
+                keep[idx] = true;
             }
         }
     }
 
-    let mut keep = vec![false; groups.len()];
-    for idx in picked_idx {
-        keep[idx] = true;
-    }
     let mut out: Vec<RamGroup> = groups
         .into_iter()
         .enumerate()
         .filter_map(|(i, g)| keep[i].then_some(g))
         .collect();
     out.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.n.cmp(&b.n)));
+    out
+}
+
+/// Selects up to `max_entries` non-idle individual PIDs preserving top Disk and CPU movers
+/// alongside top RAM consumers.
+pub(crate) fn select_top_process_entries(
+    entries: Vec<ProcessEntry>,
+    max_entries: usize,
+) -> Vec<ProcessEntry> {
+    if entries.len() <= max_entries {
+        let mut out = entries;
+        out.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.pid.cmp(&b.pid)));
+        return out;
+    }
+    let mut by_ram: Vec<usize> = (0..entries.len()).collect();
+    by_ram.sort_by(|&a, &b| entries[b].mem.cmp(&entries[a].mem).then_with(|| entries[a].pid.cmp(&entries[b].pid)));
+
+    let mut by_cpu: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].cpu > 0.0).collect();
+    by_cpu.sort_by(|&a, &b| {
+        entries[b]
+            .cpu
+            .partial_cmp(&entries[a].cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| entries[a].pid.cmp(&entries[b].pid))
+    });
+
+    let mut by_disk: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].disk_bps > 0.0).collect();
+    by_disk.sort_by(|&a, &b| {
+        entries[b]
+            .disk_bps
+            .partial_cmp(&entries[a].disk_bps)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| entries[a].pid.cmp(&entries[b].pid))
+    });
+
+    let mut keep = vec![false; entries.len()];
+    let mut picked = 0usize;
+    let quota = (max_entries / 4).max(10);
+    for list in [&by_disk, &by_cpu] {
+        for &idx in list.iter().take(quota) {
+            if picked < max_entries && !keep[idx] {
+                keep[idx] = true;
+                picked += 1;
+            }
+        }
+    }
+    for &idx in &by_ram {
+        if picked >= max_entries {
+            break;
+        }
+        if !keep[idx] {
+            keep[idx] = true;
+            picked += 1;
+        }
+    }
+
+    let mut out: Vec<ProcessEntry> = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| keep[i].then_some(e))
+        .collect();
+    out.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.pid.cmp(&b.pid)));
     out
 }
 
@@ -4341,6 +4521,9 @@ mod tests {
                 mem: i * 500_000_000,
                 cpu: 0.5,
                 disk_bps: 0.0,
+                net_bps: None,
+                rep_pid: 1000 + i as u32,
+                pids: vec![1000 + i as u32],
             })
             .collect();
         // Low-RAM, high-Disk utility outside top-8 RAM
@@ -4351,6 +4534,9 @@ mod tests {
             mem: 12_000_000,
             cpu: 2.0,
             disk_bps: 240_000_000.0,
+            net_bps: None,
+            rep_pid: 2001,
+            pids: vec![2001],
         });
         // Low-RAM, high-CPU utility outside top-8 RAM
         groups.push(RamGroup {
@@ -4360,9 +4546,13 @@ mod tests {
             mem: 25_000_000,
             cpu: 48.5,
             disk_bps: 4_000_000.0,
+            net_bps: None,
+            rep_pid: 2002,
+            pids: vec![2002],
         });
 
         let selected = select_top_process_groups(groups, 8);
+        assert!(selected.len() <= 8);
         assert!(
             selected.iter().any(|g| g.n == "robocopy" && g.disk_bps == 240_000_000.0),
             "high-Disk low-RAM robocopy must be included in union"
@@ -4443,6 +4633,7 @@ mod tests {
         assert!(sampler.last_sys_view.all_ports.is_empty());
         assert!(sampler.last_sys_view.web.is_empty());
         assert!(sampler.last_sys_view.top.is_empty());
+        assert!(sampler.last_sys_view.processes.is_empty());
     }
 
     #[test]

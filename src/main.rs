@@ -981,10 +981,16 @@ struct StromWidgetApp {
     chart_range_s: u64, // 900 (15m), 3600 (1h), 0 (Session)
     open_spike_idx: Option<usize>,
 
-    // System tab filter, sort, scan feedback, and clipboard copy feedback
+    // System tab filter, sort, actionable process manager state, scan & copy feedback
     sys_filter: String,
     sys_port_filter: PortFilter,
     proc_sort: ProcSort,
+    proc_grouped: bool,
+    selected_proc_key: Option<(bool, String, u32)>,
+    confirm_kill_tree: Option<((bool, String, u32), Instant)>,
+    proc_action_feedback: Option<(String, bool, Instant)>,
+    selected_proc_priority: Option<(u32, procs::ProcPriority)>,
+    scroll_system_top: bool,
     web_scan_started_at: Option<Instant>,
     copy_feedback: Option<(String, Instant)>,
 
@@ -1729,6 +1735,12 @@ impl StromWidgetApp {
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
             proc_sort: ProcSort::Ram,
+            proc_grouped: true,
+            selected_proc_key: None,
+            confirm_kill_tree: None,
+            proc_action_feedback: None,
+            selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3085,6 +3097,36 @@ mod tests {
         let active_summary = Some(session_mgr.summary_of(&session_mgr.s, "Good night"));
         let mut sys_view = SysMonView::default();
         apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
         let reading = selftest::demo_reading();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
         let shared = Arc::new(Mutex::new(SharedSensorData {
@@ -3136,6 +3178,12 @@ mod tests {
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
             proc_sort: ProcSort::Ram,
+            proc_grouped: true,
+            selected_proc_key: None,
+            confirm_kill_tree: None,
+            proc_action_feedback: None,
+            selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3273,6 +3321,36 @@ mod tests {
         let sessions_cache = session_mgr.list_sessions(20);
         let mut sys_view = SysMonView::default();
         apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
         let reading = selftest::demo_reading();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
         let shared = Arc::new(Mutex::new(SharedSensorData {
@@ -3324,6 +3402,12 @@ mod tests {
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
             proc_sort: ProcSort::Ram,
+            proc_grouped: true,
+            selected_proc_key: None,
+            confirm_kill_tree: None,
+            proc_action_feedback: None,
+            selected_proc_priority: None,
+            scroll_system_top: false,
             web_scan_started_at: None,
             copy_feedback: None,
             hist_period: HistPeriod::Month,
@@ -3450,6 +3534,266 @@ mod tests {
                         assert!(!out.shapes.is_empty());
                     }
                 }
+            }
+        }
+
+        i18n::set_en(prev_en);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_process_manager_fits_all_four_layouts_in_de_and_en_with_expanded_drawer() {
+        let _locale_guard = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+
+        let dir = std::env::temp_dir().join(format!(
+            "strom-widget-headless-proc-mgr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let settings = selftest::demo_settings();
+        let mut session_mgr = SessionManager::new(dir.clone());
+        selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+        selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+        let sessions_cache = session_mgr.list_sessions(20);
+        let mut sys_view = SysMonView::default();
+        apply_demo_system_data(&mut sys_view);
+        // Inject a high-throughput 999.9 MB/s process to verify zero column overflow across all 4 layouts.
+        {
+            let mut top = (*sys_view.top).clone();
+            top.push(sensors::RamGroup {
+                n: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                count: 3,
+                mem: 96_000_000,
+                cpu: 18.4,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+                rep_pid: 8800,
+                pids: vec![8800, 8801, 8802],
+            });
+            sys_view.top = Arc::new(top);
+            let mut procs_list = (*sys_view.processes).clone();
+            procs_list.push(procs::ProcessEntry {
+                pid: 8800,
+                parent_pid: 1000,
+                create_time: 10_300,
+                name: "robocopy".into(),
+                title: "Robocopy Transfer".into(),
+                exe_path: Some(r"C:\Windows\System32\robocopy.exe".into()),
+                cpu: 18.4,
+                mem: 96_000_000,
+                disk_bps: 999.9 * 1_048_576.0,
+                net_bps: Some(999.9 * 1_048_576.0),
+            });
+            sys_view.processes = Arc::new(procs_list);
+        }
+        let reading = selftest::demo_reading();
+        let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let shared = Arc::new(Mutex::new(SharedSensorData {
+            seq: 1,
+            sessions_gen: 0,
+            reading: reading.clone(),
+            has_real_reading: true,
+            high_watt_alert_active: false,
+            sys: sys_view.clone(),
+            settings_snap: settings.clone(),
+            expanded: true,
+            ports_wanted: true,
+            auto_probe_web_uis: false,
+            scan_web_requested: false,
+            wake_now: false,
+            active_monitors: vec!["Main Display".to_string(), "Side Display".to_string()],
+            last_strip_sig: None,
+            ws_trim_at: None,
+        }));
+
+        let mut app = StromWidgetApp {
+            price_input_buf: "35".into(),
+            price_input_valid: true,
+            budget_buf: "45".into(),
+            high_watt_alert_buf: "0".into(),
+            rest_w_buf: "35".into(),
+            psu_w_buf: "750".into(),
+            monitor_w_bufs: vec!["38".into(), "28".into()],
+            applied_theme_id: settings.theme.clone(),
+            settings,
+            session_mgr,
+            io_mu: Arc::new(Mutex::new(())),
+            reading,
+            has_real_reading: true,
+            sys_view,
+            detected_monitors: vec!["Main Display".into(), "Side Display".into()],
+            sensor_shared: shared,
+            sensor_wake: Arc::new(Condvar::new()),
+            probing_allowed: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_sensor_seq: 1,
+            last_sessions_gen: 0,
+            high_watt_alert_active: false,
+            expanded: true,
+            grows_up: true,
+            active_tab: ActiveTab::System,
+            chart_range_s: 900,
+            open_spike_idx: None,
+            sys_filter: String::new(),
+            sys_port_filter: PortFilter::All,
+            proc_sort: ProcSort::Disk,
+            proc_grouped: true,
+            selected_proc_key: None,
+            confirm_kill_tree: None,
+            proc_action_feedback: Some(("Priority set: Normal".into(), false, Instant::now())),
+            selected_proc_priority: Some((4388, procs::ProcPriority::Normal)),
+            scroll_system_top: false,
+            web_scan_started_at: None,
+            copy_feedback: None,
+            hist_period: HistPeriod::Month,
+            hist_cache_key: None,
+            hist_period_cache: None,
+            heatmap_cache_key: None,
+            heatmap_cache: None,
+            sessions_shown: 20,
+            net_month: true,
+            export_note: None,
+            last_export_dir: None,
+            active_summary: None,
+            summary_title: String::new(),
+            summary_fresh: false,
+            summary_return_tab: ActiveTab::Live,
+            frozen_chart: None,
+            shutdown_armed_until: None,
+            shutdown_scheduled: false,
+            settings_dirty_since: None,
+            claude_bar_open: false,
+            claude_input: String::new(),
+            claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
+            claude_history: Arc::new(Mutex::new(Vec::new())),
+            strip_host: None,
+            flyout_hwnd: 0,
+            pending_show_flyout: 0,
+            fonts_loaded: true,
+            monitor_detect_in_flight: Arc::new(AtomicBool::new(false)),
+            last_monitor_detect: None,
+            autostart_check_result: Arc::new(AtomicU8::new(0)),
+            admin_status_note: None,
+            last_rect_sync: None,
+            initial_style_applied: true,
+            strip_drag: None,
+            last_applied_rect: (0, 0, 0, 0, 0),
+            z_state: Arc::new(AtomicU8::new(0)),
+            sessions_cache,
+            self_test_dir: None,
+            self_test_isolated_appdata: None,
+            self_test_step: 0,
+            self_test_timer: Instant::now(),
+            self_test_waiting: false,
+            self_test_settled_frames: 0,
+            self_test_scroll: None,
+            demo_data: true,
+        };
+
+        let ctx = egui::Context::default();
+        for en in [false, true] {
+            i18n::set_en(en);
+            for skin in ["instrument", "rail", "cockpit", "label"] {
+                app.settings.theme = skin.to_string();
+                let pal = ThemePalette::for_id(skin);
+                theme::set_brand(theme::is_brand_theme(skin));
+                theme::apply_visuals(&ctx, &pal);
+                let (ew, eh) = app.expanded_dimensions();
+                let inner_w = ew as f32 - 28.0;
+
+                for (grouped, sort, sel_key, armed) in [
+                    (
+                        true,
+                        ProcSort::Disk,
+                        Some((true, "code".to_string(), 0u32)),
+                        true,
+                    ),
+                    (
+                        true,
+                        ProcSort::Disk,
+                        Some((true, "robocopy".to_string(), 0u32)),
+                        true,
+                    ),
+                    (
+                        false,
+                        ProcSort::Disk,
+                        Some((false, "node".to_string(), 4120u32)),
+                        false,
+                    ),
+                    (
+                        false,
+                        ProcSort::Cpu,
+                        Some((false, "dwm".to_string(), 620u32)),
+                        false,
+                    ),
+                    (
+                        true,
+                        ProcSort::Name,
+                        Some((true, "chrome".to_string(), 0u32)),
+                        false,
+                    ),
+                ] {
+                    app.proc_grouped = grouped;
+                    app.proc_sort = sort;
+                    app.confirm_kill_tree = if armed {
+                        sel_key
+                            .clone()
+                            .map(|k| (k, Instant::now() + Duration::from_secs(4)))
+                    } else {
+                        None
+                    };
+                    app.selected_proc_key = sel_key;
+
+                    let mut max_w = 0.0_f32;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(ew as f32, eh as f32),
+                        )),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)),
+                            )
+                            .show(ctx, |ui| {
+                                app.render_tab_system(ui, ctx, &pal);
+                                max_w = ui.min_rect().width();
+                            });
+                    });
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "empty System shapes for skin={skin} en={en} grouped={grouped} sort={sort:?}"
+                    );
+                    assert!(
+                        max_w <= inner_w + 4.0,
+                        "System process manager horizontal overflow in skin={skin} en={en} grouped={grouped} sort={sort:?}: used {max_w:.1} pt > {inner_w:.1} pt"
+                    );
+                }
+
+                // Verify `scroll_system_top` flag is cleanly consumed when rendering System flyout.
+                app.scroll_system_top = true;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(ew as f32, eh as f32),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_expanded_flyout(ui, ctx, &pal);
+                    });
+                });
+                assert!(
+                    !app.scroll_system_top,
+                    "scroll_system_top should be consumed on skin={skin}"
+                );
             }
         }
 

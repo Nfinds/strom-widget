@@ -129,6 +129,9 @@ impl StromWidgetApp {
         let mut scroll = egui::ScrollArea::vertical();
         if let Some(y) = self.self_test_scroll {
             scroll = scroll.vertical_scroll_offset(y);
+        } else if self.scroll_system_top && self.active_tab == ActiveTab::System {
+            self.scroll_system_top = false;
+            scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll
             .max_height(body_h)
@@ -665,6 +668,9 @@ impl StromWidgetApp {
         let mut scroll = egui::ScrollArea::vertical();
         if let Some(y) = self.self_test_scroll {
             scroll = scroll.vertical_scroll_offset(y);
+        } else if self.scroll_system_top && self.active_tab == ActiveTab::System {
+            self.scroll_system_top = false;
+            scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll
             .max_height(body_h)
@@ -991,6 +997,9 @@ impl StromWidgetApp {
         let mut scroll = egui::ScrollArea::vertical();
         if let Some(y) = self.self_test_scroll {
             scroll = scroll.vertical_scroll_offset(y);
+        } else if self.scroll_system_top && self.active_tab == ActiveTab::System {
+            self.scroll_system_top = false;
+            scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll
             .max_height(body_h)

@@ -58,15 +58,52 @@ fn system32_exe(name: &str) -> String {
     format!("{base}\\{name}")
 }
 
-/// Escapes a folder/URL target safely for `CommandLineToArgvW` inside `explorer.exe "<target>"`,
-/// preventing a trailing backslash (like `C:\` or `G:\dir\`) from escaping the closing quote.
-pub(crate) fn quote_explorer_arg(target: &str) -> String {
-    let cleaned = target.replace('"', "");
-    if cleaned.ends_with('\\') {
-        format!("\"{cleaned}\\\"")
+/// Escapes a folder/URL/file target safely for `CommandLineToArgvW` inside `explorer.exe`,
+/// doubling any trailing backslashes (like `C:\` or `G:\dir\`) so they never escape the closing quote.
+pub fn quote_explorer_arg(path: &str) -> String {
+    let cleaned = path.replace('"', "");
+    let trailing_bs = cleaned.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_bs > 0 {
+        let mut out = String::with_capacity(cleaned.len() + trailing_bs + 2);
+        out.push('"');
+        out.push_str(&cleaned);
+        for _ in 0..trailing_bs {
+            out.push('\\');
+        }
+        out.push('"');
+        out
     } else {
         format!("\"{cleaned}\"")
     }
+}
+
+/// Validates an absolute local drive path and formats `/select,"<path>"` for `explorer.exe`.
+/// Rejects empty strings, control characters, embedded quotes, non-absolute paths, and UNC
+/// network paths (`\\server\share\...`, `\\?\UNC\...`) to prevent outbound SMB/NTLMv2 leaks.
+/// Strips a leading extended-length drive prefix (`\\?\C:\...` -> `C:\...`) before quoting.
+pub(crate) fn format_explorer_select_arg(exe_path: &str) -> Option<String> {
+    if exe_path.is_empty()
+        || exe_path.chars().any(|c| c.is_control())
+        || exe_path.contains('"')
+    {
+        return None;
+    }
+    let normalized = exe_path.strip_prefix(r"\\?\").unwrap_or(exe_path);
+    if normalized.starts_with(r"\\") || normalized.starts_with("//") {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    if !Path::new(normalized).is_absolute() {
+        return None;
+    }
+    Some(format!("/select,{}", quote_explorer_arg(normalized)))
 }
 
 struct OwnedHandle(HANDLE);
@@ -442,6 +479,20 @@ pub fn open_url_unelevated(target: &str) -> bool {
     spawn_unelevated_exe(&explorer, &quoted)
 }
 
+/// Opens Windows Explorer highlighting `exe_path` strictly **unelevated** (Medium IL).
+/// Uses `CommandExt::raw_arg` when unelevated and `CreateProcessWithTokenW` when elevated so
+/// paths containing spaces (e.g. `C:\Program Files\App\a.exe`) are never split.
+pub fn open_file_location_unelevated(exe_path: &str) -> bool {
+    let Some(select_arg) = format_explorer_select_arg(exe_path) else {
+        return false;
+    };
+    let explorer = format!("{}\\explorer.exe", system_windows_dir());
+    if !is_elevated() {
+        return Command::new(&explorer).raw_arg(&select_arg).spawn().is_ok();
+    }
+    spawn_unelevated_exe(&explorer, &select_arg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +528,51 @@ mod tests {
         assert_eq!(quote_explorer_arg(r"C:\"), r#""C:\\""#);
         assert_eq!(quote_explorer_arg(r"G:\dir\"), r#""G:\dir\\""#);
         assert_eq!(quote_explorer_arg("https://localhost:3000/"), "\"https://localhost:3000/\"");
+    }
+
+    #[test]
+    fn open_file_location_validates_paths_and_preserves_spaces() {
+        // Space paths are quoted verbatim inside `/select,"..."` (never split on whitespace).
+        assert_eq!(
+            quote_explorer_arg(r"C:\Program Files\App\a.exe"),
+            r#""C:\Program Files\App\a.exe""#
+        );
+        assert_eq!(
+            format_explorer_select_arg(r"C:\Program Files\App\a.exe"),
+            Some(r#"/select,"C:\Program Files\App\a.exe""#.to_string())
+        );
+        // Extended-length local drive prefix `\\?\C:\...` is normalized to `C:\...`.
+        assert_eq!(
+            format_explorer_select_arg(r"\\?\C:\Program Files\App\a.exe"),
+            Some(r#"/select,"C:\Program Files\App\a.exe""#.to_string())
+        );
+
+        // Negative cases: empty, relative, drive-relative, UNC/SMB, device paths, quotes, and control chars.
+        for bad in [
+            "",
+            "   ",
+            "notepad.exe",
+            r".\app.exe",
+            r"..\Windows\notepad.exe",
+            r"C:relative.exe",
+            r"\Windows\notepad.exe",
+            r"\\server\share\a.exe",
+            r"\\?\UNC\server\share\a.exe",
+            r"\\.\C:\Windows\notepad.exe",
+            "//server/share/a.exe",
+            "C:\\Program Files\\\"evil\"\\a.exe",
+            "C:\\Program Files\\App\\a.exe\r\n",
+            "C:\\Program Files\\App\\a\0.exe",
+            "C:\\Program Files\\App\\a\t.exe",
+        ] {
+            assert!(
+                format_explorer_select_arg(bad).is_none(),
+                "expected invalid path '{bad:?}' to be rejected"
+            );
+            assert!(
+                !open_file_location_unelevated(bad),
+                "open_file_location_unelevated must return false for '{bad:?}'"
+            );
+        }
     }
 }
