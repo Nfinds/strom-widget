@@ -13,7 +13,9 @@ use std::ptr;
 use std::time::Instant;
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 // =============================================================================
 // Public Reading & Selection Logic
@@ -226,7 +228,10 @@ impl Drop for AmdAdlProbe {
 
 impl AmdAdlProbe {
     fn try_init() -> Option<Self> {
-        let lib_handle = unsafe { LoadLibraryW(w!("atiadlxx.dll")) }.ok()?;
+        // F-20: search System32 directly to prevent DLL planting when running elevated.
+        let lib_handle =
+            unsafe { LoadLibraryExW(w!("atiadlxx.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
         let lib = OwnedLib(lib_handle);
 
         let fn_create: FnAdl2MainControlCreate =
@@ -486,7 +491,10 @@ impl Drop for IntelIgclProbe {
 
 impl IntelIgclProbe {
     fn try_init() -> Option<Self> {
-        let lib_handle = unsafe { LoadLibraryW(w!("ControlLib.dll")) }.ok()?;
+        // F-20: search System32 directly to prevent DLL planting when running elevated.
+        let lib_handle =
+            unsafe { LoadLibraryExW(w!("ControlLib.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
         let lib = OwnedLib(lib_handle);
 
         let fn_init: FnCtlInit =

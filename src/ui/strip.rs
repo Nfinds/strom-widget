@@ -341,6 +341,27 @@ impl StromWidgetApp {
             }
         }
 
+        // 4b. OPTIONAL DISK BLOCK: label + total throughput rate
+        if mods.disk && x + 46.0 < content_right {
+            draw_divider(&painter, &mut x);
+            let disk_bps = self.sys_view.disk_read_bps + self.sys_view.disk_write_bps;
+            let disk_col = strip_load_color(self.sys_view.disk_active_pct, pal);
+            let dl = painter.layout_no_wrap(
+                "Disk".to_string(),
+                FontId::monospace(TYPE_XS),
+                pal.cat_disk,
+            );
+            let dv = painter.layout_no_wrap(
+                fmt_rate(disk_bps),
+                FontId::monospace(stack_font),
+                disk_col,
+            );
+            let col_w = dl.size().x.max(dv.size().x).max(44.0);
+            painter.galley(Pos2::new(x, row1_y - dl.size().y * 0.5), dl, pal.cat_disk);
+            painter.galley(Pos2::new(x, row2_y - dv.size().y * 0.5), dv, disk_col);
+            x += col_w;
+        }
+
         // 5. OPTIONAL NETWORK BLOCK: semantic arrows (↓ emerald, ↑ soft indigo) + calm neutral values
         // matching the stacked cost/CPU typography without chromatic clash.
         if mods.net && x + 46.0 < content_right {

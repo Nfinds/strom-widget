@@ -2,6 +2,7 @@
 // Zero PowerShell subprocesses, zero nvidia-smi loops, zero unsolicited background port probes.
 
 use crate::app_icons::resolve_process_exe_path;
+use crate::disk::DiskSampler;
 use crate::gpu_vendors::{select_gpu_reading, VendorGpuProbe, VendorGpuReading};
 use crate::hover_layout::{split_top_and_rest, GroupedAppItem, HoverKind};
 use crate::net_etw::NetEtwMonitor;
@@ -58,7 +59,9 @@ use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetLogicalProcessorInformationEx, GetSystemInfo, GlobalMemoryStatusEx,
+    RelationProcessorPackage, MEMORYSTATUSEX, SYSTEM_INFO,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -385,36 +388,36 @@ pub(crate) struct NetRowSnapshot {
 }
 
 fn is_filter_or_miniport_desc(alias: &str, desc: &str) -> bool {
-    let a = alias.to_ascii_lowercase();
-    let d = desc.to_ascii_lowercase();
-    d.contains("lightweight filter")
-        || d.contains("qos packet scheduler")
-        || d.contains("wfp ")
-        || d.contains("wan miniport")
-        || d.contains("filter-")
-        || a.contains("filter")
+    let a = alias.as_bytes();
+    let d = desc.as_bytes();
+    find_ascii_ci(d, b"lightweight filter").is_some()
+        || find_ascii_ci(d, b"qos packet scheduler").is_some()
+        || find_ascii_ci(d, b"wfp ").is_some()
+        || find_ascii_ci(d, b"wan miniport").is_some()
+        || find_ascii_ci(d, b"filter-").is_some()
+        || find_ascii_ci(a, b"filter").is_some()
 }
 
 fn is_virtual_tunnel_name(alias: &str, desc: &str) -> bool {
-    let a = alias.to_ascii_lowercase();
-    let d = desc.to_ascii_lowercase();
-    a.contains("protonvpn")
-        || a.contains("wireguard")
-        || a.contains("tailscale")
-        || a.contains("zerotier")
-        || a.contains("openvpn")
-        || a.contains("wintun")
-        || a.contains("nordlynx")
-        || a.contains("mullvad")
-        || d.contains("wireguard")
-        || d.contains("wintun")
-        || d.contains("tailscale")
-        || d.contains("tap-windows")
-        || d.contains("openvpn")
-        || d.contains("vpn")
-        || d.contains("tunnel")
-        || d.contains("hyper-v virtual ethernet")
-        || d.contains("loopback")
+    let a = alias.as_bytes();
+    let d = desc.as_bytes();
+    find_ascii_ci(a, b"protonvpn").is_some()
+        || find_ascii_ci(a, b"wireguard").is_some()
+        || find_ascii_ci(a, b"tailscale").is_some()
+        || find_ascii_ci(a, b"zerotier").is_some()
+        || find_ascii_ci(a, b"openvpn").is_some()
+        || find_ascii_ci(a, b"wintun").is_some()
+        || find_ascii_ci(a, b"nordlynx").is_some()
+        || find_ascii_ci(a, b"mullvad").is_some()
+        || find_ascii_ci(d, b"wireguard").is_some()
+        || find_ascii_ci(d, b"wintun").is_some()
+        || find_ascii_ci(d, b"tailscale").is_some()
+        || find_ascii_ci(d, b"tap-windows").is_some()
+        || find_ascii_ci(d, b"openvpn").is_some()
+        || find_ascii_ci(d, b"vpn").is_some()
+        || find_ascii_ci(d, b"tunnel").is_some()
+        || find_ascii_ci(d, b"hyper-v virtual ethernet").is_some()
+        || find_ascii_ci(d, b"loopback").is_some()
 }
 
 /// Aggregates network throughput via `GetIfTable2` deltas while preventing VPN double-counting:
@@ -430,13 +433,15 @@ pub(crate) fn aggregate_net_deltas(
     prev: &mut HashMap<u64, (u64, u64)>,
     dt_s: f64,
 ) -> (f64, f64, Option<String>) {
-    let (d, u, name, _, _) = aggregate_net_deltas_ext(rows, prev, dt_s);
+    let mut scratch = HashMap::with_capacity(rows.len());
+    let (d, u, name, _, _) = aggregate_net_deltas_ext_into(rows, prev, &mut scratch, dt_s);
     (d, u, name)
 }
 
-pub(crate) fn aggregate_net_deltas_ext(
+pub(crate) fn aggregate_net_deltas_ext_into(
     rows: &[NetRowSnapshot],
     prev: &mut HashMap<u64, (u64, u64)>,
+    next_prev: &mut HashMap<u64, (u64, u64)>,
     dt_s: f64,
 ) -> (f64, f64, Option<String>, u64, u32) {
     let dt = if dt_s.is_finite() && dt_s > 0.05 {
@@ -444,7 +449,7 @@ pub(crate) fn aggregate_net_deltas_ext(
     } else {
         0.2
     };
-    let mut next_prev = HashMap::with_capacity(rows.len());
+    next_prev.clear();
     let mut phys_down = 0.0_f64;
     let mut phys_up = 0.0_f64;
     let mut phys_count = 0usize;
@@ -506,7 +511,7 @@ pub(crate) fn aggregate_net_deltas_ext(
         }
     }
 
-    *prev = next_prev;
+    std::mem::swap(prev, next_prev);
     if phys_count > 0 {
         (phys_down, phys_up, phys_best.1, phys_best.2, phys_best.3)
     } else {
@@ -533,6 +538,7 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
 
 struct NetSampler {
     prev: HashMap<u64, (u64, u64)>,
+    next_prev: HashMap<u64, (u64, u64)>,
     last_at: Instant,
     rows_scratch: Vec<NetRowSnapshot>,
 }
@@ -540,7 +546,8 @@ struct NetSampler {
 impl NetSampler {
     fn new() -> Self {
         let mut s = Self {
-            prev: HashMap::new(),
+            prev: HashMap::with_capacity(16),
+            next_prev: HashMap::with_capacity(16),
             last_at: Instant::now(),
             rows_scratch: Vec::with_capacity(16),
         };
@@ -567,14 +574,20 @@ impl NetSampler {
                 std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
             for row in rows {
                 let bits = row.InterfaceAndOperStatusFlags._bitfield;
+                let oper_up = row.OperStatus == IfOperStatusUp;
+                let is_filter = (bits & 0x02) != 0;
+                // F-18: skip down, loopback, and NDIS filter rows BEFORE UTF-16 -> String allocation.
+                if !oper_up || row.Type == IF_TYPE_SOFTWARE_LOOPBACK || is_filter {
+                    continue;
+                }
                 self.rows_scratch.push(NetRowSnapshot {
                     luid: row.InterfaceLuid.Value,
                     alias: wide_buf_to_string(&row.Alias),
                     description: wide_buf_to_string(&row.Description),
                     if_type: row.Type,
-                    oper_up: row.OperStatus == IfOperStatusUp,
+                    oper_up,
                     is_hardware: (bits & 0x01) != 0,
-                    is_filter: (bits & 0x02) != 0,
+                    is_filter,
                     connector_present: (bits & 0x04) != 0,
                     has_mac: row.PhysicalAddressLength > 0,
                     transmit_link_speed: row.TransmitLinkSpeed,
@@ -583,7 +596,12 @@ impl NetSampler {
                 });
             }
         }
-        aggregate_net_deltas_ext(&self.rows_scratch, &mut self.prev, dt_s)
+        aggregate_net_deltas_ext_into(
+            &self.rows_scratch,
+            &mut self.prev,
+            &mut self.next_prev,
+            dt_s,
+        )
     }
 }
 
@@ -625,9 +643,11 @@ pub struct PortScanOpts {
     pub strip_shows_sys: bool,
     /// Whether the collapsed strip displays GPU utilization (keeps NVML/vendor GPU util fresh!).
     pub strip_shows_gpu: bool,
+    /// Whether the collapsed strip displays Disk throughput (poll-gates `DiskSampler`).
+    pub strip_shows_disk: bool,
     /// Whether the user selected Estimated mode (`settings.mode == "estimated"`).
     pub mode_estimated: bool,
-    /// Active hover card kind (`0` = none, `1` = Power, `2` = CPU, `3` = RAM, `4` = GPU, `5` = Net).
+    /// Active hover card kind (`0` = none, `1` = Power, `2` = CPU, `3` = RAM, `4` = GPU, `5` = Net, `6` = Disk).
     pub hover_kind: u8,
 }
 
@@ -658,6 +678,8 @@ pub struct RamGroup {
     pub count: usize,
     pub mem: u64,
     pub cpu: f64,
+    #[serde(default)]
+    pub disk_bps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -711,6 +733,12 @@ pub struct SysMonView {
     pub mem_avail_b: u64,
     #[serde(default)]
     pub mem_commit_b: u64,
+    #[serde(default)]
+    pub disk_read_bps: f64,
+    #[serde(default)]
+    pub disk_write_bps: f64,
+    #[serde(default)]
+    pub disk_active_pct: f64,
     pub down: f64,
     pub up: f64,
     /// Name of the network interface with the most traffic right now.
@@ -841,11 +869,15 @@ impl ProbePool {
 }
 
 pub struct HardwareSampler {
-    sys: System,
+    /// Lazy fallback only if both `CpuPerfSampler` and PDH fail (saves ~1 MB startup RAM).
+    sys: Option<System>,
     num_cores: f64,
+    /// Number of physical CPU sockets (`GetLogicalProcessorInformationEx(RelationProcessorPackage)`).
+    physical_packages: usize,
     /// Processes come from one system call instead of sysinfo (see procs.rs).
     procs: ProcTable,
     cpu_perf: CpuPerfSampler,
+    disk_sampler: Option<DiskSampler>,
     net_sampler: NetSampler,
     nvml: Option<Nvml>,
     nvml_device_count: Option<u32>,
@@ -860,6 +892,8 @@ pub struct HardwareSampler {
     /// Direct scalar `\Energy Meter(<instance>)\Power` counters locked in after RAPL discovery.
     rapl_exact_counters: Vec<isize>,
     rapl_exact_source: CpuSource,
+    /// Consecutive misses on locked scalar RAPL counters before tearing them down (F-13).
+    rapl_exact_misses: u8,
     rapl_recovery: RaplRecoveryState,
     /// Fallback `\Power Meter(_Total)\Power` for ACPI 4.0 power meters.
     power_meter_counter: Option<isize>,
@@ -885,6 +919,7 @@ pub struct HardwareSampler {
     /// Reusable maps to eliminate per-tick heap churn.
     cpu_by_name: HashMap<String, (usize, f64)>,
     mem_by_name: HashMap<String, (usize, u64)>,
+    disk_by_name: HashMap<String, (usize, f64, f64)>,
     rep_pid_by_name: HashMap<String, (u32, u64)>,
     pid_to_meta: HashMap<u32, (String, u64)>,
     /// Small bounded cache `(pid, create_time) -> exe_path` so warming top-5 hover rows avoids
@@ -894,6 +929,7 @@ pub struct HardwareSampler {
     cached_cpu_detail: Option<HoverDetailData>,
     cached_ram_detail: Option<HoverDetailData>,
     cached_gpu_detail: Option<HoverDetailData>,
+    cached_disk_detail: Option<HoverDetailData>,
     cached_net_detail: Option<HoverDetailData>,
     cached_top_procs: Vec<TopProcSample>,
     last_proc_sample_at: Option<Instant>,
@@ -921,13 +957,13 @@ pub struct HardwareSampler {
 
 impl HardwareSampler {
     pub fn new(wake_cb: Option<WakeCallback>, probing_allowed: Arc<AtomicBool>) -> Self {
-        // sysinfo only for core count and fallback CPU utilization if NT/PDH both fail.
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-        let num_cores = sys.cpus().len().max(1) as f64;
+        let mut si = SYSTEM_INFO::default();
+        unsafe { GetSystemInfo(&mut si) };
+        let num_cores = (si.dwNumberOfProcessors as usize).max(1) as f64;
+        let physical_packages = query_physical_package_count();
         let (cpu_name, cpu_base_mhz) = read_cpu_registry_info();
         let cpu_perf = CpuPerfSampler::new();
+        let disk_sampler = DiskSampler::new();
         let net_sampler = NetSampler::new();
         let net_etw = NetEtwMonitor::start_if_elevated();
         let nvml = Nvml::init().ok();
@@ -1026,10 +1062,12 @@ impl HardwareSampler {
         );
 
         Self {
-            sys,
+            sys: None,
             num_cores,
+            physical_packages,
             procs: ProcTable::new(),
             cpu_perf,
+            disk_sampler,
             net_sampler,
             nvml,
             nvml_device_count,
@@ -1041,6 +1079,7 @@ impl HardwareSampler {
             energy_meter_counter,
             rapl_exact_counters: Vec::new(),
             rapl_exact_source: CpuSource::Estimated,
+            rapl_exact_misses: 0,
             rapl_recovery: RaplRecoveryState::new(),
             power_meter_counter,
             util_counter,
@@ -1057,12 +1096,14 @@ impl HardwareSampler {
             pdh_array_buf: Vec::new(),
             cpu_by_name: HashMap::with_capacity(64),
             mem_by_name: HashMap::with_capacity(128),
+            disk_by_name: HashMap::with_capacity(64),
             rep_pid_by_name: HashMap::with_capacity(64),
             pid_to_meta: HashMap::with_capacity(512),
             exe_path_cache: HashMap::with_capacity(64),
             cached_cpu_detail: None,
             cached_ram_detail: None,
             cached_gpu_detail: None,
+            cached_disk_detail: None,
             cached_net_detail: None,
             cached_top_procs: Vec::new(),
             last_proc_sample_at: None,
@@ -1093,6 +1134,7 @@ impl HardwareSampler {
     /// re-attach immediately instead of staying stuck in fallback mode.
     pub fn notify_wake_from_sleep(&mut self) {
         self.rapl_recovery.reset_for_wake();
+        self.rapl_exact_misses = 0;
         self.last_proc_sample_at = None;
     }
 
@@ -1103,6 +1145,7 @@ impl HardwareSampler {
             HoverKind::Cpu => self.cached_cpu_detail.as_ref(),
             HoverKind::Ram => self.cached_ram_detail.as_ref(),
             HoverKind::Gpu => self.cached_gpu_detail.as_ref(),
+            HoverKind::Disk => self.cached_disk_detail.as_ref(),
             HoverKind::Net => self.cached_net_detail.as_ref(),
         }
     }
@@ -1134,6 +1177,12 @@ impl HardwareSampler {
             HoverKind::Gpu => {
                 let d = self.sample_gpu_hover_detail();
                 Some(d)
+            }
+            HoverKind::Disk => {
+                if self.cached_disk_detail.is_none() && !self.disk_by_name.is_empty() {
+                    self.cached_disk_detail = Some(self.build_disk_hover_detail());
+                }
+                self.cached_disk_detail.clone()
             }
             HoverKind::Net => {
                 let d = self.sample_net_hover_detail();
@@ -1238,6 +1287,59 @@ impl HardwareSampler {
         }
     }
 
+    fn build_disk_hover_detail(&mut self) -> HoverDetailData {
+        let mut grouped = Vec::with_capacity(self.disk_by_name.len());
+        for (n, &(cnt, read_bps, write_bps)) in &self.disk_by_name {
+            if read_bps < 1.0 && write_bps < 1.0 {
+                continue;
+            }
+            let rep_pid = self.rep_pid_by_name.get(n).map_or(0, |x| x.0);
+            grouped.push(GroupedAppItem {
+                name: friendly_process_title(n),
+                count: cnt.max(1),
+                rep_pid,
+                primary_val: read_bps,
+                secondary_val: write_bps,
+                tag: None,
+            });
+        }
+        // Sort by combined read + write B/s descending (so write-heavy apps rank accurately!).
+        grouped.sort_by(|a, b| {
+            (b.primary_val + b.secondary_val)
+                .partial_cmp(&(a.primary_val + a.secondary_val))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let (top, rc, rp, rs) = if grouped.len() <= 5 {
+            (grouped, 0usize, 0.0, 0.0)
+        } else {
+            let rest = grouped.split_off(5);
+            let rest_cnt: usize = rest.iter().map(|r| r.count.max(1)).sum();
+            let rest_r: f64 = rest.iter().map(|r| r.primary_val).sum();
+            let rest_w: f64 = rest.iter().map(|r| r.secondary_val).sum();
+            (grouped, rest_cnt, rest_r, rest_w)
+        };
+        let rows = top
+            .into_iter()
+            .map(|g| HoverProcessRow {
+                exe_path: self.resolve_exe_path_cached(g.rep_pid),
+                name: g.name,
+                count: g.count,
+                primary_val: g.primary_val,
+                secondary_val: g.secondary_val,
+                tag: None,
+            })
+            .collect();
+        HoverDetailData {
+            kind: HoverKind::Disk,
+            rows,
+            rest_count: rc,
+            rest_primary: rp,
+            rest_secondary: rs,
+            net_etw_active: self.net_etw.is_some(),
+        }
+    }
+
     fn ensure_energy_wildcard(&mut self) {
         if self.energy_meter_counter.is_some() || !self.rapl_exact_counters.is_empty() {
             return;
@@ -1303,6 +1405,7 @@ impl HardwareSampler {
         let want_hover_cpu = hover_kind_opt == Some(HoverKind::Cpu);
         let want_hover_ram = hover_kind_opt == Some(HoverKind::Ram);
         let want_hover_gpu = hover_kind_opt == Some(HoverKind::Gpu);
+        let want_hover_disk = hover_kind_opt == Some(HoverKind::Disk);
         let want_hover_net = hover_kind_opt == Some(HoverKind::Net);
 
         let now_sample = Instant::now();
@@ -1340,24 +1443,31 @@ impl HardwareSampler {
                         if valid_n > 0 && sum_mw > 0.1 {
                             cpu_w = Some((sum_mw / 1000.0 * 100.0).round() / 100.0);
                             cpu_source = self.rapl_exact_source;
+                            self.rapl_exact_misses = 0;
                             self.rapl_recovery.record_success();
                         } else {
-                            // Stale scalar handles (e.g. post-sleep reset): release and re-discover with backoff.
-                            for c_old in self.rapl_exact_counters.drain(..) {
-                                let _ = PdhRemoveCounter(c_old);
+                            // F-13: require 3 consecutive misses before tearing down exact handles
+                            // so a single transient 0.0 mW tick never forces re-discovery backoff.
+                            self.rapl_exact_misses = self.rapl_exact_misses.saturating_add(1);
+                            if self.rapl_exact_misses >= 3 {
+                                for c_old in self.rapl_exact_counters.drain(..) {
+                                    let _ = PdhRemoveCounter(c_old);
+                                }
+                                self.rapl_exact_misses = 0;
+                                self.rapl_recovery.record_miss(now_sample);
                             }
-                            self.rapl_recovery.record_miss(now_sample);
                         }
                     } else if let Some(c_energy) = self.energy_meter_counter {
                         if self.rapl_recovery.should_probe(now_sample) {
-                            // Discovery path: wildcard `\Energy Meter(*)\Power` (sums RAPL_Package*_PKG,
-                            // falls back to *_PP0 / *_CORE, explicitly ignores _Total).
+                            // Discovery path: wildcard `\Energy Meter(*)\Power` with physical-socket
+                            // deduplication (`F-14`), ignoring `_Total` and sub-dies when `PKG` exists.
                             let items = read_pdh_double_array(c_energy, &mut self.pdh_array_buf);
                             if let Some((w, src, matched_names)) =
-                                select_rapl_cpu_power_with_names(&items)
+                                select_rapl_cpu_power_dedup(&items, self.physical_packages)
                             {
                                 cpu_w = Some(w);
                                 cpu_source = src;
+                                self.rapl_exact_misses = 0;
                                 self.rapl_recovery.record_success();
                                 // Replace wildcard with direct scalar counters for discovered RAPL
                                 // instance(s) to avoid per-tick wildcard enumeration & threadpool churn.
@@ -1383,6 +1493,9 @@ impl HardwareSampler {
                                     self.energy_meter_counter = None;
                                     self.rapl_exact_counters = exact;
                                     self.rapl_exact_source = src;
+                                    // F-13: prime newly added scalar counters immediately so tick N+1
+                                    // has a valid baseline sample and never self-destructs!
+                                    let _ = PdhCollectQueryData(self.pdh_query);
                                     if self.gpu_engine_counter.is_none() {
                                         self.pdh_array_buf = Vec::new();
                                     }
@@ -1447,12 +1560,13 @@ impl HardwareSampler {
         }
 
         // Primary CPU %: Windows Task-Manager-accurate single-syscall `NtQuerySystemInformation`
-        // (zero-admin). Falls back to PDH `% Processor Utility`, then `sysinfo`.
+        // (zero-admin). Falls back to PDH `% Processor Utility`, then lazy `sysinfo`.
         let util = match self.cpu_perf.sample().or(pdh_util) {
             Some(u) => u.clamp(0.0, 100.0),
             None => {
-                self.sys.refresh_cpu_usage();
-                (self.sys.global_cpu_usage() as f64).clamp(0.0, 100.0)
+                let sys = self.sys.get_or_insert_with(System::new);
+                sys.refresh_cpu_usage();
+                (sys.global_cpu_usage() as f64).clamp(0.0, 100.0)
             }
         };
 
@@ -1486,11 +1600,23 @@ impl HardwareSampler {
             } else if let Some(ram_pct) = query_ram_usage_pct() {
                 self.last_sys_view.ram = ram_pct;
             } else {
-                self.sys
-                    .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-                let total_mem = self.sys.total_memory().max(1) as f64;
-                let used_mem = self.sys.used_memory() as f64;
+                let sys = self.sys.get_or_insert_with(System::new);
+                sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+                let total_mem = sys.total_memory().max(1) as f64;
+                let used_mem = sys.used_memory() as f64;
                 self.last_sys_view.ram = ((used_mem / total_mem) * 100.0).clamp(0.0, 100.0);
+            }
+        }
+
+        // Poll-gated system-wide PhysicalDisk PDH telemetry (zero PDH overhead when Disk pill disabled & collapsed).
+        let need_disk = sys_addon
+            && (port_opts.strip_shows_disk || port_opts.expanded || want_hover_disk);
+        if need_disk {
+            if let Some(ref mut ds) = self.disk_sampler {
+                let d = ds.sample();
+                self.last_sys_view.disk_read_bps = d.read_bps;
+                self.last_sys_view.disk_write_bps = d.write_bps;
+                self.last_sys_view.disk_active_pct = d.active_pct;
             }
         }
 
@@ -1680,6 +1806,7 @@ impl HardwareSampler {
             || want_hover_cpu
             || want_hover_ram
             || want_hover_gpu
+            || want_hover_disk
             || want_hover_net
             || proc_due
             || power_jump
@@ -1690,51 +1817,75 @@ impl HardwareSampler {
             self.cpu_by_name.clear();
             self.pid_to_meta.clear();
             self.mem_by_name.clear();
+            self.disk_by_name.clear();
             self.rep_pid_by_name.clear();
 
             for proc_info in self.procs.sample() {
                 if proc_info.name.is_empty() {
                     continue; // idle process
                 }
-                let raw_name = proc_info.name;
-                let clean_name = strip_exe_suffix(&raw_name).to_string();
+                let clean = strip_exe_suffix(&proc_info.name);
                 self.pid_to_meta
-                    .insert(proc_info.pid, (clean_name.clone(), proc_info.create_time));
+                    .insert(proc_info.pid, (clean.to_string(), proc_info.create_time));
 
-                let rep = self
-                    .rep_pid_by_name
-                    .entry(clean_name.clone())
-                    .or_insert((proc_info.pid, 0));
-                if proc_info.mem >= rep.1 {
-                    *rep = (proc_info.pid, proc_info.mem);
+                if let Some(rep) = self.rep_pid_by_name.get_mut(clean) {
+                    if proc_info.mem >= rep.1 {
+                        *rep = (proc_info.pid, proc_info.mem);
+                    }
+                } else {
+                    self.rep_pid_by_name
+                        .insert(clean.to_string(), (proc_info.pid, proc_info.mem));
                 }
 
-                if is_skip_proc(&clean_name) {
+                if is_skip_proc(clean) {
                     continue;
                 }
                 let c = proc_info.cpu / self.num_cores;
                 if c > 0.05 || want_hover_cpu {
-                    let e = self.cpu_by_name.entry(clean_name.clone()).or_insert((0, 0.0));
-                    e.0 += 1;
-                    e.1 += c;
+                    if let Some(e) = self.cpu_by_name.get_mut(clean) {
+                        e.0 += 1;
+                        e.1 += c;
+                    } else {
+                        self.cpu_by_name.insert(clean.to_string(), (1, c));
+                    }
                 }
                 if proc_info.mem > 0 {
-                    let entry = self.mem_by_name.entry(clean_name).or_insert((0, 0));
-                    entry.0 += 1;
-                    entry.1 += proc_info.mem;
+                    if let Some(entry) = self.mem_by_name.get_mut(clean) {
+                        entry.0 += 1;
+                        entry.1 += proc_info.mem;
+                    } else {
+                        self.mem_by_name
+                            .insert(clean.to_string(), (1, proc_info.mem));
+                    }
+                }
+                if proc_info.disk_read_bps > 0.0 || proc_info.disk_write_bps > 0.0 || want_hover_disk
+                {
+                    if let Some(d) = self.disk_by_name.get_mut(clean) {
+                        d.0 += 1;
+                        d.1 += proc_info.disk_read_bps;
+                        d.2 += proc_info.disk_write_bps;
+                    } else {
+                        self.disk_by_name.insert(
+                            clean.to_string(),
+                            (1, proc_info.disk_read_bps, proc_info.disk_write_bps),
+                        );
+                    }
                 }
             }
 
-            // Keep warm CPU & RAM top-5 hover details updated from this process sample (zero extra syscalls
-            // thanks to `exe_path_cache`), so Frame 0 on hover open / pill switch is always populated.
+            // Keep warm CPU, RAM & Disk top-5 hover details updated from this process sample (zero extra
+            // syscalls thanks to `exe_path_cache`), so Frame 0 on hover open / pill switch is always populated.
             let cpu_detail = self.build_cpu_hover_detail();
             let ram_detail = self.build_ram_hover_detail();
+            let disk_detail = self.build_disk_hover_detail();
             self.cached_cpu_detail = Some(cpu_detail);
             self.cached_ram_detail = Some(ram_detail);
+            self.cached_disk_detail = Some(disk_detail);
 
             self.last_hover_detail = match hover_kind_opt {
                 Some(HoverKind::Cpu) => self.cached_cpu_detail.clone(),
                 Some(HoverKind::Ram) => self.cached_ram_detail.clone(),
+                Some(HoverKind::Disk) => self.cached_disk_detail.clone(),
                 _ => self.last_hover_detail.take().filter(|d| Some(d.kind) == hover_kind_opt),
             };
 
@@ -1795,7 +1946,7 @@ impl HardwareSampler {
             let d = self.sample_net_hover_detail();
             self.cached_net_detail = Some(d.clone());
             self.last_hover_detail = Some(d);
-        } else if !want_hover_cpu && !want_hover_ram && !want_hover_gpu {
+        } else if !want_hover_cpu && !want_hover_ram && !want_hover_gpu && !want_hover_disk {
             self.last_hover_detail = None;
         }
 
@@ -1834,12 +1985,17 @@ impl HardwareSampler {
                     .iter()
                     .map(|(n, &(count, mem))| {
                         let c = self.cpu_by_name.get(n).map_or(0.0, |&(_, pct)| pct);
+                        let disk_bps = self
+                            .disk_by_name
+                            .get(n)
+                            .map_or(0.0, |&(_, r, w)| r + w);
                         RamGroup {
                             title: friendly_process_title(n),
                             n: n.clone(),
                             count,
                             mem,
                             cpu: (c * 10.0).round() / 10.0,
+                            disk_bps,
                         }
                     })
                     .collect();
@@ -2509,21 +2665,107 @@ unsafe fn read_pdh_double_array(counter: isize, buf: &mut Vec<u64>) -> Vec<(Stri
     Vec::new()
 }
 
+/// Queries the number of physical CPU sockets via `GetLogicalProcessorInformationEx`.
+/// Falls back cleanly to `1` on any OS error.
+fn query_physical_package_count() -> usize {
+    let mut len: u32 = 0;
+    unsafe {
+        let _ = GetLogicalProcessorInformationEx(RelationProcessorPackage, None, &mut len);
+    }
+    if len == 0 || len > 1024 * 1024 {
+        return 1;
+    }
+    let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+    let mut buf = vec![0u64; words];
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorPackage,
+            Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return 1;
+    }
+    let valid_len = (len as usize).min(buf.len().saturating_mul(std::mem::size_of::<u64>()));
+    let base = buf.as_ptr() as *const u8;
+    let mut off = 0usize;
+    let mut count = 0usize;
+    let hdr_min = std::mem::size_of::<u32>() * 2;
+    while off.checked_add(hdr_min).is_some_and(|e| e <= valid_len) {
+        let entry = unsafe { &*(base.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
+        let sz = entry.Size as usize;
+        if sz < hdr_min || off.checked_add(sz).is_none_or(|e| e > valid_len) {
+            break;
+        }
+        if entry.Relationship == RelationProcessorPackage {
+            count += 1;
+        }
+        off += sz;
+    }
+    count.max(1)
+}
+
+/// Strips an optional PDH duplicate suffix `#<digits>` (e.g. `RAPL_Package0_PKG#1` -> `RAPL_Package0_PKG`).
+fn strip_pdh_dup_suffix(name: &str) -> &str {
+    if let Some(hash_pos) = name.rfind('#') {
+        let tail = &name[hash_pos + 1..];
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return &name[..hash_pos];
+        }
+    }
+    name
+}
+
+/// Parses socket index `<N>` from `RAPL_Package<N>...` (defaults to `0`).
+fn parse_rapl_socket_index(base_name: &str) -> usize {
+    let b = base_name.as_bytes();
+    if b.len() < 12 || !b[..12].eq_ignore_ascii_case(b"rapl_package") {
+        return 0;
+    }
+    let digits_end = b[12..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if digits_end == 0 {
+        return 0;
+    }
+    base_name[12..12 + digits_end].parse::<usize>().unwrap_or(0)
+}
+
+fn is_rapl_sub_die(base_name: &str) -> bool {
+    let b = base_name.as_bytes();
+    find_ascii_ci(b, b"_die").is_some()
+        || find_ascii_ci(b, b"_ccd").is_some()
+        || find_ascii_ci(b, b"_node").is_some()
+}
+
 fn is_rapl_pkg_instance(name: &str) -> bool {
-    if name.eq_ignore_ascii_case("_total") {
+    let base = strip_pdh_dup_suffix(name);
+    if base.eq_ignore_ascii_case("_total") {
         return false;
     }
-    let bytes = name.as_bytes();
-    bytes.len() >= "rapl_package_pkg".len()
-        && bytes[..12].eq_ignore_ascii_case(b"rapl_package")
-        && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"_pkg")
+    let bytes = base.as_bytes();
+    if bytes.len() < "rapl_package_pkg".len() || !bytes[..12].eq_ignore_ascii_case(b"rapl_package") {
+        return false;
+    }
+    if bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"_pkg") {
+        return true;
+    }
+    if let Some(pos) = find_ascii_ci(bytes, b"_pkg_") {
+        let tail = &bytes[pos + 5..];
+        return !tail.is_empty() && tail.iter().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn is_rapl_core_instance(name: &str) -> bool {
-    if name.eq_ignore_ascii_case("_total") || is_rapl_pkg_instance(name) {
+    let base = strip_pdh_dup_suffix(name);
+    if base.eq_ignore_ascii_case("_total") || is_rapl_pkg_instance(base) {
         return false;
     }
-    let bytes = name.as_bytes();
+    let bytes = base.as_bytes();
     if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"_pp0") {
         return true;
     }
@@ -2537,38 +2779,115 @@ fn is_rapl_core_instance(name: &str) -> bool {
     false
 }
 
-/// Multi-socket EMI RAPL selector over `\Energy Meter(*)\Power` instances (mW).
-/// Returns `(watts, CpuSource, matched_instance_names)` so callers can lock onto exact scalar
-/// counters after discovery.
-fn select_rapl_cpu_power_with_names(
+/// Socket-aware EMI RAPL selector over `\Energy Meter(*)\Power` instances (mW) (`F-14`).
+/// - Strips PDH `#<digits>` duplicate suffixes and deduplicates canonical instance names.
+/// - Ignores sub-die `Die`/`CCD`/`Node` entries whenever a whole `PKG` entry exists for that socket.
+/// - On single-socket systems (`physical_packages == 1`), deduplicates mirrored multi-die entries
+///   (`<= 2%` delta -> `max`, capped at `physical_packages`) so AMD multi-die packages are never
+///   double-counted.
+/// - On genuine multi-socket servers (`physical_packages >= 2`), sums up to `physical_packages`
+///   distinct packages sorted by socket index ascending.
+pub(crate) fn select_rapl_cpu_power_dedup(
     items: &[(String, f64)],
+    physical_packages: usize,
 ) -> Option<(f64, CpuSource, Vec<String>)> {
-    let mut pkg_sum_mw = 0.0;
-    let mut pkg_names = Vec::new();
+    let cap_pkgs = physical_packages.max(1);
+    let mut seen_pkg_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_core_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // (socket_idx, is_sub_die, original_name, mw)
+    let mut pkg_candidates: Vec<(usize, bool, String, f64)> = Vec::new();
     let mut core_sum_mw = 0.0;
     let mut core_names = Vec::new();
 
     for (name, mw) in items {
-        if name.eq_ignore_ascii_case("_total")
+        let base = strip_pdh_dup_suffix(name);
+        if base.eq_ignore_ascii_case("_total")
             || !mw.is_finite()
             || *mw <= 0.1
             || *mw >= 1_000_000.0
         {
             continue;
         }
-        if is_rapl_pkg_instance(name) {
-            pkg_sum_mw += *mw;
-            pkg_names.push(name.clone());
-        } else if is_rapl_core_instance(name) {
-            core_sum_mw += *mw;
-            core_names.push(name.clone());
+        if is_rapl_pkg_instance(base) {
+            let canon = base.to_ascii_lowercase();
+            if seen_pkg_canon.insert(canon) {
+                let sock = parse_rapl_socket_index(base);
+                let sub_die = is_rapl_sub_die(base);
+                pkg_candidates.push((sock, sub_die, name.clone(), *mw));
+            }
+        } else if is_rapl_core_instance(base) {
+            let canon = base.to_ascii_lowercase();
+            if seen_core_canon.insert(canon) {
+                core_sum_mw += *mw;
+                core_names.push(name.clone());
+            }
         }
     }
 
-    if !pkg_names.is_empty() && pkg_sum_mw > 0.1 {
-        let w = (pkg_sum_mw / 1000.0 * 100.0).round() / 100.0;
-        return Some((w, CpuSource::RaplPackage, pkg_names));
+    if !pkg_candidates.is_empty() {
+        // Ignore sub-die (Die/CCD/Node) entries for any socket that has a whole-package PKG entry.
+        let sockets_with_whole: std::collections::HashSet<usize> = pkg_candidates
+            .iter()
+            .filter(|&&(_, sub_die, _, _)| !sub_die)
+            .map(|&(sock, _, _, _)| sock)
+            .collect();
+        let mut pkgs: Vec<(usize, String, f64)> = pkg_candidates
+            .into_iter()
+            .filter(|&(sock, sub_die, _, _)| !sub_die || !sockets_with_whole.contains(&sock))
+            .map(|(sock, _, name, mw)| (sock, name, mw))
+            .collect();
+
+        // Sort by socket index ascending (stable for identical socket indices).
+        pkgs.sort_by_key(|(sock, _, _)| *sock);
+
+        // Single-socket multi-die guard: if `physical_packages == 1` and >1 PKG entries remain:
+        // - If any pair reports mirrored power (<= 2% delta), take the single `max` entry.
+        // - Otherwise cap to the first `cap_pkgs` package(s) sorted by socket index.
+        if cap_pkgs == 1 && pkgs.len() > 1 {
+            let mut mirrored = false;
+            'outer: for i in 0..pkgs.len() {
+                for j in (i + 1)..pkgs.len() {
+                    let a = pkgs[i].2;
+                    let b = pkgs[j].2;
+                    if (a - b).abs() / a.max(b) <= 0.02 {
+                        mirrored = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if mirrored {
+                let best = pkgs
+                    .into_iter()
+                    .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap();
+                let w = (best.2 / 1000.0 * 100.0).round() / 100.0;
+                return Some((w, CpuSource::RaplPackage, vec![best.1]));
+            }
+            pkgs.truncate(1);
+        } else if pkgs.len() > cap_pkgs {
+            // Keep at most `cap_pkgs` distinct socket indices sorted ascending.
+            let mut kept_sockets = std::collections::HashSet::with_capacity(cap_pkgs);
+            let mut filtered = Vec::with_capacity(cap_pkgs);
+            for item in pkgs {
+                if kept_sockets.insert(item.0) {
+                    filtered.push(item);
+                    if filtered.len() >= cap_pkgs {
+                        break;
+                    }
+                }
+            }
+            pkgs = filtered;
+        }
+
+        let sum_mw: f64 = pkgs.iter().map(|(_, _, mw)| *mw).sum();
+        if sum_mw > 0.1 {
+            let w = (sum_mw / 1000.0 * 100.0).round() / 100.0;
+            let names: Vec<String> = pkgs.into_iter().map(|(_, n, _)| n).collect();
+            return Some((w, CpuSource::RaplPackage, names));
+        }
     }
+
     if !core_names.is_empty() && core_sum_mw > 0.1 {
         let w = (core_sum_mw / 1000.0 * 100.0).round() / 100.0;
         return Some((w, CpuSource::RaplCore, core_names));
@@ -2582,7 +2901,7 @@ fn select_rapl_cpu_power_with_names(
 /// - Explicitly ignores `_Total` (0 W on AMD Ryzen 7000) and NEVER adds `Core*` alongside `PKG`.
 #[cfg(test)]
 pub(crate) fn select_rapl_cpu_power(items: &[(String, f64)]) -> Option<(f64, CpuSource)> {
-    select_rapl_cpu_power_with_names(items).map(|(w, src, _)| (w, src))
+    select_rapl_cpu_power_dedup(items, 2).map(|(w, src, _)| (w, src))
 }
 
 fn is_active_gpu_engine_type(engtype: &str) -> bool {
@@ -3754,6 +4073,58 @@ mod tests {
     }
 
     #[test]
+    fn select_rapl_dedup_guards_mirrored_amd_dies_hash_suffixes_and_multi_socket() {
+        // 1. Mirrored single-socket AMD multi-die duplicate (<= 2% delta -> takes max, NOT 2x sum!)
+        let mirrored_amd = vec![
+            ("_Total".to_string(), 0.0),
+            ("RAPL_Package0_PKG".to_string(), 62_000.0),
+            ("RAPL_Package1_PKG".to_string(), 62_800.0),
+        ];
+        let (w_mir, src_mir, names_mir) =
+            select_rapl_cpu_power_dedup(&mirrored_amd, 1).expect("mirrored dedup");
+        assert_eq!(src_mir, CpuSource::RaplPackage);
+        assert_eq!(w_mir, 62.8);
+        assert_eq!(names_mir.len(), 1);
+
+        // 2. PDH `#1` suffix duplicate -> deduplicates to first valid canonical entry
+        let hash_dup = vec![
+            ("RAPL_Package0_PKG".to_string(), 54_200.0),
+            ("RAPL_Package0_PKG#1".to_string(), 54_200.0),
+            ("rapl_package0_pkg#2".to_string(), 54_000.0),
+        ];
+        let (w_dup, _, names_dup) =
+            select_rapl_cpu_power_dedup(&hash_dup, 2).expect("hash suffix dedup");
+        assert_eq!(w_dup, 54.2);
+        assert_eq!(names_dup, vec!["RAPL_Package0_PKG".to_string()]);
+
+        // 3. Sub-die CCD0 / Die0 alongside whole PKG -> ignores sub-die completely
+        let with_ccd = vec![
+            ("RAPL_Package0_PKG".to_string(), 71_500.0),
+            ("RAPL_Package0_CCD0_PKG".to_string(), 32_000.0),
+            ("RAPL_Package0_Die1_PKG".to_string(), 29_000.0),
+            ("RAPL_Package0_Node0_PKG".to_string(), 28_000.0),
+        ];
+        let (w_ccd, _, names_ccd) =
+            select_rapl_cpu_power_dedup(&with_ccd, 1).expect("sub-die ignored");
+        assert_eq!(w_ccd, 71.5);
+        assert_eq!(names_ccd, vec!["RAPL_Package0_PKG".to_string()]);
+
+        // 4. Genuine 2-socket server (`physical_packages == 2`) sums both packages!
+        let dual_srv = vec![
+            ("RAPL_Package0_PKG".to_string(), 85_000.0),
+            ("RAPL_Package1_PKG".to_string(), 85_400.0),
+        ];
+        let (w_srv, src_srv, names_srv) =
+            select_rapl_cpu_power_dedup(&dual_srv, 2).expect("2-socket sum");
+        assert_eq!(src_srv, CpuSource::RaplPackage);
+        assert_eq!(w_srv, 170.4);
+        assert_eq!(names_srv.len(), 2);
+
+        // 5. Live physical_packages query always returns >= 1
+        assert!(query_physical_package_count() >= 1);
+    }
+
+    #[test]
     fn aggregate_pdh_gpu_engine_sums_active_engines_and_isolates_luids() {
         let items = vec![
             // Adapter A (iGPU): 12% 3D + 50% Copy (ignored)
@@ -3810,6 +4181,7 @@ mod tests {
                 expanded: false,
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
+                strip_shows_disk: false,
                 mode_estimated: false,
                 hover_kind: 0,
             },
@@ -3847,6 +4219,7 @@ mod tests {
                 expanded: true,
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
+                strip_shows_disk: false,
                 mode_estimated: false,
                 hover_kind: 0,
             },
@@ -3860,6 +4233,7 @@ mod tests {
                 expanded: true,
                 strip_shows_sys: false,
                 strip_shows_gpu: false,
+                strip_shows_disk: false,
                 mode_estimated: false,
                 hover_kind: 0,
             },

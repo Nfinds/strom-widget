@@ -436,6 +436,28 @@ impl StromWidgetApp {
                     strip_changed = true;
                 }
 
+                let disk_resp = ui
+                    .add_enabled(
+                        sys_on,
+                        toggle_btn("Disk", sys_on && self.settings.strip_disk, pal),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if sys_on {
+                        t(
+                            "Festplatten-Durchsatz (Lesen + Schreiben) in der Leiste",
+                            "Disk throughput pill (read + write) in the strip",
+                        )
+                    } else {
+                        t(
+                            "Erfordert das System-Addon (unten)",
+                            "Requires the System add-on (below)",
+                        )
+                    });
+                if disk_resp.clicked() {
+                    self.settings.strip_disk = !self.settings.strip_disk;
+                    strip_changed = true;
+                }
+
                 let net_resp = ui
                     .add_enabled(
                         sys_on,
@@ -542,8 +564,10 @@ impl StromWidgetApp {
             });
 
             if strip_changed {
-                self.settings.strip_sys =
-                    self.settings.strip_cpu_ram || self.settings.strip_gpu || self.settings.strip_net;
+                self.settings.strip_sys = self.settings.strip_cpu_ram
+                    || self.settings.strip_gpu
+                    || self.settings.strip_disk
+                    || self.settings.strip_net;
                 self.save_settings_now();
                 self.sync_sensor_flags(false);
                 self.sync_window_geometry(ctx, true);

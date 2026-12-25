@@ -158,7 +158,7 @@ impl StromWidgetApp {
     ) {
         let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
 
-        // Compact 5-KPI system strip on vertical layouts (CPU, RAM, GPU, Down, Up)
+        // 6-KPI system strip on vertical layouts: 2 calm 3-column rows (CPU/RAM/GPU + Disk/Down/Up)
         if !wide {
             let gpu_pct = self.sys_view.gpu.or(self.reading.gpu_util).unwrap_or(0.0);
             let gpu_w = self.sys_view.gpu_w.unwrap_or(self.reading.parts.gpu.w);
@@ -167,66 +167,88 @@ impl StromWidgetApp {
             } else {
                 "GPU".to_string()
             };
-            let figures = [
+            let disk_total_bps = self.sys_view.disk_read_bps + self.sys_view.disk_write_bps;
+            let disk_active = self.sys_view.disk_active_pct.clamp(0.0, 100.0);
+            let disk_lbl = if disk_active >= 1.0 {
+                format!("Disk \u{00b7} {:.0}%", disk_active)
+            } else {
+                "Disk".to_string()
+            };
+
+            let row1 = [
                 (
                     "CPU".to_string(),
                     format!("{:.0}%", self.sys_view.cpu),
                     (self.sys_view.cpu / 100.0) as f32,
                     pal.cat_cpu,
+                    pct_color(self.sys_view.cpu, pal),
                 ),
                 (
                     "RAM".to_string(),
                     format!("{:.0}%", self.sys_view.ram),
                     (self.sys_view.ram / 100.0) as f32,
                     pal.cat_mon,
+                    pct_color(self.sys_view.ram, pal),
                 ),
                 (
                     gpu_lbl,
                     format!("{:.0}%", gpu_pct),
                     (gpu_pct / 100.0) as f32,
                     pal.cat_gpu,
+                    pct_color(gpu_pct, pal),
+                ),
+            ];
+            let row2 = [
+                (
+                    disk_lbl,
+                    fmt_rate(disk_total_bps),
+                    (disk_active / 100.0) as f32,
+                    pal.cat_disk,
+                    pal.ink,
                 ),
                 (
                     "\u{2193} Down".to_string(),
                     fmt_rate(self.sys_view.down),
                     ((self.sys_view.down / 10_485_760.0) as f32).clamp(0.0, 1.0),
                     pal.net_down,
+                    pal.ink,
                 ),
                 (
                     "\u{2191} Up".to_string(),
                     fmt_rate(self.sys_view.up),
                     ((self.sys_view.up / 5_242_880.0) as f32).clamp(0.0, 1.0),
                     pal.net_up,
+                    pal.ink,
                 ),
             ];
-            ui.columns(5, |cols| {
-                for (i, (lbl, val, share, col)) in figures.iter().enumerate() {
-                    let ui = &mut cols[i];
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(lbl)
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                    let num_col = match i {
-                        0 => pct_color(self.sys_view.cpu, pal),
-                        1 => pct_color(self.sys_view.ram, pal),
-                        2 => pct_color(gpu_pct, pal),
-                        _ => pal.ink,
-                    };
-                    ui.label(
-                        RichText::new(val)
-                            .font(FontId::monospace(if i >= 3 { TYPE_SM } else { TYPE_MD }))
-                            .strong()
-                            .color(num_col),
-                    );
-                    let (bar, _) = ui.allocate_exact_size(
-                        Vec2::new((ui.available_width() - 4.0).max(12.0), 3.0),
-                        Sense::hover(),
-                    );
-                    draw_meter_bar(ui.painter(), bar, *share, *col, pal.input_ground);
+
+            for (row_idx, figures) in [row1, row2].iter().enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(6.0);
                 }
-            });
+                ui.columns(3, |cols| {
+                    for (i, (lbl, val, share, col, num_col)) in figures.iter().enumerate() {
+                        let ui = &mut cols[i];
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new(lbl)
+                                .font(FontId::proportional(TYPE_XS))
+                                .color(pal.ink_muted),
+                        );
+                        ui.label(
+                            RichText::new(val)
+                                .font(FontId::monospace(if row_idx == 1 { TYPE_SM } else { TYPE_MD }))
+                                .strong()
+                                .color(*num_col),
+                        );
+                        let (bar, _) = ui.allocate_exact_size(
+                            Vec2::new((ui.available_width() - 4.0).max(12.0), 3.0),
+                            Sense::hover(),
+                        );
+                        draw_meter_bar(ui.painter(), bar, *share, *col, pal.input_ground);
+                    }
+                });
+            }
             ui.add_space(10.0);
         }
 
@@ -848,7 +870,7 @@ fn render_processes_card(
             FontId::proportional(TYPE_MD),
             pal.ink,
         );
-        let sort_modes = [ProcSort::Ram, ProcSort::Cpu, ProcSort::Name];
+        let sort_modes = [ProcSort::Ram, ProcSort::Cpu, ProcSort::Disk, ProcSort::Name];
         let sel_sort = sort_modes
             .iter()
             .position(|s| *s == *proc_sort)
@@ -858,7 +880,7 @@ fn render_processes_card(
             pal,
             proc_hdr,
             "proc_sort",
-            &["RAM", "CPU", t("Name", "Name")],
+            &["RAM", "CPU", "Disk", t("Name", "Name")],
             sel_sort,
         ) {
             *proc_sort = sort_modes[i];
@@ -881,6 +903,15 @@ fn render_processes_card(
                         .cpu
                         .partial_cmp(&top[a].cpu)
                         .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            ProcSort::Disk => {
+                proc_indices.sort_by(|&a, &b| {
+                    top[b]
+                        .disk_bps
+                        .partial_cmp(&top[a].disk_bps)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| top[b].mem.cmp(&top[a].mem))
                 });
             }
             ProcSort::Name => {
@@ -912,6 +943,10 @@ fn render_processes_card(
             .iter()
             .map(|&i| top[i].cpu)
             .fold(1.0_f64, f64::max) as f32;
+        let max_disk = proc_indices
+            .iter()
+            .map(|&i| top[i].disk_bps)
+            .fold(1024.0_f64, f64::max) as f32;
 
         // Harmonized Nativ+ category bar palette (`cat_cpu`, `cat_gpu`, `cat_rest`, `cat_mon`, `cat_psu`)
         let cat_palette = [
@@ -924,7 +959,7 @@ fn render_processes_card(
 
         let name_w: f32 = if compact { 96.0 } else { 134.0 };
         let cpu_w: f32 = 42.0;
-        let mem_w: f32 = 56.0;
+        let mem_w: f32 = if *proc_sort == ProcSort::Disk { 64.0 } else { 56.0 };
         for (rank, idx) in proc_indices.into_iter().enumerate() {
             if rank > 0 {
                 ui.add_space(4.0);
@@ -959,15 +994,25 @@ fn render_processes_card(
             );
             let share = match *proc_sort {
                 ProcSort::Cpu => ((g.cpu as f32) / max_cpu).clamp(0.0, 1.0),
+                ProcSort::Disk => ((g.disk_bps as f32) / max_disk).clamp(0.0, 1.0),
                 _ => ((g.mem as f32) / max_mem).clamp(0.0, 1.0),
             };
-            let bar_col = cat_palette[rank % cat_palette.len()];
+            let bar_col = if *proc_sort == ProcSort::Disk {
+                pal.cat_disk
+            } else {
+                cat_palette[rank % cat_palette.len()]
+            };
             draw_meter_bar(ui.painter(), bar_rect, share, bar_col, pal.input_ground);
 
+            let primary_txt = if *proc_sort == ProcSort::Disk {
+                fmt_rate(g.disk_bps)
+            } else {
+                fmt_bytes(g.mem)
+            };
             ui.painter().text(
                 Pos2::new(row.right() - cpu_w - 4.0, cy),
                 egui::Align2::RIGHT_CENTER,
-                fmt_bytes(g.mem),
+                primary_txt,
                 FontId::monospace(TYPE_SM),
                 pal.ink,
             );

@@ -1234,6 +1234,56 @@ impl HoverRenderer {
                     stroke,
                 );
             }
+            HoverKind::Disk => {
+                // Monochrome drive / storage cylinder icon
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy - 3.6 },
+                        radiusX: 5.0,
+                        radiusY: 1.9,
+                    },
+                    brush,
+                    1.25,
+                    stroke,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 5.0, y: cy - 3.6 },
+                    D2D_POINT_2F { x: cx - 5.0, y: cy + 3.4 },
+                    brush,
+                    1.25,
+                    stroke,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 5.0, y: cy - 3.6 },
+                    D2D_POINT_2F { x: cx + 5.0, y: cy + 3.4 },
+                    brush,
+                    1.25,
+                    stroke,
+                );
+                if let Ok(g) = self.d2d.CreatePathGeometry() {
+                    if let Ok(s) = g.Open() {
+                        s.BeginFigure(
+                            D2D_POINT_2F { x: cx - 5.0, y: cy + 0.1 },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        s.AddLine(D2D_POINT_2F { x: cx - 2.6, y: cy + 1.5 });
+                        s.AddLine(D2D_POINT_2F { x: cx + 2.6, y: cy + 1.5 });
+                        s.AddLine(D2D_POINT_2F { x: cx + 5.0, y: cy + 0.1 });
+                        s.EndFigure(D2D1_FIGURE_END_OPEN);
+                        s.BeginFigure(
+                            D2D_POINT_2F { x: cx - 5.0, y: cy + 3.4 },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        s.AddLine(D2D_POINT_2F { x: cx - 2.6, y: cy + 5.1 });
+                        s.AddLine(D2D_POINT_2F { x: cx + 2.6, y: cy + 5.1 });
+                        s.AddLine(D2D_POINT_2F { x: cx + 5.0, y: cy + 3.4 });
+                        s.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if s.Close().is_ok() {
+                            rt.DrawGeometry(&g, brush, 1.25, stroke);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1475,6 +1525,18 @@ mod tests {
         assert_eq!(r.dib.as_ref().unwrap().hdc, tall_hdc, "shorter card must reuse DIB without realloc");
         assert_eq!(r.dib.as_ref().unwrap().h_px, tall_cap_h);
 
+        r.release_surface();
+        assert!(r.dib.is_none());
+    }
+
+    #[test]
+    fn hover_renderer_renders_disk_card_dark_and_light() {
+        let mut r = HoverRenderer::new().expect("HoverRenderer init");
+        for light in [false, true] {
+            let snap = crate::selftest::demo_hover_snapshot(HoverKind::Disk, light, true);
+            let res = r.render(&snap, 1.0, HoverHitTarget::None).expect("render disk card");
+            assert!(res.w_px > 300 && res.h_px > 200);
+        }
         r.release_surface();
         assert!(r.dib.is_none());
     }

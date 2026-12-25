@@ -1,32 +1,140 @@
-# Measures the running widget: CPU share, memory, threads and wakeups (context switches per
-# second over all its threads). Same method before and after a change, so the numbers compare.
-#   powershell -File tools\measure.ps1 [-Seconds 30] [-Name strom-widget]
-param([int]$Seconds = 30, [string]$Name = "strom-widget")
+# Measures the running widget: CPU share, memory, binary size, threads, handles (total/GDI/USER),
+# and wakeups (context switches per second over all its threads). Same method before and after a
+# change so the numbers compare cleanly.
+#   powershell -File tools\measure.ps1 [-Seconds 30] [-Name strom-widget] [-CompareArgus]
+param(
+    [int]$Seconds = 30,
+    [string]$Name = "strom-widget",
+    [switch]$CompareArgus
+)
 
-$p = Get-Process -Name $Name -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $p) { Write-Output "Process '$Name' is not running."; exit 1 }
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class GuiResNative {
+    [DllImport("user32.dll")]
+    public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+}
+"@ -ErrorAction SilentlyContinue
 
-# Raw thread counters (English WMI class names, independent of the Windows language).
 function Get-Switches([int]$procId) {
     $sum = 0
-    Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess = $procId" |
+    Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess = $procId" -ErrorAction SilentlyContinue |
         ForEach-Object { $sum += [uint64]$_.ContextSwitchesPerSec }
     return $sum
 }
 
-$cpu0 = $p.TotalProcessorTime.TotalMilliseconds
-$sw0 = Get-Switches $p.Id
-Start-Sleep -Seconds $Seconds
-$p.Refresh()
-$cpu1 = $p.TotalProcessorTime.TotalMilliseconds
-$sw1 = Get-Switches $p.Id
+function Get-GuiCounts($proc) {
+    $gdi = 0
+    $usr = 0
+    try {
+        $h = $proc.Handle
+        if ($h -ne [IntPtr]::Zero) {
+            $gdi = [GuiResNative]::GetGuiResources($h, 0)
+            $usr = [GuiResNative]::GetGuiResources($h, 1)
+        }
+    } catch {
+        # Access denied on elevated/system process handles falls back cleanly to 0
+    }
+    return @{ Gdi = [int]$gdi; User = [int]$usr }
+}
+
+function Get-BinarySizeMB($procs) {
+    $paths = @{}
+    $totalBytes = 0L
+    foreach ($pr in $procs) {
+        try {
+            $path = $pr.Path
+            if ($path -and (Test-Path -LiteralPath $path) -and -not $paths.ContainsKey($path)) {
+                $paths[$path] = $true
+                $totalBytes += (Get-Item -LiteralPath $path).Length
+            }
+        } catch {}
+    }
+    return [math]::Round($totalBytes / 1MB, 2)
+}
+
+function Capture-GroupSnapshot($procs) {
+    $cpuMs = 0.0
+    $switches = 0UL
+    foreach ($pr in $procs) {
+        try {
+            $pr.Refresh()
+            $cpuMs += $pr.TotalProcessorTime.TotalMilliseconds
+            $switches += Get-Switches $pr.Id
+        } catch {}
+    }
+    return @{ CpuMs = $cpuMs; Switches = $switches }
+}
+
+function Build-Report([string]$label, $procs, $snap0, $snap1, [int]$secs, [int]$cores) {
+    $wsBytes = 0L
+    $privBytes = 0L
+    $threads = 0
+    $handles = 0
+    $gdiTotal = 0
+    $userTotal = 0
+    foreach ($pr in $procs) {
+        try {
+            $pr.Refresh()
+            $wsBytes += $pr.WorkingSet64
+            $privBytes += $pr.PrivateMemorySize64
+            $threads += $pr.Threads.Count
+            $handles += $pr.HandleCount
+            $gui = Get-GuiCounts $pr
+            $gdiTotal += $gui.Gdi
+            $userTotal += $gui.User
+        } catch {}
+    }
+    $dCpu = [math]::Max(0.0, $snap1.CpuMs - $snap0.CpuMs)
+    $dSw = if ($snap1.Switches -ge $snap0.Switches) { $snap1.Switches - $snap0.Switches } else { 0UL }
+
+    return [pscustomobject]@{
+        Target        = $label
+        Processes     = $procs.Count
+        Seconds       = $secs
+        BinarySizeMB  = Get-BinarySizeMB $procs
+        CpuPercentAll = [math]::Round($dCpu / ($secs * 1000.0) * 100.0 / $cores, 3)
+        WakeupsPerSec = [math]::Round($dSw / [double]$secs, 1)
+        WorkingSetMB  = [math]::Round($wsBytes / 1MB, 1)
+        PrivateMB     = [math]::Round($privBytes / 1MB, 1)
+        Threads       = $threads
+        TotalHandles  = $handles
+        GdiHandles    = $gdiTotal
+        UserHandles   = $userTotal
+    }
+}
+
+$targetProcs = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
+if ($targetProcs.Count -eq 0) {
+    Write-Output "Process '$Name' is not running."
+    exit 1
+}
+
+$argusProcs = @()
+if ($CompareArgus) {
+    $argusProcs = @(Get-Process -Name "argus*" -ErrorAction SilentlyContinue)
+}
 
 $cores = [Environment]::ProcessorCount
-[pscustomobject]@{
-    Seconds        = $Seconds
-    CpuPercentAll  = [math]::Round(($cpu1 - $cpu0) / ($Seconds * 1000) * 100 / $cores, 3)
-    WakeupsPerSec  = [math]::Round(($sw1 - $sw0) / $Seconds, 1)
-    WorkingSetMB   = [math]::Round($p.WorkingSet64 / 1MB, 1)
-    PrivateMB      = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
-    Threads        = $p.Threads.Count
-} | Format-List
+$t0 = Capture-GroupSnapshot $targetProcs
+$a0 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs } else { $null }
+
+Start-Sleep -Seconds $Seconds
+
+$t1 = Capture-GroupSnapshot $targetProcs
+$a1 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs } else { $null }
+
+$mainReport = Build-Report $Name $targetProcs $t0 $t1 $Seconds $cores
+
+if ($CompareArgus) {
+    $rows = @($mainReport)
+    if ($argusProcs.Count -gt 0) {
+        $rows += Build-Report "argus*" $argusProcs $a0 $a1 $Seconds $cores
+    } else {
+        Write-Output "Note: No running 'argus*' processes found for -CompareArgus."
+    }
+    $rows | Format-Table -AutoSize
+} else {
+    $mainReport | Format-List
+}
