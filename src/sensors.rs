@@ -27,7 +27,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE, NO_ERROR,
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    NO_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
@@ -877,7 +878,10 @@ pub struct HardwareSampler {
     /// Processes come from one system call instead of sysinfo (see procs.rs).
     procs: ProcTable,
     cpu_perf: CpuPerfSampler,
+    /// Lazy-initialized only when `need_disk == true` (zero PDH query if Disk pill is off & collapsed).
     disk_sampler: Option<DiskSampler>,
+    disk_sampler_tried: bool,
+    disk_was_needed: bool,
     net_sampler: NetSampler,
     nvml: Option<Nvml>,
     nvml_device_count: Option<u32>,
@@ -892,6 +896,9 @@ pub struct HardwareSampler {
     /// Direct scalar `\Energy Meter(<instance>)\Power` counters locked in after RAPL discovery.
     rapl_exact_counters: Vec<isize>,
     rapl_exact_source: CpuSource,
+    /// `false` right after locking exact handles so the next regular tick acts as the prime sample
+    /// without calling a second mid-tick `PdhCollectQueryData` (`P1-4`).
+    rapl_exact_primed: bool,
     /// Consecutive misses on locked scalar RAPL counters before tearing them down (F-13).
     rapl_exact_misses: u8,
     rapl_recovery: RaplRecoveryState,
@@ -963,7 +970,6 @@ impl HardwareSampler {
         let physical_packages = query_physical_package_count();
         let (cpu_name, cpu_base_mhz) = read_cpu_registry_info();
         let cpu_perf = CpuPerfSampler::new();
-        let disk_sampler = DiskSampler::new();
         let net_sampler = NetSampler::new();
         let net_etw = NetEtwMonitor::start_if_elevated();
         let nvml = Nvml::init().ok();
@@ -1067,7 +1073,9 @@ impl HardwareSampler {
             physical_packages,
             procs: ProcTable::new(),
             cpu_perf,
-            disk_sampler,
+            disk_sampler: None,
+            disk_sampler_tried: false,
+            disk_was_needed: false,
             net_sampler,
             nvml,
             nvml_device_count,
@@ -1079,6 +1087,7 @@ impl HardwareSampler {
             energy_meter_counter,
             rapl_exact_counters: Vec::new(),
             rapl_exact_source: CpuSource::Estimated,
+            rapl_exact_primed: false,
             rapl_exact_misses: 0,
             rapl_recovery: RaplRecoveryState::new(),
             power_meter_counter,
@@ -1443,8 +1452,14 @@ impl HardwareSampler {
                         if valid_n > 0 && sum_mw > 0.1 {
                             cpu_w = Some((sum_mw / 1000.0 * 100.0).round() / 100.0);
                             cpu_source = self.rapl_exact_source;
+                            self.rapl_exact_primed = true;
                             self.rapl_exact_misses = 0;
                             self.rapl_recovery.record_success();
+                        } else if !self.rapl_exact_primed {
+                            // P1-4: first regular tick after adding exact handles serves as the
+                            // PDH prime sample without issuing a second mid-tick collect that would
+                            // reset shared `util_counter`/`perf_counter` delta windows!
+                            self.rapl_exact_primed = true;
                         } else {
                             // F-13: require 3 consecutive misses before tearing down exact handles
                             // so a single transient 0.0 mW tick never forces re-discovery backoff.
@@ -1454,6 +1469,7 @@ impl HardwareSampler {
                                     let _ = PdhRemoveCounter(c_old);
                                 }
                                 self.rapl_exact_misses = 0;
+                                self.rapl_exact_primed = false;
                                 self.rapl_recovery.record_miss(now_sample);
                             }
                         }
@@ -1493,9 +1509,7 @@ impl HardwareSampler {
                                     self.energy_meter_counter = None;
                                     self.rapl_exact_counters = exact;
                                     self.rapl_exact_source = src;
-                                    // F-13: prime newly added scalar counters immediately so tick N+1
-                                    // has a valid baseline sample and never self-destructs!
-                                    let _ = PdhCollectQueryData(self.pdh_query);
+                                    self.rapl_exact_primed = false;
                                     if self.gpu_engine_counter.is_none() {
                                         self.pdh_array_buf = Vec::new();
                                     }
@@ -1608,17 +1622,41 @@ impl HardwareSampler {
             }
         }
 
-        // Poll-gated system-wide PhysicalDisk PDH telemetry (zero PDH overhead when Disk pill disabled & collapsed).
+        // Poll-gated lazy system-wide PhysicalDisk PDH telemetry (`P2-1`):
+        // - Zero PDH query opened until `need_disk` becomes `true`.
+        // - Re-primes on `false -> true` transitions (never reports stale multi-minute rates).
+        // - Clears disk metrics back to `0.0` when `need_disk` becomes `false`.
         let need_disk = sys_addon
             && (port_opts.strip_shows_disk || port_opts.expanded || want_hover_disk);
         if need_disk {
-            if let Some(ref mut ds) = self.disk_sampler {
-                let d = ds.sample();
-                self.last_sys_view.disk_read_bps = d.read_bps;
-                self.last_sys_view.disk_write_bps = d.write_bps;
-                self.last_sys_view.disk_active_pct = d.active_pct;
+            let mut just_created = false;
+            if self.disk_sampler.is_none() && !self.disk_sampler_tried {
+                self.disk_sampler_tried = true;
+                self.disk_sampler = DiskSampler::new();
+                just_created = self.disk_sampler.is_some();
             }
+            if let Some(ref mut ds) = self.disk_sampler {
+                if just_created {
+                    // `DiskSampler::new()` already primed once; wait for the next tick's delta.
+                    self.last_sys_view.disk_read_bps = 0.0;
+                    self.last_sys_view.disk_write_bps = 0.0;
+                    self.last_sys_view.disk_active_pct = 0.0;
+                } else {
+                    if !self.disk_was_needed {
+                        ds.mark_unprimed();
+                    }
+                    let d = ds.sample();
+                    self.last_sys_view.disk_read_bps = d.read_bps;
+                    self.last_sys_view.disk_write_bps = d.write_bps;
+                    self.last_sys_view.disk_active_pct = d.active_pct;
+                }
+            }
+        } else if self.disk_was_needed {
+            self.last_sys_view.disk_read_bps = 0.0;
+            self.last_sys_view.disk_write_bps = 0.0;
+            self.last_sys_view.disk_active_pct = 0.0;
         }
+        self.disk_was_needed = need_disk;
 
         // 2. Query GPU: Multi-GPU NVIDIA NVML (60 s recovery) -> AMD ADL2 / Intel IGCL -> PDH GPU Engine
         if self.nvml.is_none() && self.last_nvml_retry.elapsed() >= NVML_RETRY_INTERVAL {
@@ -1980,7 +2018,7 @@ impl HardwareSampler {
                 .is_none_or(|t| now_sample.duration_since(t) >= Duration::from_secs(3));
             if system_tab_open && (opened_system_now || ram_groups_due) {
                 self.last_ram_groups_at = Some(now_sample);
-                let mut ram_groups: Vec<RamGroup> = self
+                let mut all_groups: Vec<RamGroup> = self
                     .mem_by_name
                     .iter()
                     .map(|(n, &(count, mem))| {
@@ -1999,9 +2037,36 @@ impl HardwareSampler {
                         }
                     })
                     .collect();
-                ram_groups.sort_by_key(|g| std::cmp::Reverse(g.mem));
-                ram_groups.truncate(8);
-                self.last_sys_view.top = Arc::new(ram_groups);
+                // Include any CPU- or Disk-active group absent from `mem_by_name`.
+                for (n, &(count, r, w)) in &self.disk_by_name {
+                    if !self.mem_by_name.contains_key(n) && (r + w) > 0.0 {
+                        let c = self.cpu_by_name.get(n).map_or(0.0, |&(_, pct)| pct);
+                        all_groups.push(RamGroup {
+                            title: friendly_process_title(n),
+                            n: n.clone(),
+                            count,
+                            mem: 0,
+                            cpu: (c * 10.0).round() / 10.0,
+                            disk_bps: r + w,
+                        });
+                    }
+                }
+                for (n, &(count, pct)) in &self.cpu_by_name {
+                    if !self.mem_by_name.contains_key(n)
+                        && !self.disk_by_name.contains_key(n)
+                        && pct > 0.0
+                    {
+                        all_groups.push(RamGroup {
+                            title: friendly_process_title(n),
+                            n: n.clone(),
+                            count,
+                            mem: 0,
+                            cpu: (pct * 10.0).round() / 10.0,
+                            disk_bps: 0.0,
+                        });
+                    }
+                }
+                self.last_sys_view.top = Arc::new(select_top_process_groups(all_groups, 8));
             }
 
             // Stage 1 & Stage 2 port discovery: NEVER runs while collapsed!
@@ -2665,41 +2730,122 @@ unsafe fn read_pdh_double_array(counter: isize, buf: &mut Vec<u64>) -> Vec<(Stri
     Vec::new()
 }
 
+/// Builds the deduplicated union of top-`per_metric_limit` RAM, CPU, and Disk process groups
+/// (`P1-3`) so sorting by Disk or CPU in the System tab always shows high-I/O or high-CPU
+/// low-RAM utilities (e.g. `robocopy`, `7z`, `cargo`, `git`, `ffmpeg`).
+pub(crate) fn select_top_process_groups(
+    groups: Vec<RamGroup>,
+    per_metric_limit: usize,
+) -> Vec<RamGroup> {
+    if groups.is_empty() || per_metric_limit == 0 {
+        return Vec::new();
+    }
+    let mut by_ram: Vec<usize> = (0..groups.len()).collect();
+    by_ram.sort_by(|&a, &b| groups[b].mem.cmp(&groups[a].mem).then_with(|| groups[a].n.cmp(&groups[b].n)));
+
+    let mut by_cpu: Vec<usize> = (0..groups.len()).filter(|&i| groups[i].cpu > 0.0).collect();
+    by_cpu.sort_by(|&a, &b| {
+        groups[b]
+            .cpu
+            .partial_cmp(&groups[a].cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| groups[a].n.cmp(&groups[b].n))
+    });
+
+    let mut by_disk: Vec<usize> = (0..groups.len()).filter(|&i| groups[i].disk_bps > 0.0).collect();
+    by_disk.sort_by(|&a, &b| {
+        groups[b]
+            .disk_bps
+            .partial_cmp(&groups[a].disk_bps)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| groups[a].n.cmp(&groups[b].n))
+    });
+
+    let mut picked_names: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(per_metric_limit * 3);
+    let mut picked_idx: Vec<usize> = Vec::with_capacity(per_metric_limit * 3);
+    for list in [&by_ram, &by_cpu, &by_disk] {
+        for &idx in list.iter().take(per_metric_limit) {
+            if picked_names.insert(groups[idx].n.clone()) {
+                picked_idx.push(idx);
+            }
+        }
+    }
+
+    let mut keep = vec![false; groups.len()];
+    for idx in picked_idx {
+        keep[idx] = true;
+    }
+    let mut out: Vec<RamGroup> = groups
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, g)| keep[i].then_some(g))
+        .collect();
+    out.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.n.cmp(&b.n)));
+    out
+}
+
 /// Queries the number of physical CPU sockets via `GetLogicalProcessorInformationEx`.
-/// Falls back cleanly to `1` on any OS error.
+/// Uses safe byte-slice `u32::from_ne_bytes` header reads (zero alignment assumptions / zero UB)
+/// and retries up to 3 times on `ERROR_INSUFFICIENT_BUFFER`. Falls back cleanly to `1`.
 fn query_physical_package_count() -> usize {
     let mut len: u32 = 0;
     unsafe {
         let _ = GetLogicalProcessorInformationEx(RelationProcessorPackage, None, &mut len);
     }
-    if len == 0 || len > 1024 * 1024 {
-        return 1;
-    }
-    let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
-    let mut buf = vec![0u64; words];
-    let ok = unsafe {
-        GetLogicalProcessorInformationEx(
-            RelationProcessorPackage,
-            Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
-            &mut len,
-        )
-        .is_ok()
-    };
-    if !ok {
-        return 1;
-    }
-    let valid_len = (len as usize).min(buf.len().saturating_mul(std::mem::size_of::<u64>()));
-    let base = buf.as_ptr() as *const u8;
-    let mut off = 0usize;
-    let mut count = 0usize;
-    let hdr_min = std::mem::size_of::<u32>() * 2;
-    while off.checked_add(hdr_min).is_some_and(|e| e <= valid_len) {
-        let entry = unsafe { &*(base.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
-        let sz = entry.Size as usize;
-        if sz < hdr_min || off.checked_add(sz).is_none_or(|e| e > valid_len) {
+    let mut buf: Vec<u64> = Vec::new();
+    let mut valid_len = 0usize;
+    let mut succeeded = false;
+
+    for _ in 0..3 {
+        if len == 0 || len > 1024 * 1024 {
+            return 1;
+        }
+        let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+        if buf.len() < words {
+            buf.resize(words, 0);
+        }
+        let mut cap = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>()))
+            .unwrap_or(u32::MAX);
+        let res = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorPackage,
+                Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
+                &mut cap,
+            )
+        };
+        if res.is_ok() {
+            let max_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+            valid_len = (cap as usize).min(max_bytes);
+            succeeded = true;
             break;
         }
-        if entry.Relationship == RelationProcessorPackage {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && cap > len {
+            len = cap;
+            continue;
+        }
+        return 1;
+    }
+    if !succeeded {
+        return 1;
+    }
+
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_len) };
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off.checked_add(8).is_some_and(|e| e <= valid_len) {
+        let rel = i32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let sz = u32::from_ne_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        if sz < 8 || off.checked_add(sz).is_none_or(|e| e > valid_len) {
+            break;
+        }
+        if rel == RelationProcessorPackage.0 {
             count += 1;
         }
         off += sz;
@@ -2832,24 +2978,36 @@ pub(crate) fn select_rapl_cpu_power_dedup(
             .filter(|&&(_, sub_die, _, _)| !sub_die)
             .map(|&(sock, _, _, _)| sock)
             .collect();
-        let mut pkgs: Vec<(usize, String, f64)> = pkg_candidates
-            .into_iter()
-            .filter(|&(sock, sub_die, _, _)| !sub_die || !sockets_with_whole.contains(&sock))
-            .map(|(sock, _, name, mw)| (sock, name, mw))
-            .collect();
+
+        // Always deduplicate whole-package aliases per distinct `socket_idx` BEFORE applying `cap_pkgs`
+        // (`P2-2`: prevents summing `RAPL_Package0_PKG` + `RAPL_Package0_PKG_0` on 2-socket hosts).
+        let mut seen_whole_sockets: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut pkgs: Vec<(usize, bool, String, f64)> = Vec::with_capacity(pkg_candidates.len());
+        for (sock, sub_die, name, mw) in pkg_candidates {
+            if sub_die {
+                if !sockets_with_whole.contains(&sock) {
+                    pkgs.push((sock, true, name, mw));
+                }
+            } else if seen_whole_sockets.insert(sock) {
+                pkgs.push((sock, false, name, mw));
+            }
+        }
 
         // Sort by socket index ascending (stable for identical socket indices).
-        pkgs.sort_by_key(|(sock, _, _)| *sock);
+        pkgs.sort_by_key(|(sock, _, _, _)| *sock);
 
-        // Single-socket multi-die guard: if `physical_packages == 1` and >1 PKG entries remain:
+        // Single-socket multi-die guard (`cap_pkgs == 1` and >1 PKG entries remain):
         // - If any pair reports mirrored power (<= 2% delta), take the single `max` entry.
-        // - Otherwise cap to the first `cap_pkgs` package(s) sorted by socket index.
+        // - If ALL surviving entries are sub-dies (e.g. `CCD0` + `CCD1` with no whole `PKG`)
+        //   differing by > 2%, sum them instead of truncating `CCD1` (`P2-2`)!
+        // - Otherwise cap whole-package entries to `cap_pkgs` (`1`).
         if cap_pkgs == 1 && pkgs.len() > 1 {
             let mut mirrored = false;
             'outer: for i in 0..pkgs.len() {
                 for j in (i + 1)..pkgs.len() {
-                    let a = pkgs[i].2;
-                    let b = pkgs[j].2;
+                    let a = pkgs[i].3;
+                    let b = pkgs[j].3;
                     if (a - b).abs() / a.max(b) <= 0.02 {
                         mirrored = true;
                         break 'outer;
@@ -2859,31 +3017,37 @@ pub(crate) fn select_rapl_cpu_power_dedup(
             if mirrored {
                 let best = pkgs
                     .into_iter()
-                    .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
                     .unwrap();
-                let w = (best.2 / 1000.0 * 100.0).round() / 100.0;
-                return Some((w, CpuSource::RaplPackage, vec![best.1]));
+                let w = (best.3 / 1000.0 * 100.0).round() / 100.0;
+                return Some((w, CpuSource::RaplPackage, vec![best.2]));
             }
-            pkgs.truncate(1);
-        } else if pkgs.len() > cap_pkgs {
-            // Keep at most `cap_pkgs` distinct socket indices sorted ascending.
+            let all_sub_dies = pkgs.iter().all(|(_, sub_die, _, _)| *sub_die);
+            if !all_sub_dies {
+                pkgs.truncate(1);
+            }
+        } else if cap_pkgs >= 2 {
+            // Keep at most `cap_pkgs` distinct socket indices sorted ascending (sub-dies for a
+            // socket without whole PKG share that socket slot).
             let mut kept_sockets = std::collections::HashSet::with_capacity(cap_pkgs);
-            let mut filtered = Vec::with_capacity(cap_pkgs);
+            let mut filtered = Vec::with_capacity(pkgs.len());
             for item in pkgs {
-                if kept_sockets.insert(item.0) {
-                    filtered.push(item);
-                    if filtered.len() >= cap_pkgs {
-                        break;
+                if kept_sockets.contains(&item.0) {
+                    if item.1 {
+                        filtered.push(item);
                     }
+                } else if kept_sockets.len() < cap_pkgs {
+                    kept_sockets.insert(item.0);
+                    filtered.push(item);
                 }
             }
             pkgs = filtered;
         }
 
-        let sum_mw: f64 = pkgs.iter().map(|(_, _, mw)| *mw).sum();
+        let sum_mw: f64 = pkgs.iter().map(|(_, _, _, mw)| *mw).sum();
         if sum_mw > 0.1 {
             let w = (sum_mw / 1000.0 * 100.0).round() / 100.0;
-            let names: Vec<String> = pkgs.into_iter().map(|(_, n, _)| n).collect();
+            let names: Vec<String> = pkgs.into_iter().map(|(_, _, n, _)| n).collect();
             return Some((w, CpuSource::RaplPackage, names));
         }
     }
@@ -4120,8 +4284,97 @@ mod tests {
         assert_eq!(w_srv, 170.4);
         assert_eq!(names_srv.len(), 2);
 
-        // 5. Live physical_packages query always returns >= 1
+        // 5. P2-2a: 2-socket system with duplicate socket-0 aliases (`PKG` + `PKG_0`) MUST deduplicate
+        //    per socket_idx BEFORE applying `cap_pkgs` (never double-count socket 0!).
+        let dup_sock0_only = vec![
+            ("RAPL_Package0_PKG".to_string(), 55_000.0),
+            ("RAPL_Package0_PKG_0".to_string(), 55_000.0),
+        ];
+        let (w_s0, _, names_s0) =
+            select_rapl_cpu_power_dedup(&dup_sock0_only, 2).expect("socket0 alias dedup");
+        assert_eq!(w_s0, 55.0);
+        assert_eq!(names_s0, vec!["RAPL_Package0_PKG".to_string()]);
+
+        let dup_sock0_plus_sock1 = vec![
+            ("RAPL_Package0_PKG".to_string(), 55_000.0),
+            ("RAPL_Package0_PKG_0".to_string(), 55_000.0),
+            ("RAPL_Package1_PKG".to_string(), 60_000.0),
+        ];
+        let (w_s01, _, names_s01) =
+            select_rapl_cpu_power_dedup(&dup_sock0_plus_sock1, 2).expect("2-socket dedup + sum");
+        assert_eq!(w_s01, 115.0);
+        assert_eq!(names_s01.len(), 2);
+
+        // 6. P2-2b: single-socket exposing ONLY sub-die entries (`CCD0` + `CCD1`, no whole `PKG`)
+        //    differing by > 2% sums both dies instead of truncating `CCD1`.
+        let sub_dies_only = vec![
+            ("RAPL_Package0_CCD0_PKG".to_string(), 35_000.0),
+            ("RAPL_Package0_CCD1_PKG".to_string(), 22_000.0),
+        ];
+        let (w_sd, src_sd, names_sd) =
+            select_rapl_cpu_power_dedup(&sub_dies_only, 1).expect("sub-dies summed");
+        assert_eq!(src_sd, CpuSource::RaplPackage);
+        assert_eq!(w_sd, 57.0);
+        assert_eq!(names_sd.len(), 2);
+
+        // Mirrored sub-dies (<= 2% delta) still deduplicate to `max`.
+        let mirrored_sub_dies = vec![
+            ("RAPL_Package0_CCD0_PKG".to_string(), 62_000.0),
+            ("RAPL_Package0_CCD1_PKG".to_string(), 62_500.0),
+        ];
+        let (w_msd, _, names_msd) =
+            select_rapl_cpu_power_dedup(&mirrored_sub_dies, 1).expect("mirrored sub-dies max");
+        assert_eq!(w_msd, 62.5);
+        assert_eq!(names_msd.len(), 1);
+
+        // 7. Live physical_packages query always returns >= 1
         assert!(query_physical_package_count() >= 1);
+    }
+
+    #[test]
+    fn select_top_process_groups_keeps_low_ram_high_disk_and_high_cpu_apps() {
+        let mut groups: Vec<RamGroup> = (1..=10)
+            .map(|i| RamGroup {
+                n: format!("heavy_ram_{i}"),
+                title: format!("Heavy RAM {i}"),
+                count: 1,
+                mem: i * 500_000_000,
+                cpu: 0.5,
+                disk_bps: 0.0,
+            })
+            .collect();
+        // Low-RAM, high-Disk utility outside top-8 RAM
+        groups.push(RamGroup {
+            n: "robocopy".into(),
+            title: "robocopy".into(),
+            count: 1,
+            mem: 12_000_000,
+            cpu: 2.0,
+            disk_bps: 240_000_000.0,
+        });
+        // Low-RAM, high-CPU utility outside top-8 RAM
+        groups.push(RamGroup {
+            n: "ffmpeg".into(),
+            title: "ffmpeg".into(),
+            count: 1,
+            mem: 25_000_000,
+            cpu: 48.5,
+            disk_bps: 4_000_000.0,
+        });
+
+        let selected = select_top_process_groups(groups, 8);
+        assert!(
+            selected.iter().any(|g| g.n == "robocopy" && g.disk_bps == 240_000_000.0),
+            "high-Disk low-RAM robocopy must be included in union"
+        );
+        assert!(
+            selected.iter().any(|g| g.n == "ffmpeg" && g.cpu == 48.5),
+            "high-CPU low-RAM ffmpeg must be included in union"
+        );
+        // Deduplicated: no duplicate `n` entries
+        let unique: std::collections::HashSet<&str> =
+            selected.iter().map(|g| g.n.as_str()).collect();
+        assert_eq!(unique.len(), selected.len());
     }
 
     #[test]

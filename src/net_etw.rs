@@ -70,16 +70,24 @@ pub(crate) fn parse_etw_net_event(
     }
     // MOF TcpIp_TypeGroup1 / UdpIp_TypeGroup1 (IPv4):
     //   0..4 PID, 4..8 size, 8..12 daddr, 12..16 saddr (network byte order)
-    // MOF TcpIp_TypeGroup2 / UdpIp_TypeGroup2 (IPv6):
+    // MOF TcpIp_TypeGroup3 (IPv6 Send/Recv) / UdpIp_TypeGroup2 (IPv6 Send/Recv):
     //   0..4 PID, 4..8 size, 8..24 daddr, 24..40 saddr (network byte order)
     if !is_ipv6 {
-        if user_data.len() >= 16 && (user_data[8] == 127 || user_data[12] == 127) {
+        if user_data.len() < 16 {
             return None;
         }
-    } else if user_data.len() >= 40
-        && (is_ipv6_loopback_bytes(&user_data[8..24]) || is_ipv6_loopback_bytes(&user_data[24..40]))
-    {
-        return None;
+        if user_data[8] == 127 || user_data[12] == 127 {
+            return None;
+        }
+    } else {
+        if user_data.len() < 40 {
+            return None;
+        }
+        if is_ipv6_loopback_bytes(&user_data[8..24])
+            || is_ipv6_loopback_bytes(&user_data[24..40])
+        {
+            return None;
+        }
     }
 
     let pid = u32::from_ne_bytes([user_data[0], user_data[1], user_data[2], user_data[3]]);
@@ -314,8 +322,10 @@ impl NetEtwMonitor {
             .spawn(move || {
                 let handles = [PROCESSTRACE_HANDLE { Value: raw_trace_val }];
                 let _res: WIN32_ERROR = unsafe { ProcessTrace(&handles, None, None) };
+                let accum_ref = unsafe { &*(raw_ctx_addr as *const EtwAccum) };
                 LOCAL_ETW_BATCH.with(|cell| {
                     let mut batch = cell.borrow_mut();
+                    batch.flush_into(accum_ref);
                     batch.by_pid.clear();
                     batch.events = 0;
                 });
@@ -411,22 +421,48 @@ mod tests {
 
     #[test]
     fn parses_tcp_and_udp_ipv4_ipv6_send_and_recv() {
+        let lan4 = [192, 168, 1, 10];
+        let wan4 = [93, 184, 216, 34];
+        let v6_lan = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let v6_wan = [0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x22];
         assert_eq!(
-            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 10, &mk_payload(1234, 1500)),
+            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 10, &mk_ipv4_payload(1234, 1500, wan4, lan4)),
             Some((1234, 1500, false))
         );
         assert_eq!(
-            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 11, &mk_payload(1234, 4096)),
+            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 11, &mk_ipv4_payload(1234, 4096, lan4, wan4)),
             Some((1234, 4096, true))
         );
         assert_eq!(
-            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 26, &mk_payload(5678, 900)),
+            parse_etw_net_event(&TCPIP_PROVIDER_GUID, 26, &mk_ipv6_payload(5678, 900, v6_wan, v6_lan)),
             Some((5678, 900, false))
         );
         assert_eq!(
-            parse_etw_net_event(&UDPIP_PROVIDER_GUID, 27, &mk_payload(999, 512)),
+            parse_etw_net_event(&UDPIP_PROVIDER_GUID, 27, &mk_ipv6_payload(999, 512, v6_lan, v6_wan)),
             Some((999, 512, true))
         );
+    }
+
+    #[test]
+    fn rejects_short_payloads_preventing_loopback_bypass() {
+        // IPv4 requires >= 16 bytes so daddr/saddr are always inspected.
+        for len in [0usize, 4, 8, 12, 15] {
+            let mut buf = vec![0u8; len];
+            if len >= 8 {
+                buf[0..4].copy_from_slice(&1234u32.to_ne_bytes());
+                buf[4..8].copy_from_slice(&1500u32.to_ne_bytes());
+            }
+            assert_eq!(parse_etw_net_event(&TCPIP_PROVIDER_GUID, 10, &buf), None, "ipv4 len={len}");
+            assert_eq!(parse_etw_net_event(&UDPIP_PROVIDER_GUID, 11, &buf), None, "ipv4 recv len={len}");
+        }
+        // IPv6 requires >= 40 bytes so daddr/saddr are always inspected.
+        for len in [8usize, 16, 24, 39] {
+            let mut buf = vec![0u8; len];
+            buf[0..4].copy_from_slice(&5678u32.to_ne_bytes());
+            buf[4..8].copy_from_slice(&900u32.to_ne_bytes());
+            assert_eq!(parse_etw_net_event(&TCPIP_PROVIDER_GUID, 26, &buf), None, "ipv6 len={len}");
+            assert_eq!(parse_etw_net_event(&UDPIP_PROVIDER_GUID, 27, &buf), None, "ipv6 recv len={len}");
+        }
     }
 
     fn mk_ipv4_payload(pid: u32, size: u32, daddr: [u8; 4], saddr: [u8; 4]) -> [u8; 16] {

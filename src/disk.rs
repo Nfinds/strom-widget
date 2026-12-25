@@ -96,6 +96,12 @@ impl DiskSampler {
         })
     }
 
+    /// Marks the sampler unprimed so the next `sample()` call re-primes the PDH query instead of
+    /// returning a stale multi-minute average rate after polling was paused.
+    pub fn mark_unprimed(&mut self) {
+        self.primed = false;
+    }
+
     pub fn sample(&mut self) -> DiskSample {
         if self.query == 0 {
             return DiskSample::default();
@@ -187,6 +193,10 @@ mod tests {
             assert!(s.read_bps.is_finite() && s.read_bps >= 0.0);
             assert!(s.write_bps.is_finite() && s.write_bps >= 0.0);
             assert!(s.active_pct.is_finite() && (0.0..=100.0).contains(&s.active_pct));
+
+            // After mark_unprimed(), the first sample re-primes and returns zeroed baseline.
+            sampler.mark_unprimed();
+            assert_eq!(sampler.sample(), DiskSample::default());
         }
     }
 }

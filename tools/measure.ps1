@@ -8,17 +8,19 @@ param(
     [switch]$CompareArgus
 )
 
-Add-Type -TypeDefinition @"
+if (-not ("GuiResNative" -as [type])) {
+    Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class GuiResNative {
     [DllImport("user32.dll")]
     public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
 }
-"@ -ErrorAction SilentlyContinue
+"@
+}
 
 function Get-Switches([int]$procId) {
-    $sum = 0
+    $sum = [uint64]0
     Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess = $procId" -ErrorAction SilentlyContinue |
         ForEach-Object { $sum += [uint64]$_.ContextSwitchesPerSec }
     return $sum
@@ -41,7 +43,7 @@ function Get-GuiCounts($proc) {
 
 function Get-BinarySizeMB($procs) {
     $paths = @{}
-    $totalBytes = 0L
+    $totalBytes = [int64]0
     foreach ($pr in $procs) {
         try {
             $path = $pr.Path
@@ -54,9 +56,9 @@ function Get-BinarySizeMB($procs) {
     return [math]::Round($totalBytes / 1MB, 2)
 }
 
-function Capture-GroupSnapshot($procs) {
+function Capture-GroupSnapshot($procs, [System.Diagnostics.Stopwatch]$clock) {
     $cpuMs = 0.0
-    $switches = 0UL
+    $switches = [uint64]0
     foreach ($pr in $procs) {
         try {
             $pr.Refresh()
@@ -64,12 +66,12 @@ function Capture-GroupSnapshot($procs) {
             $switches += Get-Switches $pr.Id
         } catch {}
     }
-    return @{ CpuMs = $cpuMs; Switches = $switches }
+    return @{ CpuMs = $cpuMs; Switches = $switches; AtSec = $clock.Elapsed.TotalSeconds }
 }
 
-function Build-Report([string]$label, $procs, $snap0, $snap1, [int]$secs, [int]$cores) {
-    $wsBytes = 0L
-    $privBytes = 0L
+function Build-Report([string]$label, $procs, $snap0, $snap1, [int]$cores) {
+    $wsBytes = [int64]0
+    $privBytes = [int64]0
     $threads = 0
     $handles = 0
     $gdiTotal = 0
@@ -86,16 +88,17 @@ function Build-Report([string]$label, $procs, $snap0, $snap1, [int]$secs, [int]$
             $userTotal += $gui.User
         } catch {}
     }
+    $elapsedSec = [math]::Max(0.1, ($snap1.AtSec - $snap0.AtSec))
     $dCpu = [math]::Max(0.0, $snap1.CpuMs - $snap0.CpuMs)
-    $dSw = if ($snap1.Switches -ge $snap0.Switches) { $snap1.Switches - $snap0.Switches } else { 0UL }
+    $dSw = if ($snap1.Switches -ge $snap0.Switches) { $snap1.Switches - $snap0.Switches } else { [uint64]0 }
 
     return [pscustomobject]@{
         Target        = $label
         Processes     = $procs.Count
-        Seconds       = $secs
+        Seconds       = [math]::Round($elapsedSec, 2)
         BinarySizeMB  = Get-BinarySizeMB $procs
-        CpuPercentAll = [math]::Round($dCpu / ($secs * 1000.0) * 100.0 / $cores, 3)
-        WakeupsPerSec = [math]::Round($dSw / [double]$secs, 1)
+        CpuPercentAll = [math]::Round($dCpu / ($elapsedSec * 1000.0) * 100.0 / $cores, 3)
+        WakeupsPerSec = [math]::Round($dSw / $elapsedSec, 1)
         WorkingSetMB  = [math]::Round($wsBytes / 1MB, 1)
         PrivateMB     = [math]::Round($privBytes / 1MB, 1)
         Threads       = $threads
@@ -117,20 +120,21 @@ if ($CompareArgus) {
 }
 
 $cores = [Environment]::ProcessorCount
-$t0 = Capture-GroupSnapshot $targetProcs
-$a0 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs } else { $null }
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$t0 = Capture-GroupSnapshot $targetProcs $clock
+$a0 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs $clock } else { $null }
 
 Start-Sleep -Seconds $Seconds
 
-$t1 = Capture-GroupSnapshot $targetProcs
-$a1 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs } else { $null }
+$t1 = Capture-GroupSnapshot $targetProcs $clock
+$a1 = if ($CompareArgus -and $argusProcs.Count -gt 0) { Capture-GroupSnapshot $argusProcs $clock } else { $null }
 
-$mainReport = Build-Report $Name $targetProcs $t0 $t1 $Seconds $cores
+$mainReport = Build-Report $Name $targetProcs $t0 $t1 $cores
 
 if ($CompareArgus) {
     $rows = @($mainReport)
     if ($argusProcs.Count -gt 0) {
-        $rows += Build-Report "argus*" $argusProcs $a0 $a1 $Seconds $cores
+        $rows += Build-Report "argus*" $argusProcs $a0 $a1 $cores
     } else {
         Write-Output "Note: No running 'argus*' processes found for -CompareArgus."
     }
