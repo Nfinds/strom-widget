@@ -78,6 +78,19 @@ impl DayBook {
         }
     }
 
+    /// Constructs an immutable read-only `DayBook` from an already-loaded map (used by `--mcp`).
+    /// Sets `load_failed: true` so `flush()` / `prepare_flush_bytes()` can never write to disk.
+    pub fn from_days_readonly(days: BTreeMap<NaiveDate, DayStats>) -> Self {
+        Self {
+            path: PathBuf::new(),
+            days,
+            last_save: u64::MAX,
+            load_failed: true,
+            generation: 1,
+            persisted_gen: 1,
+        }
+    }
+
     /// Loads `days.json` from `dir`; if it is genuinely missing, rebuilds it once from the
     /// session archives. Never wipes `days.json` on transient I/O or JSON corruption errors.
     pub fn load(dir: &Path, sessions_dir: &Path) -> Self {

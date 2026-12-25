@@ -13,7 +13,7 @@ mod settings;
 mod spikes;
 mod strip;
 mod summary;
-mod system;
+pub(crate) mod system;
 
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, Rounding, Vec2};
 

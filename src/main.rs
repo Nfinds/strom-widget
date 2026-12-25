@@ -13,6 +13,7 @@ mod format;
 mod gpu_vendors;
 mod hover_layout;
 mod hover_render;
+mod mcp;
 mod net_etw;
 mod power;
 mod procs;
@@ -2254,6 +2255,9 @@ impl StromWidgetApp {
         net_etw::stop_session_if_running();
         claude::cancel_active();
         if self.self_test_dir.is_none() {
+            if self.active_tab == ActiveTab::Settings {
+                self.commit_smartplug_host_buf(true);
+            }
             self.flush_settings_if_dirty(true);
             // P1-1: lock order `io_mu -> session_mgr` prevents preempted sampler writes from
             // overwriting final `days.json` or resurrecting deleted `current.json`.
@@ -2790,6 +2794,11 @@ fn claim_single_instance() -> bool {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Early-exit read-only local MCP stdio server BEFORE single-instance mutex, GUI/OpenGL,
+    // taskbar attach, or any background thread spawns (0 ms / 0 bytes normal GUI overhead).
+    if args.iter().skip(1).any(|a| a == "--mcp") {
+        std::process::exit(mcp::run_stdio_server());
+    }
     let mut self_test_dir: Option<String> = None;
     let mut demo_data = false;
     let mut install_elevated = false;
