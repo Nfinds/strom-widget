@@ -51,6 +51,9 @@ pub struct Settings {
     /// Show `GPU %` pill in the collapsed taskbar strip (requires `sys_addon`).
     #[serde(default = "default_true")]
     pub strip_gpu: bool,
+    /// Show `Disk` throughput pill in the collapsed taskbar strip (requires `sys_addon`).
+    #[serde(default = "default_true")]
+    pub strip_disk: bool,
     /// Show stacked Download (`↓`) and Upload (`↑`) in the collapsed taskbar strip (requires `sys_addon`).
     #[serde(default = "default_true")]
     pub strip_net: bool,
@@ -185,6 +188,7 @@ impl Default for Settings {
             strip_cost: true,
             strip_cpu_ram: true,
             strip_gpu: true,
+            strip_disk: true,
             strip_net: true,
             strip_sparkline: false,
             strip_interval_ms: default_strip_interval_ms(),
@@ -222,13 +226,14 @@ impl Settings {
             cost: self.strip_cost,
             cpu_ram: self.sys_addon && self.strip_cpu_ram,
             gpu: self.sys_addon && self.strip_gpu,
+            disk: self.sys_addon && self.strip_disk,
             net: self.sys_addon && self.strip_net,
         }
     }
 
-    /// Whether the collapsed strip needs background CPU/RAM/GPU/network telemetry polling.
+    /// Whether the collapsed strip needs background CPU/RAM/GPU/Disk/network telemetry polling.
     pub fn strip_shows_sys(&self) -> bool {
-        self.sys_addon && (self.strip_cpu_ram || self.strip_gpu || self.strip_net)
+        self.sys_addon && (self.strip_cpu_ram || self.strip_gpu || self.strip_disk || self.strip_net)
     }
 
     /// Applies one of the 3 named taskbar strip presets (`"all"`, `"compact"`, `"minimal"`).
@@ -238,6 +243,7 @@ impl Settings {
                 self.strip_cost = true;
                 self.strip_cpu_ram = false;
                 self.strip_gpu = false;
+                self.strip_disk = false;
                 self.strip_net = false;
                 self.strip_sparkline = false;
             }
@@ -245,6 +251,7 @@ impl Settings {
                 self.strip_cost = true;
                 self.strip_cpu_ram = true;
                 self.strip_gpu = false;
+                self.strip_disk = false;
                 self.strip_net = true;
                 self.strip_sparkline = false;
             }
@@ -252,11 +259,12 @@ impl Settings {
                 self.strip_cost = true;
                 self.strip_cpu_ram = true;
                 self.strip_gpu = true;
+                self.strip_disk = true;
                 self.strip_net = true;
                 self.strip_sparkline = false;
             }
         }
-        self.strip_sys = self.strip_cpu_ram || self.strip_gpu || self.strip_net;
+        self.strip_sys = self.strip_cpu_ram || self.strip_gpu || self.strip_disk || self.strip_net;
     }
 
     /// Returns the matching named preset ID if toggles exactly match one of the presets.
@@ -264,10 +272,10 @@ impl Settings {
         if self.strip_sparkline || !self.strip_cost {
             return None;
         }
-        match (self.strip_cpu_ram, self.strip_gpu, self.strip_net) {
-            (true, true, true) => Some("all"),
-            (true, false, true) => Some("compact"),
-            (false, false, false) => Some("minimal"),
+        match (self.strip_cpu_ram, self.strip_gpu, self.strip_disk, self.strip_net) {
+            (true, true, true, true) => Some("all"),
+            (true, false, false, true) => Some("compact"),
+            (false, false, false, false) => Some("minimal"),
             _ => None,
         }
     }
@@ -380,6 +388,15 @@ impl Settings {
                     // Preserve minimal v4 configs where the user turned off both CPU/RAM and Net.
                     s.strip_gpu = s.strip_cpu_ram || s.strip_net;
                 }
+                if let Some(v) = obj.get("stripDisk").and_then(|x| x.as_bool()) {
+                    s.strip_disk = v;
+                } else if obj.get("stripCpuRam").is_some()
+                    || obj.get("stripGpu").is_some()
+                    || obj.get("stripNet").is_some()
+                {
+                    // Auto-enable Disk for All-in-One users while preserving Compact/Minimal widths.
+                    s.strip_disk = s.strip_cpu_ram && s.strip_gpu && s.strip_net;
+                }
                 if let Some(v) = obj.get("stripSparkline").and_then(|x| x.as_bool()) {
                     s.strip_sparkline = v;
                 }
@@ -392,7 +409,7 @@ impl Settings {
                         _ => "auto".to_string(),
                     };
                 }
-                s.strip_sys = s.strip_cpu_ram || s.strip_gpu || s.strip_net;
+                s.strip_sys = s.strip_cpu_ram || s.strip_gpu || s.strip_disk || s.strip_net;
                 if let Some(v) = obj.get("monthlyBudget").and_then(|x| x.as_f64()).filter(|v| v.is_finite()) {
                     s.monthly_budget = v.clamp(0.0, 100_000.0);
                 }
@@ -465,19 +482,20 @@ impl Settings {
     }
 }
 
-/// Standard 80 PLUS / adapter load fractions: 2%, 10%, 20%, 50%, 100%.
-const PSU_LOAD_POINTS: [f64; 5] = [0.02, 0.10, 0.20, 0.50, 1.00];
+/// Standard 80 PLUS / adapter load fractions with realistic `<15%` low-load droop knees:
+/// 2%, 5%, 10%, 15%, 20%, 50%, 100%.
+const PSU_LOAD_POINTS: [f64; 7] = [0.02, 0.05, 0.10, 0.15, 0.20, 0.50, 1.00];
 
-/// Returns the 5 efficiency anchor points `(2%, 10%, 20%, 50%, 100%)` for a PSU rating.
-fn psu_curve_points(rating: &str) -> [f64; 5] {
+/// Returns the 7 efficiency anchor points `(2%, 5%, 10%, 15%, 20%, 50%, 100%)` for a PSU rating.
+fn psu_curve_points(rating: &str) -> [f64; 7] {
     match normalize_psu_rating(rating) {
-        "standard" => [0.62, 0.75, 0.80, 0.82, 0.80],
-        "bronze" => [0.66, 0.79, 0.85, 0.88, 0.85],
-        "silver" => [0.68, 0.82, 0.87, 0.90, 0.87],
-        "platinum" => [0.74, 0.88, 0.92, 0.94, 0.90],
-        "titanium" => [0.78, 0.90, 0.94, 0.96, 0.92],
-        "adapter" => [0.78, 0.86, 0.89, 0.90, 0.88],
-        _ => [0.70, 0.85, 0.89, 0.91, 0.88], // "gold" default
+        "standard" => [0.52, 0.64, 0.72, 0.77, 0.80, 0.82, 0.80],
+        "bronze" => [0.56, 0.69, 0.77, 0.82, 0.85, 0.88, 0.85],
+        "silver" => [0.60, 0.72, 0.80, 0.84, 0.87, 0.90, 0.87],
+        "platinum" => [0.68, 0.80, 0.86, 0.90, 0.92, 0.94, 0.90],
+        "titanium" => [0.72, 0.84, 0.90, 0.92, 0.94, 0.96, 0.92],
+        "adapter" => [0.72, 0.80, 0.85, 0.88, 0.89, 0.90, 0.88],
+        _ => [0.64, 0.76, 0.83, 0.87, 0.89, 0.91, 0.88], // "gold" default
     }
 }
 
@@ -491,9 +509,9 @@ pub fn psu_efficiency_for(dc_w: f64, psu_w: f64, rating: &str) -> f64 {
 
     // Below 2% load: linear drop toward realistic standby controller efficiency floor.
     if f < PSU_LOAD_POINTS[0] {
-        let e0 = (pts[0] - 0.12).max(0.45);
+        let e0 = (pts[0] - 0.14).max(0.38);
         let t = (f / PSU_LOAD_POINTS[0]).clamp(0.0, 1.0);
-        return (e0 + t * (pts[0] - e0)).clamp(0.45, 0.99);
+        return (e0 + t * (pts[0] - e0)).clamp(0.38, 0.99);
     }
 
     for i in 1..PSU_LOAD_POINTS.len() {
@@ -501,12 +519,12 @@ pub fn psu_efficiency_for(dc_w: f64, psu_w: f64, rating: &str) -> f64 {
         let x1 = PSU_LOAD_POINTS[i];
         if f <= x1 {
             let t = (f - x0) / (x1 - x0);
-            return (pts[i - 1] + t * (pts[i] - pts[i - 1])).clamp(0.45, 0.99);
+            return (pts[i - 1] + t * (pts[i] - pts[i - 1])).clamp(0.38, 0.99);
         }
     }
 
     // Above 100% rated load: gentle thermal/saturation efficiency droop.
-    (pts[4] - (f - 1.0) * 0.10).clamp(0.65, 0.99)
+    (pts[6] - (f - 1.0) * 0.10).clamp(0.65, 0.99)
 }
 
 /// Accepts "35", "0,35", "35 ct", "0.35 €", "$0.17", "17¢": values below 2 are whole euros/dollars, otherwise cents.
@@ -1058,7 +1076,9 @@ mod tests {
         assert!((psu_efficiency_for(500.0, 1000.0, "unknown") - 0.91).abs() < 1e-6);
         // Low load (< 2%) drops realistically below 2% anchor, never dividing by zero
         let low = psu_efficiency_for(5.0, 1000.0, "gold");
-        assert!((0.45..0.70).contains(&low), "low-load eff={low}");
+        assert!((0.38..0.64).contains(&low), "low-load eff={low}");
+        let zero = psu_efficiency_for(0.0, 1000.0, "standard");
+        assert!((zero - 0.38).abs() < 1e-6, "0% standard floor={zero}");
         // Overload (> 100%) droops below 100% anchor and stays sane
         let over = psu_efficiency_for(1200.0, 1000.0, "gold");
         assert!((0.65..0.88).contains(&over), "overload eff={over}");
@@ -1139,16 +1159,16 @@ mod tests {
 
     #[test]
     fn psu_efficiency_all_7_curves_across_load_points_and_monotonic_tiers() {
-        let expected: [(&str, [f64; 5]); 7] = [
-            ("standard", [0.62, 0.75, 0.80, 0.82, 0.80]),
-            ("bronze", [0.66, 0.79, 0.85, 0.88, 0.85]),
-            ("silver", [0.68, 0.82, 0.87, 0.90, 0.87]),
-            ("gold", [0.70, 0.85, 0.89, 0.91, 0.88]),
-            ("platinum", [0.74, 0.88, 0.92, 0.94, 0.90]),
-            ("titanium", [0.78, 0.90, 0.94, 0.96, 0.92]),
-            ("adapter", [0.78, 0.86, 0.89, 0.90, 0.88]),
+        let expected: [(&str, [f64; 7]); 7] = [
+            ("standard", [0.52, 0.64, 0.72, 0.77, 0.80, 0.82, 0.80]),
+            ("bronze", [0.56, 0.69, 0.77, 0.82, 0.85, 0.88, 0.85]),
+            ("silver", [0.60, 0.72, 0.80, 0.84, 0.87, 0.90, 0.87]),
+            ("gold", [0.64, 0.76, 0.83, 0.87, 0.89, 0.91, 0.88]),
+            ("platinum", [0.68, 0.80, 0.86, 0.90, 0.92, 0.94, 0.90]),
+            ("titanium", [0.72, 0.84, 0.90, 0.92, 0.94, 0.96, 0.92]),
+            ("adapter", [0.72, 0.80, 0.85, 0.88, 0.89, 0.90, 0.88]),
         ];
-        let loads = [20.0, 100.0, 200.0, 500.0, 1000.0];
+        let loads = [20.0, 50.0, 100.0, 150.0, 200.0, 500.0, 1000.0];
         for (rating, anchors) in expected {
             for (load, want) in loads.iter().zip(anchors.iter()) {
                 let got = psu_efficiency_for(*load, 1000.0, rating);
@@ -1157,10 +1177,20 @@ mod tests {
                     "rating={rating} load={load}: got {got}, want {want}"
                 );
             }
+            // Monotonically rising from 0% up to 50% peak efficiency
+            let mut prev = psu_efficiency_for(0.0, 1000.0, rating);
+            for load in [5.0, 20.0, 50.0, 100.0, 150.0, 200.0, 500.0] {
+                let cur = psu_efficiency_for(load, 1000.0, rating);
+                assert!(
+                    cur >= prev,
+                    "rating={rating} non-monotonic at load={load}: {cur} < {prev}"
+                );
+                prev = cur;
+            }
         }
         // ATX 80 PLUS tiers are strictly ordered at every load fraction.
         let tiers = ["standard", "bronze", "silver", "gold", "platinum", "titanium"];
-        for load in [10.0, 50.0, 150.0, 350.0, 750.0, 1100.0] {
+        for load in [10.0, 35.0, 75.0, 125.0, 200.0, 500.0, 1100.0] {
             for pair in tiers.windows(2) {
                 let lo = psu_efficiency_for(load, 1000.0, pair[0]);
                 let hi = psu_efficiency_for(load, 1000.0, pair[1]);
@@ -1412,6 +1442,7 @@ mod tests {
             strip_cost: false,
             strip_cpu_ram: false,
             strip_gpu: false,
+            strip_disk: false,
             strip_net: false,
             strip_sparkline: false,
             size: "xs".to_string(),
@@ -1423,21 +1454,22 @@ mod tests {
         assert_eq!(s.taskbar_strip_width(), 146);
         s.strip_cpu_ram = true;
         s.strip_gpu = true;
+        s.strip_disk = true;
         s.strip_net = true;
         assert!(s.strip_shows_sys());
-        assert_eq!(s.taskbar_strip_width(), 332);
+        assert_eq!(s.taskbar_strip_width(), 390);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 376);
+        assert_eq!(s.taskbar_strip_width(), 442);
         s.theme = "rail".to_string();
-        assert_eq!(s.taskbar_strip_width(), 386);
+        assert_eq!(s.taskbar_strip_width(), 452);
         s.size = "xs".to_string();
-        assert_eq!(s.taskbar_strip_width(), 342);
+        assert_eq!(s.taskbar_strip_width(), 400);
         s.theme = "cockpit".to_string();
         s.strip_sparkline = true;
-        assert_eq!(s.taskbar_strip_width(), 382);
+        assert_eq!(s.taskbar_strip_width(), 440);
         s.size = "m".to_string();
-        assert_eq!(s.taskbar_strip_width(), 436);
-        // Disabling sys_addon hides CPU/RAM/GPU & Net modules from strip width automatically.
+        assert_eq!(s.taskbar_strip_width(), 502);
+        // Disabling sys_addon hides CPU/RAM/GPU/Disk & Net modules from strip width automatically.
         s.sys_addon = false;
         assert!(!s.strip_shows_sys());
         assert_eq!(s.taskbar_strip_width(), 226);
@@ -1445,14 +1477,17 @@ mod tests {
         // Presets round-trip cleanly.
         s.apply_strip_preset("minimal");
         assert_eq!(s.strip_preset_name(), Some("minimal"));
+        assert!(!s.strip_disk);
         s.apply_strip_preset("compact");
         assert_eq!(s.strip_preset_name(), Some("compact"));
+        assert!(!s.strip_disk);
         s.apply_strip_preset("all");
         assert_eq!(s.strip_preset_name(), Some("all"));
+        assert!(s.strip_disk);
         s.strip_sparkline = true;
         assert_eq!(s.strip_preset_name(), None);
 
-        // Verify round-trip of modular strip & v2.5 settings through settings.json.
+        // Verify round-trip of modular strip & v2.5/v2.7 settings through settings.json.
         s.strip_interval_ms = 500;
         s.strip_theme_mode = "light".to_string();
         s.save_to(&dir);
@@ -1460,6 +1495,7 @@ mod tests {
         assert!(reloaded.strip_cost);
         assert!(reloaded.strip_cpu_ram);
         assert!(reloaded.strip_gpu);
+        assert!(reloaded.strip_disk);
         assert!(reloaded.strip_net);
         assert!(reloaded.strip_sparkline);
         assert_eq!(reloaded.strip_interval_ms, 500);
@@ -1579,6 +1615,57 @@ mod tests {
         .unwrap();
         let s_explicit = Settings::load_from(&dir);
         assert!(s_explicit.strip_auto_pos);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_disk_migrates_from_v26_presets_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-settings-stripdisk-mig-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // All-in-One v2.6 user (cpuRam=true, gpu=true, net=true, no stripDisk) -> strip_disk = true
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "stripCpuRam": true, "stripGpu": true, "stripNet": true}"#,
+        )
+        .unwrap();
+        let s_all = Settings::load_from(&dir);
+        assert!(s_all.strip_disk);
+        assert_eq!(s_all.strip_preset_name(), Some("all"));
+
+        // Compact v2.6 user (cpuRam=true, gpu=false, net=true, no stripDisk) -> strip_disk = false
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "stripCpuRam": true, "stripGpu": false, "stripNet": true}"#,
+        )
+        .unwrap();
+        let s_compact = Settings::load_from(&dir);
+        assert!(!s_compact.strip_disk);
+        assert_eq!(s_compact.strip_preset_name(), Some("compact"));
+
+        // Minimal v2.6 user -> strip_disk = false
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "stripCpuRam": false, "stripGpu": false, "stripNet": false}"#,
+        )
+        .unwrap();
+        let s_min = Settings::load_from(&dir);
+        assert!(!s_min.strip_disk);
+        assert_eq!(s_min.strip_preset_name(), Some("minimal"));
+
+        // Explicit stripDisk: false on All-in-One config is honored
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"priceCt": 35.0, "stripCpuRam": true, "stripGpu": true, "stripNet": true, "stripDisk": false}"#,
+        )
+        .unwrap();
+        let s_explicit = Settings::load_from(&dir);
+        assert!(!s_explicit.strip_disk);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

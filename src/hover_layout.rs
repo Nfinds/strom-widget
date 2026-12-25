@@ -104,6 +104,7 @@ pub enum HoverKind {
     Ram = 3,
     Gpu = 4,
     Net = 5,
+    Disk = 6,
 }
 
 impl HoverKind {
@@ -123,6 +124,7 @@ impl HoverKind {
             3 => Some(Self::Ram),
             4 => Some(Self::Gpu),
             5 => Some(Self::Net),
+            6 => Some(Self::Disk),
             _ => None,
         }
     }
@@ -134,6 +136,7 @@ impl HoverKind {
             PillKind::Ram => Self::Ram,
             PillKind::Gpu => Self::Gpu,
             PillKind::Net => Self::Net,
+            PillKind::Disk => Self::Disk,
         }
     }
 }
@@ -258,6 +261,7 @@ impl HoverCardColors {
             HoverKind::Ram => self.pill.ram,
             HoverKind::Gpu => self.pill.gpu,
             HoverKind::Net => self.pill.net_down,
+            HoverKind::Disk => self.pill.disk,
         }
     }
 }
@@ -482,7 +486,65 @@ mod tests {
             assert!(contrast_ratio(to_c32(c.text), bg) >= 4.5);
             assert!(contrast_ratio(to_c32(c.muted), bg) >= 4.5);
             assert!(contrast_ratio(to_c32(c.faint), bg) >= 4.5);
+            assert!(contrast_ratio(to_c32(c.accent_for(HoverKind::Disk)), bg) >= 4.5);
         }
+    }
+
+    #[test]
+    fn hover_disk_card_hit_tests_to_system_tab_with_disk_sort() {
+        assert_eq!(HoverKind::Disk.to_u8(), 6);
+        assert_eq!(HoverKind::from_u8(6), Some(HoverKind::Disk));
+        assert_eq!(HoverKind::Disk.cache_idx(), 5);
+        assert_eq!(HoverKind::from_pill(PillKind::Disk), HoverKind::Disk);
+
+        let snap = HoverSnapshot {
+            kind: HoverKind::Disk,
+            title: "Disk".into(),
+            subtitle: "All drives".into(),
+            hero_value: "42.5".into(),
+            hero_unit: "MB/s".into(),
+            hero_label: "Total".into(),
+            hero_subline: None,
+            spark_samples: vec![1.0, 12.0, 42.5],
+            spark_fixed_100: false,
+            meta: [
+                ("Read".into(), "30.0".into(), "MB/s".into()),
+                ("Write".into(), "12.5".into(), "MB/s".into()),
+                ("Active".into(), "14".into(), "%".into()),
+            ],
+            section_title: "Top usage".into(),
+            col1_header: "Read".into(),
+            col2_header: Some("Write".into()),
+            rows: vec![],
+            rest_summary: None,
+            rest_secondary: None,
+            cta_text: None,
+            footer_primary_label: "Open in System".into(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: Some(ProcSort::Disk),
+            footer_secondary_label: "View history".into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar: false,
+        };
+        let layout = compute_hover_layout(&snap);
+        assert_eq!(
+            hit_test_hover(
+                (layout.btn1_rect.left + layout.btn1_rect.right) * 0.5,
+                (layout.btn1_rect.top + layout.btn1_rect.bottom) * 0.5,
+                &layout,
+                &snap
+            ),
+            HoverHitTarget::OpenPrimaryTab(ActiveTab::System, Some(ProcSort::Disk))
+        );
+        assert_eq!(
+            hit_test_hover(
+                (layout.btn2_rect.left + layout.btn2_rect.right) * 0.5,
+                (layout.btn2_rect.top + layout.btn2_rect.bottom) * 0.5,
+                &layout,
+                &snap
+            ),
+            HoverHitTarget::OpenSecondaryTab(ActiveTab::Sessions)
+        );
     }
 
     #[test]

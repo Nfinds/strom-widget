@@ -1462,6 +1462,7 @@ mod tests {
             cost: true,
             cpu_ram: true,
             gpu: true,
+            disk: true,
             net: true,
         };
         let strip_cw = crate::theme::strip_window_width("cockpit", false, all_mods);

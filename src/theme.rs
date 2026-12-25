@@ -98,6 +98,8 @@ pub struct StripModules {
     pub cpu_ram: bool,
     /// `GPU` load pill.
     pub gpu: bool,
+    /// `Disk` throughput pill.
+    pub disk: bool,
     /// Download (`↓`) and Upload (`↑`) rate pill.
     pub net: bool,
 }
@@ -109,19 +111,21 @@ impl Default for StripModules {
             cost: true,
             cpu_ram: true,
             gpu: true,
+            disk: true,
             net: true,
         }
     }
 }
 
 impl StripModules {
-    /// Compact 5-bit mask used in `StripRepaintSig` to trigger immediate repaints on toggle changes.
+    /// Compact 6-bit mask used in `StripRepaintSig` to trigger immediate repaints on toggle changes.
     pub fn bits(self) -> u8 {
         (if self.sparkline { 1 } else { 0 })
             | (if self.cost { 2 } else { 0 })
             | (if self.cpu_ram { 4 } else { 0 })
             | (if self.net { 8 } else { 0 })
             | (if self.gpu { 16 } else { 0 })
+            | (if self.disk { 32 } else { 0 })
     }
 }
 
@@ -141,6 +145,9 @@ pub fn strip_window_width(id: &str, size_m: bool, mods: StripModules) -> i32 {
     }
     if mods.gpu {
         w += if size_m { 58 } else { 52 };
+    }
+    if mods.disk {
+        w += if size_m { 66 } else { 58 };
     }
     if mods.net {
         w += if size_m { 84 } else { 74 };
@@ -219,6 +226,7 @@ pub struct ThemePalette {
     pub cat_rest: Color32,
     pub cat_mon: Color32,
     pub cat_psu: Color32,
+    pub cat_disk: Color32,
     pub net_down: Color32,
     pub net_up: Color32,
 }
@@ -252,6 +260,7 @@ impl ThemePalette {
             cat_rest: Color32::from_rgb(0x81, 0x8C, 0xF8),
             cat_mon: Color32::from_rgb(0xC0, 0x84, 0xFC),
             cat_psu: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            cat_disk: Color32::from_rgb(0xFB, 0x92, 0x3C),
             net_down: EMERALD_BRIGHT,
             net_up: Color32::from_rgb(0xA5, 0xB4, 0xFC),
         }
@@ -287,6 +296,7 @@ impl ThemePalette {
             cat_rest: Color32::from_rgb(0x4F, 0x46, 0xE5),
             cat_mon: Color32::from_rgb(0x84, 0x2A, 0xD8),
             cat_psu: Color32::from_rgb(0xA4, 0x4B, 0x07),
+            cat_disk: Color32::from_rgb(0xB0, 0x3A, 0x0A),
             net_down: EMERALD_LIGHT_ACCENT,
             net_up: Color32::from_rgb(0x4F, 0x46, 0xE5),
         }
@@ -1337,6 +1347,7 @@ mod tests {
             cost: false,
             cpu_ram: false,
             gpu: false,
+            disk: false,
             net: false,
         };
         let default_mods = StripModules::default();
@@ -1345,18 +1356,19 @@ mod tests {
             cost: true,
             cpu_ram: true,
             gpu: true,
+            disk: true,
             net: true,
         };
         assert_eq!(strip_window_width("instrument", false, minimal), 78);
         assert_eq!(strip_window_width("rail", false, minimal), 88);
-        assert_eq!(strip_window_width("instrument", false, default_mods), 332);
-        assert_eq!(strip_window_width("cockpit", false, default_mods), 332);
-        assert_eq!(strip_window_width("label", false, default_mods), 332);
-        assert_eq!(strip_window_width("rail", false, default_mods), 342);
-        assert_eq!(strip_window_width("instrument", true, default_mods), 376);
-        assert_eq!(strip_window_width("cockpit", false, all_mods), 382);
-        assert_eq!(strip_window_width("cockpit", true, all_mods), 436);
-        assert_eq!(strip_window_width("rail", true, all_mods), 446);
+        assert_eq!(strip_window_width("instrument", false, default_mods), 390);
+        assert_eq!(strip_window_width("cockpit", false, default_mods), 390);
+        assert_eq!(strip_window_width("label", false, default_mods), 390);
+        assert_eq!(strip_window_width("rail", false, default_mods), 400);
+        assert_eq!(strip_window_width("instrument", true, default_mods), 442);
+        assert_eq!(strip_window_width("cockpit", false, all_mods), 440);
+        assert_eq!(strip_window_width("cockpit", true, all_mods), 502);
+        assert_eq!(strip_window_width("rail", true, all_mods), 512);
 
         // Light vs dark palette flags
         assert!(!ThemePalette::for_id("instrument").is_light);

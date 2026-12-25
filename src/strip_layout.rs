@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 pub const PILL_H: f32 = 30.0;
 pub const PILL_R: f32 = 15.0;
-pub const PILL_PAD_X: f32 = 10.0;
-pub const PILL_GAP: f32 = 6.0;
+pub const PILL_PAD_X: f32 = 9.0;
+pub const PILL_GAP: f32 = 5.0;
 pub const DOT_R: f32 = 3.5;
 pub const DOT_GAP: f32 = 5.5;
 pub const SPARK_W: f32 = 44.0;
@@ -81,6 +81,7 @@ pub struct PillColors {
     pub cpu: PillRgba,
     pub ram: PillRgba,
     pub gpu: PillRgba,
+    pub disk: PillRgba,
     pub net_down: PillRgba,
     pub net_up: PillRgba,
 }
@@ -100,6 +101,7 @@ impl PillColors {
                 cpu: PillRgba::rgb(0x03, 0x69, 0xA1),
                 ram: PillRgba::rgb(0x6D, 0x28, 0xD9),
                 gpu: PillRgba::rgb(0xBE, 0x18, 0x5D),
+                disk: PillRgba::rgb(0xB0, 0x3A, 0x0A),
                 net_down: PillRgba::rgb(0x09, 0x72, 0x52),
                 net_up: PillRgba::rgb(0x43, 0x38, 0xCA),
             }
@@ -116,6 +118,7 @@ impl PillColors {
                 cpu: PillRgba::rgb(0x38, 0xBD, 0xF8),
                 ram: PillRgba::rgb(0xA7, 0x8B, 0xFA),
                 gpu: PillRgba::rgb(0xF4, 0x72, 0xB6),
+                disk: PillRgba::rgb(0xFB, 0x92, 0x3C),
                 net_down: PillRgba::rgb(0x2B, 0xD2, 0x9A),
                 net_up: PillRgba::rgb(0xA5, 0xB4, 0xFC),
             }
@@ -157,13 +160,14 @@ pub enum PillKind {
     Ram,
     Gpu,
     Net,
+    Disk,
 }
 
 impl PillKind {
     pub fn target_tab(self) -> ActiveTab {
         match self {
             Self::Power | Self::Sparkline => ActiveTab::Live,
-            Self::Cpu | Self::Ram | Self::Gpu => ActiveTab::System,
+            Self::Cpu | Self::Ram | Self::Gpu | Self::Disk => ActiveTab::System,
             Self::Net => ActiveTab::Net,
         }
     }
@@ -176,6 +180,7 @@ impl PillKind {
             Self::Ram => 3,
             Self::Gpu => 4,
             Self::Net => 5,
+            Self::Disk => 6,
         }
     }
 }
@@ -192,6 +197,8 @@ pub struct StripSnapshot {
     pub cpu_pct: f64,
     pub ram_pct: f64,
     pub gpu_pct: Option<f64>,
+    pub disk_bps: f64,
+    pub disk_active_pct: f64,
     pub down_bps: f64,
     pub up_bps: f64,
     pub spark_samples: Vec<f64>,
@@ -214,6 +221,8 @@ impl Default for StripSnapshot {
             cpu_pct: 0.0,
             ram_pct: 0.0,
             gpu_pct: None,
+            disk_bps: 0.0,
+            disk_active_pct: 0.0,
             down_bps: 0.0,
             up_bps: 0.0,
             spark_samples: Vec::new(),
@@ -227,7 +236,7 @@ impl Default for StripSnapshot {
 
 impl StripSnapshot {
     pub fn ordered_kinds(&self) -> Vec<PillKind> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::with_capacity(7);
         out.push(PillKind::Power);
         if self.modules.sparkline {
             out.push(PillKind::Sparkline);
@@ -238,6 +247,9 @@ impl StripSnapshot {
         }
         if self.modules.gpu && self.gpu_pct.is_some() {
             out.push(PillKind::Gpu);
+        }
+        if self.modules.disk {
+            out.push(PillKind::Disk);
         }
         if self.modules.net {
             out.push(PillKind::Net);
@@ -262,7 +274,7 @@ struct ReserveSlot {
 
 #[derive(Debug, Clone)]
 pub struct WidthReserve {
-    slots: [Option<ReserveSlot>; 6],
+    slots: [Option<ReserveSlot>; 7],
     hold: Duration,
 }
 
@@ -275,7 +287,7 @@ impl Default for WidthReserve {
 impl WidthReserve {
     pub fn new(hold: Duration) -> Self {
         Self {
-            slots: [None; 6],
+            slots: [None; 7],
             hold,
         }
     }
@@ -308,7 +320,7 @@ impl WidthReserve {
 
     /// Clears reservations when strip modules, language, or DPI scale change explicitly.
     pub fn reset(&mut self) {
-        self.slots = [None; 6];
+        self.slots = [None; 7];
     }
 }
 
@@ -393,10 +405,17 @@ mod tests {
             r.stabilize(PillKind::Power, 128.0, t0 + Duration::from_secs(63)),
             128.0
         );
+        // 7th slot (`PillKind::Disk`, index 6) reserves independently without colliding.
+        assert_eq!(r.stabilize(PillKind::Disk, 91.0, t0), 91.0);
+        assert_eq!(r.stabilize(PillKind::Disk, 82.0, t0 + Duration::from_secs(10)), 91.0);
         r.reset();
         assert_eq!(
             r.stabilize(PillKind::Power, 100.0, t0 + Duration::from_secs(64)),
             100.0
+        );
+        assert_eq!(
+            r.stabilize(PillKind::Disk, 82.0, t0 + Duration::from_secs(64)),
+            82.0
         );
     }
 
@@ -414,6 +433,7 @@ mod tests {
                 PillKind::Cpu,
                 PillKind::Ram,
                 PillKind::Gpu,
+                PillKind::Disk,
                 PillKind::Net
             ]
         );
@@ -423,28 +443,44 @@ mod tests {
             cost: true,
             cpu_ram: false,
             gpu: false,
+            disk: false,
             net: false,
         };
         assert_eq!(snap.ordered_kinds(), vec![PillKind::Power]);
 
-        // GPU pill automatically hides when no GPU util exists.
+        // GPU pill automatically hides when no GPU util exists; Disk stays visible.
         snap.modules = StripModules::default();
         snap.gpu_pct = None;
         assert_eq!(
             snap.ordered_kinds(),
-            vec![PillKind::Power, PillKind::Cpu, PillKind::Ram, PillKind::Net]
+            vec![
+                PillKind::Power,
+                PillKind::Cpu,
+                PillKind::Ram,
+                PillKind::Disk,
+                PillKind::Net
+            ]
         );
 
         let (pills, total_w) = place_pills(&[
-            (PillKind::Power, 138.0),
-            (PillKind::Cpu, 78.0),
-            (PillKind::Net, 118.0),
+            (PillKind::Power, 130.0),
+            (PillKind::Cpu, 77.0),
+            (PillKind::Ram, 80.0),
+            (PillKind::Gpu, 78.0),
+            (PillKind::Disk, 91.0),
+            (PillKind::Net, 132.0),
         ]);
-        assert_eq!(total_w, 2.0 + 138.0 + 6.0 + 78.0 + 6.0 + 118.0 + 2.0);
+        // 6 typical pills fit comfortably <= 630 DIP (617 DIP exact).
+        assert_eq!(
+            total_w,
+            2.0 + 130.0 + 5.0 + 77.0 + 5.0 + 80.0 + 5.0 + 78.0 + 5.0 + 91.0 + 5.0 + 132.0 + 2.0
+        );
+        assert!(total_w <= 630.0, "6-pill typical width={total_w} > 630 DIP");
         assert_eq!(hit_test_pill(10.0, 24.0, &pills, 48.0), Some((0, ActiveTab::Live)));
-        assert_eq!(hit_test_pill(143.0, 24.0, &pills, 48.0), None); // inside gap
+        assert_eq!(hit_test_pill(134.0, 24.0, &pills, 48.0), None); // inside 5 DIP gap
         assert_eq!(hit_test_pill(160.0, 24.0, &pills, 48.0), Some((1, ActiveTab::System)));
-        assert_eq!(hit_test_pill(250.0, 24.0, &pills, 48.0), Some((2, ActiveTab::Net)));
+        assert_eq!(hit_test_pill(400.0, 24.0, &pills, 48.0), Some((4, ActiveTab::System))); // Disk pill
+        assert_eq!(hit_test_pill(520.0, 24.0, &pills, 48.0), Some((5, ActiveTab::Net)));
         assert_eq!(hit_test_pill(10.0, 1.0, &pills, 48.0), None); // above pill hit zone
     }
 
@@ -458,6 +494,7 @@ mod tests {
         assert!(contrast_ratio(dark.cpu.to_color32(), dark_bar) >= 4.5);
         assert!(contrast_ratio(dark.ram.to_color32(), dark_bar) >= 4.5);
         assert!(contrast_ratio(dark.gpu.to_color32(), dark_bar) >= 4.5);
+        assert!(contrast_ratio(dark.disk.to_color32(), dark_bar) >= 4.5);
         assert!(contrast_ratio(dark.ok.to_color32(), dark_bar) >= 4.5);
         assert!(contrast_ratio(dark.warn.to_color32(), dark_bar) >= 4.5);
         assert!(contrast_ratio(dark.danger.to_color32(), dark_bar) >= 4.5);
@@ -467,6 +504,7 @@ mod tests {
         assert!(contrast_ratio(light.cpu.to_color32(), light_bar) >= 4.5);
         assert!(contrast_ratio(light.ram.to_color32(), light_bar) >= 4.5);
         assert!(contrast_ratio(light.gpu.to_color32(), light_bar) >= 4.5);
+        assert!(contrast_ratio(light.disk.to_color32(), light_bar) >= 4.5);
         assert!(contrast_ratio(light.ok.to_color32(), light_bar) >= 4.5);
         assert!(contrast_ratio(light.warn.to_color32(), light_bar) >= 4.5);
         assert!(contrast_ratio(light.danger.to_color32(), light_bar) >= 4.5);

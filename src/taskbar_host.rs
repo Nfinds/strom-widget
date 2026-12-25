@@ -542,12 +542,15 @@ unsafe fn run_context_menu_unborrowed(
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add_item(
         CMD_PRESET_ALL,
-        t("All-in-One (Power + CPU/RAM/GPU/Netz)", "All-in-One (Power + CPU/RAM/GPU/Net)"),
+        t(
+            "All-in-One (Power + CPU/RAM/GPU/Disk/Netz)",
+            "All-in-One (Power + CPU/RAM/GPU/Disk/Net)",
+        ),
         preset_active == Some("all"),
     );
     add_item(
         CMD_PRESET_COMPACT,
-        t("Kompakt (ohne GPU)", "Compact (no GPU)"),
+        t("Kompakt (ohne GPU/Disk)", "Compact (no GPU/Disk)"),
         preset_active == Some("compact"),
     );
     add_item(
@@ -1966,10 +1969,17 @@ unsafe extern "system" fn strip_wnd_proc(
                 let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let sf = st.scale_factor.clamp(1.0, 4.0);
-                let target = hit_test_pill(x_px / sf, y_px / sf, &st.pills, st.tb_h_dip)
-                    .map(|(_, t)| t)
-                    .unwrap_or(ActiveTab::Live);
-                st.push_cmd_and_wake(StripCommand::OpenOrToggleTab(target), true);
+                let hit = hit_test_pill(x_px / sf, y_px / sf, &st.pills, st.tb_h_dip);
+                let pill_kind = hit.and_then(|(idx, _)| st.pills.get(idx).map(|p| p.kind));
+                if pill_kind == Some(crate::strip_layout::PillKind::Disk) {
+                    st.push_cmd_and_wake(
+                        StripCommand::OpenTabWithSort(ActiveTab::System, Some(ProcSort::Disk)),
+                        true,
+                    );
+                } else {
+                    let target = hit.map(|(_, t)| t).unwrap_or(ActiveTab::Live);
+                    st.push_cmd_and_wake(StripCommand::OpenOrToggleTab(target), true);
+                }
             }
             LRESULT(0)
         }

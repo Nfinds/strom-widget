@@ -264,6 +264,7 @@ pub(crate) fn demo_settings() -> Settings {
         strip_cost: true,
         strip_cpu_ram: true,
         strip_gpu: true,
+        strip_disk: true,
         strip_net: true,
         strip_sparkline: false,
         monthly_budget: 45.0,
@@ -426,6 +427,7 @@ impl StromWidgetApp {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = false;
                 self.settings.strip_gpu = false;
+                self.settings.strip_disk = false;
                 self.settings.strip_net = false;
                 self.settings.strip_sparkline = false;
             }
@@ -433,6 +435,7 @@ impl StromWidgetApp {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = true;
                 self.settings.strip_gpu = true;
+                self.settings.strip_disk = true;
                 self.settings.strip_net = true;
                 self.settings.strip_sparkline = true;
             }
@@ -440,6 +443,7 @@ impl StromWidgetApp {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = true;
                 self.settings.strip_gpu = true;
+                self.settings.strip_disk = true;
                 self.settings.strip_net = true;
                 self.settings.strip_sparkline = false;
             }
@@ -563,6 +567,7 @@ impl StromWidgetApp {
                         cost: true,
                         cpu_ram: true,
                         gpu: true,
+                        disk: true,
                         net: true,
                     },
                     [28, 34, 46],
@@ -575,6 +580,7 @@ impl StromWidgetApp {
                         cost: true,
                         cpu_ram: true,
                         gpu: true,
+                        disk: true,
                         net: true,
                     },
                     [236, 239, 244],
@@ -587,6 +593,7 @@ impl StromWidgetApp {
                         cost: true,
                         cpu_ram: false,
                         gpu: false,
+                        disk: false,
                         net: false,
                     },
                     [28, 34, 46],
@@ -599,6 +606,7 @@ impl StromWidgetApp {
                         cost: true,
                         cpu_ram: true,
                         gpu: true,
+                        disk: true,
                         net: true,
                     },
                     [28, 34, 46],
@@ -616,6 +624,8 @@ impl StromWidgetApp {
                     cpu_pct: 29.0,
                     ram_pct: 62.0,
                     gpu_pct: Some(28.0),
+                    disk_bps: 12.0 * 1_048_576.0,
+                    disk_active_pct: 14.0,
                     down_bps: 185.0 * 1024.0,
                     up_bps: 5.2 * 1_048_576.0,
                     spark_samples: vec![
@@ -641,12 +651,13 @@ impl StromWidgetApp {
                     std::process::exit(1);
                 }
             }
-            // Generate and validate all 6 native Direct2D hover popover card previews.
+            // Generate and validate all 7 native Direct2D hover popover card previews.
             let hover_specs = [
                 ("hover-power-dark", crate::hover_layout::HoverKind::Power, false),
                 ("hover-cpu-dark", crate::hover_layout::HoverKind::Cpu, false),
                 ("hover-ram-dark", crate::hover_layout::HoverKind::Ram, false),
                 ("hover-gpu-dark", crate::hover_layout::HoverKind::Gpu, false),
+                ("hover-disk-dark", crate::hover_layout::HoverKind::Disk, false),
                 ("hover-net-dark", crate::hover_layout::HoverKind::Net, false),
                 ("hover-cpu-light", crate::hover_layout::HoverKind::Cpu, true),
             ];
@@ -786,6 +797,9 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
     v.gpu_w = Some(35.0);
     v.gpu_temp = Some(41.0);
     v.gpu_name = "RTX 4070 Ti SUPER".to_string();
+    v.disk_read_bps = 8_400_000.0;
+    v.disk_write_bps = 3_600_000.0;
+    v.disk_active_pct = 12.0;
     v.down = 1_450_000.0;
     v.up = 122_880.0;
     v.net_if = "Ethernet".to_string();
@@ -838,18 +852,19 @@ pub(crate) fn apply_demo_system_data(v: &mut sensors::SysMonView) {
     v.all_ports = Arc::new(ports);
     v.top = Arc::new(
         [
-            ("chrome", "Google Chrome", 24usize, 2_254_000_000u64, 6.5f64),
-            ("code", "VS Code", 9, 1_380_000_000, 3.1),
-            ("discord", "Discord", 6, 640_000_000, 0.8),
-            ("steam", "Steam", 5, 455_000_000, 0.4),
+            ("chrome", "Google Chrome", 24usize, 2_254_000_000u64, 6.5f64, 2_800_000.0f64),
+            ("code", "VS Code", 9, 1_380_000_000, 3.1, 6_400_000.0),
+            ("discord", "Discord", 6, 640_000_000, 0.8, 420_000.0),
+            ("steam", "Steam", 5, 455_000_000, 0.4, 1_100_000.0),
         ]
         .iter()
-        .map(|&(n, title, count, mem, cpu)| RamGroup {
+        .map(|&(n, title, count, mem, cpu, disk_bps)| RamGroup {
             n: n.to_string(),
             title: title.to_string(),
             count,
             mem,
             cpu,
+            disk_bps,
         })
         .collect(),
     );
@@ -1061,6 +1076,39 @@ pub(crate) fn demo_hover_snapshot(
             footer_primary_label: if en { "Open Network" } else { "Netzwerk \u{00f6}ffnen" }.into(),
             footer_primary_tab: ActiveTab::Net,
             footer_primary_sort: None,
+            footer_secondary_label: hist_lbl.into(),
+            footer_secondary_tab: ActiveTab::Sessions,
+            light_taskbar,
+        },
+        HoverKind::Disk => HoverSnapshot {
+            kind,
+            title: if en { "Disk" } else { "Festplatte" }.into(),
+            subtitle: if en { "All drives" } else { "Alle Laufwerke" }.into(),
+            hero_value: "12.0".into(),
+            hero_unit: "MB/s".into(),
+            hero_label: if en { "Total" } else { "Gesamt" }.into(),
+            hero_subline: None,
+            spark_samples: vec![1.2, 4.5, 18.0, 9.4, 12.0, 6.8, 15.2, 12.0],
+            spark_fixed_100: false,
+            meta: [
+                (if en { "Read" } else { "Lesen" }.into(), "8.4".into(), "MB/s".into()),
+                (if en { "Write" } else { "Schreiben" }.into(), "3.6".into(), "MB/s".into()),
+                (if en { "Active" } else { "Aktivit\u{00e4}t" }.into(), "12".into(), "%".into()),
+            ],
+            section_title: top_lbl.into(),
+            col1_header: if en { "Read" } else { "Lesen" }.into(),
+            col2_header: Some(if en { "Write" } else { "Schreiben" }.into()),
+            rows: vec![
+                HoverRow { name: "VS Code".into(), exe_path: None, count: 9, tag: None, value_text: "4.8 MB/s".into(), secondary_text: Some("1.6 MB/s".into()), fraction: 1.0, category_icon: 0, accent_override: None },
+                HoverRow { name: "Brave Browser".into(), exe_path: None, count: 16, tag: None, value_text: "1.9 MB/s".into(), secondary_text: Some("900 KB/s".into()), fraction: 0.44, category_icon: 0, accent_override: None },
+                HoverRow { name: "Steam".into(), exe_path: None, count: 5, tag: None, value_text: "800 KB/s".into(), secondary_text: Some("300 KB/s".into()), fraction: 0.17, category_icon: 0, accent_override: None },
+            ],
+            rest_summary: Some((if en { "14 other processes" } else { "14 weitere Prozesse" }.into(), "120 KB/s".into())),
+            rest_secondary: Some("64 KB/s".into()),
+            cta_text: None,
+            footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+            footer_primary_tab: ActiveTab::System,
+            footer_primary_sort: Some(crate::ProcSort::Disk),
             footer_secondary_label: hist_lbl.into(),
             footer_secondary_tab: ActiveTab::Sessions,
             light_taskbar,

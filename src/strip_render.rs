@@ -97,6 +97,12 @@ enum PreparedPillContent {
         label: MeasuredSpan,
         value: MeasuredSpan,
     },
+    Disk {
+        dot: PillRgba,
+        label: MeasuredSpan,
+        value: MeasuredSpan,
+        unit: MeasuredSpan,
+    },
     Net {
         down_arrow: PillRgba,
         down_val: MeasuredSpan,
@@ -510,6 +516,30 @@ impl StripRenderer {
                         },
                     )
                 }
+                PillKind::Disk => {
+                    let (dv, du) = fmt_rate_brief(snap.disk_bps);
+                    let lbl = self.measure("Disk", &self.fmt_label, colors.disk, false)?;
+                    let val_col = colors.load_value_color(snap.disk_active_pct);
+                    let val = self.measure(&dv, &self.fmt_val_sm, val_col, true)?;
+                    let unit = self.measure(du, &self.fmt_unit, colors.unit, false)?;
+                    let w = PILL_PAD_X * 2.0
+                        + DOT_R * 2.0
+                        + DOT_GAP
+                        + lbl.w
+                        + LABEL_VAL_GAP
+                        + val.w
+                        + UNIT_GAP
+                        + unit.w;
+                    (
+                        w,
+                        PreparedPillContent::Disk {
+                            dot: colors.disk,
+                            label: lbl,
+                            value: val,
+                            unit,
+                        },
+                    )
+                }
                 PillKind::Net => {
                     let (dv, du) = fmt_rate_brief(snap.down_bps);
                     let (uv, uu) = fmt_rate_brief(snap.up_bps);
@@ -744,6 +774,28 @@ impl StripRenderer {
                         draw_span(x, cy, label);
                         x += label.w + LABEL_VAL_GAP;
                         draw_span(x, cy, value);
+                    }
+                    PreparedPillContent::Disk {
+                        dot,
+                        label,
+                        value,
+                        unit,
+                    } => {
+                        brush.SetColor(&d2d_color(*dot));
+                        base_rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: x + DOT_R, y: cy },
+                                radiusX: DOT_R,
+                                radiusY: DOT_R,
+                            },
+                            &brush,
+                        );
+                        x += DOT_R * 2.0 + DOT_GAP;
+                        draw_span(x, cy, label);
+                        x += label.w + LABEL_VAL_GAP;
+                        draw_span(x, cy, value);
+                        x += value.w + UNIT_GAP;
+                        draw_span(x, cy + 0.6, unit);
                     }
                     PreparedPillContent::Net {
                         down_arrow,
@@ -1037,6 +1089,8 @@ mod tests {
             cpu_pct: 29.0,
             ram_pct: 62.0,
             gpu_pct: Some(28.0),
+            disk_bps: 12.0 * 1_048_576.0,
+            disk_active_pct: 18.0,
             down_bps: 185.0 * 1024.0,
             up_bps: 5.2 * 1_048_576.0,
             spark_samples: vec![160.0, 175.0, 198.0, 257.0, 240.0, 252.0],
@@ -1045,6 +1099,7 @@ mod tests {
                 cost: true,
                 cpu_ram: true,
                 gpu: true,
+                disk: true,
                 net: true,
             },
             light_taskbar: false,
@@ -1106,5 +1161,35 @@ mod tests {
             renderer.render(&snap, 1.0, 48.0, Some(0), false).unwrap(),
             RenderOutcome::Changed { .. }
         ));
+    }
+
+    #[test]
+    fn six_pill_typical_direct2d_strip_fits_within_630_dip_budget() {
+        let mut renderer = StripRenderer::new().expect("StripRenderer::new");
+        let snap = StripSnapshot {
+            watts: 175.0,
+            has_real_reading: true,
+            ct_per_h: 6.1,
+            eu_class: "B",
+            cpu_pct: 14.0,
+            ram_pct: 42.0,
+            gpu_pct: Some(28.0),
+            disk_bps: 12.0 * 1_048_576.0,
+            disk_active_pct: 14.0,
+            down_bps: 5.2 * 1_048_576.0,
+            up_bps: 185.0 * 1024.0,
+            modules: StripModules::default(),
+            ..Default::default()
+        };
+        let (pills, w_px) = match renderer.render(&snap, 1.0, 48.0, None, true).unwrap() {
+            RenderOutcome::Changed { pills, w_px, .. }
+            | RenderOutcome::Unchanged { pills, w_px, .. } => (pills, w_px),
+        };
+        assert_eq!(pills.len(), 6);
+        assert_eq!(pills[4].kind, PillKind::Disk);
+        assert!(
+            w_px <= 630,
+            "6-pill typical D2D strip width {w_px} DIP exceeds 630 DIP budget"
+        );
     }
 }

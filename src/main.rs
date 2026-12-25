@@ -6,6 +6,7 @@ mod app_icons;
 mod autostart;
 mod claude;
 mod daybook;
+mod disk;
 mod elevation;
 mod endsession;
 mod format;
@@ -80,6 +81,7 @@ pub(crate) enum HistPeriod {
 pub(crate) enum ProcSort {
     Ram,
     Cpu,
+    Disk,
     Name,
 }
 
@@ -195,6 +197,8 @@ fn build_strip_snapshot(
         cpu_pct: sys.cpu,
         ram_pct: sys.ram,
         gpu_pct: sys.gpu.or(reading.gpu_util),
+        disk_bps: sys.disk_read_bps + sys.disk_write_bps,
+        disk_active_pct: sys.disk_active_pct,
         down_bps: sys.down,
         up_bps: sys.up,
         spark_samples,
@@ -210,6 +214,7 @@ struct HoverSparkRings {
     cpu: hover_layout::SparkRing,
     ram: hover_layout::SparkRing,
     gpu: hover_layout::SparkRing,
+    disk: hover_layout::SparkRing,
     net: hover_layout::SparkRing,
 }
 
@@ -220,6 +225,7 @@ impl HoverSparkRings {
             cpu: hover_layout::SparkRing::new(),
             ram: hover_layout::SparkRing::new(),
             gpu: hover_layout::SparkRing::new(),
+            disk: hover_layout::SparkRing::new(),
             net: hover_layout::SparkRing::new(),
         }
     }
@@ -229,8 +235,19 @@ impl HoverSparkRings {
         self.cpu.push(sys.cpu);
         self.ram.push(sys.ram);
         self.gpu.push(sys.gpu.or(gpu_fallback).unwrap_or(0.0));
+        self.disk.push(sys.disk_read_bps + sys.disk_write_bps);
         self.net.push(sys.down);
     }
+}
+
+fn fmt_rate_hover_split(bytes_per_s: f64) -> (String, &'static str) {
+    let (v, u) = format::fmt_rate_brief(bytes_per_s);
+    let unit = match u {
+        "G" => "GB/s",
+        "M" => "MB/s",
+        _ => "KB/s",
+    };
+    (v, unit)
 }
 
 fn fmt_gb_num(bytes: u64) -> String {
@@ -678,6 +695,72 @@ fn build_hover_snapshot(
                 footer_primary_label: if en { "Open Network" } else { "Netzwerk \u{00f6}ffnen" }.into(),
                 footer_primary_tab: ActiveTab::Net,
                 footer_primary_sort: None,
+                footer_secondary_label: hist_lbl.into(),
+                footer_secondary_tab: ActiveTab::Sessions,
+                light_taskbar: false,
+            }
+        }
+        HoverKind::Disk => {
+            let mut rows = Vec::new();
+            let mut rest = None;
+            let mut rest_sec = None;
+            if let Some(d) = detail.filter(|x| x.kind == HoverKind::Disk) {
+                let top_max = d
+                    .rows
+                    .first()
+                    .map_or(1.0, |r| (r.primary_val + r.secondary_val).max(1.0));
+                for r in &d.rows {
+                    rows.push(HoverRow {
+                        name: r.name.clone(),
+                        exe_path: r.exe_path.clone(),
+                        count: r.count,
+                        tag: None,
+                        value_text: format::fmt_rate(r.primary_val),
+                        secondary_text: Some(format::fmt_rate(r.secondary_val)),
+                        fraction: ((r.primary_val + r.secondary_val) / top_max).clamp(0.0, 1.0)
+                            as f32,
+                        category_icon: 0,
+                        accent_override: None,
+                    });
+                }
+                if d.rest_count > 0 {
+                    rest = Some((other_str(d.rest_count), format::fmt_rate(d.rest_primary)));
+                    rest_sec = Some(format::fmt_rate(d.rest_secondary));
+                }
+            }
+            let total_bps = sys.disk_read_bps + sys.disk_write_bps;
+            let (hv, hu) = fmt_rate_hover_split(total_bps);
+            let (rv, ru) = fmt_rate_hover_split(sys.disk_read_bps);
+            let (wv, wu) = fmt_rate_hover_split(sys.disk_write_bps);
+            HoverSnapshot {
+                kind,
+                title: if en { "Disk" } else { "Festplatte" }.into(),
+                subtitle: if en { "All drives" } else { "Alle Laufwerke" }.into(),
+                hero_value: hv,
+                hero_unit: hu.into(),
+                hero_label: if en { "Total" } else { "Gesamt" }.into(),
+                hero_subline: None,
+                spark_samples: rings.disk.as_vec(),
+                spark_fixed_100: false,
+                meta: [
+                    (if en { "Read" } else { "Lesen" }.into(), rv, ru.into()),
+                    (if en { "Write" } else { "Schreiben" }.into(), wv, wu.into()),
+                    (
+                        if en { "Active" } else { "Aktivit\u{00e4}t" }.into(),
+                        format!("{:.0}", sys.disk_active_pct.clamp(0.0, 100.0)),
+                        "%".into(),
+                    ),
+                ],
+                section_title: top_lbl.into(),
+                col1_header: if en { "Read" } else { "Lesen" }.into(),
+                col2_header: Some(if en { "Write" } else { "Schreiben" }.into()),
+                rows,
+                rest_summary: rest,
+                rest_secondary: rest_sec,
+                cta_text: None,
+                footer_primary_label: if en { "Open in System" } else { "In System \u{00f6}ffnen" }.into(),
+                footer_primary_tab: ActiveTab::System,
+                footer_primary_sort: Some(ProcSort::Disk),
                 footer_secondary_label: hist_lbl.into(),
                 footer_secondary_tab: ActiveTab::Sessions,
                 light_taskbar: false,
@@ -1233,6 +1316,8 @@ impl StromWidgetApp {
                                     strip_shows_sys: guard.settings_snap.strip_shows_sys(),
                                     strip_shows_gpu: guard.settings_snap.sys_addon
                                         && guard.settings_snap.strip_gpu,
+                                    strip_shows_disk: guard.settings_snap.sys_addon
+                                        && guard.settings_snap.strip_disk,
                                     mode_estimated: guard.settings_snap.mode == "estimated",
                                     hover_kind: if expanded { 0 } else { active_hover_u8 },
                                 },
@@ -1495,6 +1580,9 @@ impl StromWidgetApp {
                                 }
                                 if mods.gpu {
                                     fill_kind(hover_layout::HoverKind::Gpu);
+                                }
+                                if mods.disk {
+                                    fill_kind(hover_layout::HoverKind::Disk);
                                 }
                                 if mods.net {
                                     fill_kind(hover_layout::HoverKind::Net);
