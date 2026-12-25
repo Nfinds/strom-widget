@@ -19,6 +19,7 @@ mod procs;
 mod selftest;
 mod sensors;
 mod session;
+mod smartplug;
 mod storage;
 mod strip_layout;
 mod strip_render;
@@ -40,7 +41,7 @@ use sensors::{HardwareSampler, PortScanOpts, SysMonView};
 use session::{SessionManager, SessionSummary, Spike};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::{
@@ -95,12 +96,34 @@ pub(crate) enum PortFilter {
 }
 
 /// Single sample point used by `chart.rs` (both live and archived sessions).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChartPoint {
     pub t: u64,
     pub w: f64,
     pub cpu: Option<f64>,
     pub gpu: Option<f64>,
+    pub top: Vec<session::MomentApp>,
+}
+
+/// Pinned chart timestamp shown as a compact card beneath the chart (Live or archived Summary).
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedChartMoment {
+    pub t: u64,
+    pub w: f64,
+    pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
+    pub ct_h: f64,
+    pub top: Vec<session::MomentApp>,
+}
+
+/// Non-blocking result state for the Settings Smart Plug "Test" button.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum SmartPlugTestState {
+    #[default]
+    Idle,
+    Testing,
+    Ok(f64),
+    Err(String),
 }
 
 /// Updates the debounced high-wattage alert state machine:
@@ -338,7 +361,7 @@ fn build_hover_snapshot(
                     name: if en { "System & PSU" } else { "System & Netzteil" }.into(),
                     exe_path: None,
                     count: 1,
-                    tag: Some(tag_e.into()),
+                    tag: Some(if reading.wall_measured { tag_m } else { tag_e }.into()),
                     value_text: format!("{:.0} W", sys_psu_w),
                     secondary_text: None,
                     fraction: (sys_psu_w / total_w) as f32,
@@ -979,6 +1002,7 @@ struct StromWidgetApp {
     grows_up: bool,
     active_tab: ActiveTab,
     chart_range_s: u64, // 900 (15m), 3600 (1h), 0 (Session)
+    pinned_chart_moment: Option<PinnedChartMoment>,
     open_spike_idx: Option<usize>,
 
     // System tab filter, sort, actionable process manager state, scan & copy feedback
@@ -1024,6 +1048,10 @@ struct StromWidgetApp {
     rest_w_buf: String,
     psu_w_buf: String,
     monitor_w_bufs: Vec<String>,
+    smartplug_host_buf: String,
+    smartplug_poller: Arc<smartplug::SmartPlugPoller>,
+    smartplug_test_state: Arc<Mutex<SmartPlugTestState>>,
+    smartplug_test_gen: Arc<AtomicU64>,
     settings_dirty_since: Option<Instant>,
 
     // Claude state
@@ -1247,6 +1275,10 @@ impl StromWidgetApp {
         let sensor_wake = Arc::new(Condvar::new());
         let probing_allowed = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let smartplug_poller = Arc::new(smartplug::SmartPlugPoller::new());
+        if !demo_data {
+            smartplug_poller.sync_config(&settings.smart_plug);
+        }
 
         // Freeze hardware sampling completely in `--demo-data` mode so live sensors never leak.
         if !demo_data {
@@ -1257,6 +1289,7 @@ impl StromWidgetApp {
             let io_epoch_bg = Arc::clone(&io_epoch);
             let probing_bg = Arc::clone(&probing_allowed);
             let shutdown_bg = Arc::clone(&shutting_down);
+            let smartplug_bg = Arc::clone(&smartplug_poller);
             let strip_bg = strip_host.clone();
             let ctx_bg = cc.egui_ctx.clone();
             let _ = std::thread::Builder::new()
@@ -1395,7 +1428,9 @@ impl StromWidgetApp {
                         }
                         monitor_refresh_ticks += 1;
 
+                        smartplug_bg.sync_config(&settings_snap.smart_plug);
                         let mut raw = sampler.sample(settings_snap.sys_addon, port_opts);
+                        raw.wall_w = smartplug_bg.latest_fresh_watts();
                         if !active_monitors.is_empty() {
                             raw.active_monitor_count = Some(active_monitors.len());
                         } else if cached_monitor_count > 0 {
@@ -1710,6 +1745,7 @@ impl StromWidgetApp {
             .iter()
             .map(|m| format!("{:.0}", m.w))
             .collect();
+        let smartplug_host_buf = settings.smart_plug.host.clone();
 
         Self {
             settings,
@@ -1731,6 +1767,7 @@ impl StromWidgetApp {
             grows_up: true,
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
+            pinned_chart_moment: None,
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -1766,6 +1803,10 @@ impl StromWidgetApp {
             rest_w_buf,
             psu_w_buf,
             monitor_w_bufs,
+            smartplug_host_buf,
+            smartplug_poller,
+            smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             settings_dirty_since: None,
             claude_bar_open: false,
             claude_input: String::new(),
@@ -1876,7 +1917,33 @@ impl StromWidgetApp {
         }
     }
 
+    /// Invalidates any in-flight Smart Plug test request and clears visible test feedback.
+    pub(crate) fn reset_smartplug_test_state(&self) -> u64 {
+        let next = self.smartplug_test_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .smartplug_test_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = SmartPlugTestState::Idle;
+        next
+    }
+
+    /// Commits `smartplug_host_buf` into `settings.smart_plug.host` (never called on keystrokes).
+    pub(crate) fn commit_smartplug_host_buf(&mut self, save_now: bool) {
+        let next: String = self.smartplug_host_buf.trim().chars().take(253).collect();
+        if self.settings.smart_plug.host != next {
+            self.settings.smart_plug.host = next;
+            if save_now {
+                self.save_settings_now();
+            } else {
+                self.mark_settings_dirty();
+            }
+        }
+    }
+
     fn mirror_settings_to_sampler(&self) {
+        if !self.demo_data {
+            self.smartplug_poller.sync_config(&self.settings.smart_plug);
+        }
         let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.settings_snap = self.settings.clone();
         guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
@@ -2179,6 +2246,7 @@ impl StromWidgetApp {
     pub(crate) fn shutdown_cleanly(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
         self.probing_allowed.store(false, Ordering::Release);
+        self.smartplug_poller.shutdown();
         self.sensor_wake.notify_one();
         if let Some(ref handle) = self.strip_host {
             handle.shutdown();
@@ -2379,6 +2447,10 @@ impl StromWidgetApp {
         let was_expanded = self.expanded;
         let next = want.unwrap_or(!self.expanded);
         if !next {
+            self.pinned_chart_moment = None;
+            if self.active_tab == ActiveTab::Settings {
+                self.commit_smartplug_host_buf(true);
+            }
             {
                 let mut mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
                 mgr.mark_seen();
@@ -2421,7 +2493,9 @@ impl StromWidgetApp {
 
     /// Switches active tab cleanly, flushing settings and clearing transient summary state.
     pub(crate) fn switch_tab(&mut self, tab_id: ActiveTab) {
+        self.pinned_chart_moment = None;
         if self.active_tab == ActiveTab::Settings && tab_id != ActiveTab::Settings {
+            self.commit_smartplug_host_buf(true);
             self.flush_settings_if_dirty(true);
         }
         if self.active_tab == ActiveTab::Summary && tab_id != ActiveTab::Summary {
@@ -2462,6 +2536,10 @@ impl StromWidgetApp {
             }
             if !closed_claude && self.claude_bar_open {
                 self.claude_bar_open = false;
+                closed_claude = true;
+            }
+            if !closed_claude && self.pinned_chart_moment.is_some() {
+                self.pinned_chart_moment = None;
                 closed_claude = true;
             }
             if !closed_claude && self.expanded {
@@ -3155,6 +3233,10 @@ mod tests {
             rest_w_buf: "35".into(),
             psu_w_buf: "750".into(),
             monitor_w_bufs: vec!["38".into(), "28".into()],
+            smartplug_host_buf: String::new(),
+            smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
+            smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
@@ -3174,6 +3256,7 @@ mod tests {
             grows_up: true,
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
+            pinned_chart_moment: None,
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3379,6 +3462,10 @@ mod tests {
             rest_w_buf: "35".into(),
             psu_w_buf: "750".into(),
             monitor_w_bufs: vec!["38".into(), "28".into()],
+            smartplug_host_buf: String::new(),
+            smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
+            smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
@@ -3398,6 +3485,7 @@ mod tests {
             grows_up: true,
             active_tab: ActiveTab::Settings,
             chart_range_s: 900,
+            pinned_chart_moment: None,
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3468,27 +3556,122 @@ mod tests {
                     let (ew, eh) = app.expanded_dimensions();
                     let inner_w = ew as f32 - 28.0;
 
-                    // Verify Settings content fits strictly within expanded width without horizontal overflow.
-                    let mut settings_max_w = 0.0_f32;
-                    let input = egui::RawInput {
+                    // Verify Settings content fits strictly within expanded width without horizontal overflow
+                    // (both with Smart Plug disabled and enabled with OK/error feedback).
+                    for sp_enabled in [false, true] {
+                        app.settings.smart_plug.enabled = sp_enabled;
+                        app.settings.smart_plug.host = "192.168.1.50".into();
+                        app.smartplug_host_buf = "192.168.1.50".into();
+                        *app.smartplug_test_state.lock().unwrap() = if sp_enabled {
+                            SmartPlugTestState::Ok(184.2)
+                        } else {
+                            SmartPlugTestState::Idle
+                        };
+                        let mut settings_max_w = 0.0_f32;
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(ew as f32, eh as f32),
+                            )),
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(
+                                    egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)),
+                                )
+                                .show(ctx, |ui| {
+                                    app.render_tab_settings(ui, ctx, &pal);
+                                    settings_max_w = ui.min_rect().width();
+                                });
+                        });
+                        assert!(
+                            settings_max_w <= inner_w + 4.0,
+                            "Settings horizontal overflow in skin={skin} en={en} sys_addon={sys_addon} sp={sp_enabled}: used {settings_max_w:.1} pt > {inner_w:.1} pt"
+                        );
+                    }
+                    app.settings.smart_plug.enabled = false;
+
+                    // Verify Live tab with pinned chart moment card (with apps + legacy empty) & Smart Plug badge.
+                    app.reading.wall_measured = true;
+                    app.pinned_chart_moment = Some(PinnedChartMoment {
+                        t: session::now_ms(),
+                        w: 248.0,
+                        cpu: Some(62.0),
+                        gpu: Some(110.0),
+                        ct_h: 8.7,
+                        top: vec![
+                            session::MomentApp { n: "blender".into(), c: 64.5, m: 3420 },
+                            session::MomentApp { n: "chrome".into(), c: 12.1, m: 1840 },
+                        ],
+                    });
+                    app.active_tab = ActiveTab::Live;
+                    let input_pin = egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             Pos2::ZERO,
                             Vec2::new(ew as f32, eh as f32),
                         )),
                         ..Default::default()
                     };
-                    let _ = ctx.run(input, |ctx| {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)))
-                            .show(ctx, |ui| {
-                                app.render_tab_settings(ui, ctx, &pal);
-                                settings_max_w = ui.min_rect().width();
-                            });
+                    let out_pin = ctx.run(input_pin, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.render_expanded_flyout(ui, ctx, &pal);
+                        });
                     });
-                    assert!(
-                        settings_max_w <= inner_w + 4.0,
-                        "Settings horizontal overflow in skin={skin} en={en} sys_addon={sys_addon}: used {settings_max_w:.1} pt > {inner_w:.1} pt"
-                    );
+                    assert!(!out_pin.shapes.is_empty());
+                    app.pinned_chart_moment = Some(PinnedChartMoment {
+                        t: session::now_ms(),
+                        w: 180.0,
+                        cpu: None,
+                        gpu: None,
+                        ct_h: 6.3,
+                        top: Vec::new(),
+                    });
+                    let input_legacy_pin = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(ew as f32, eh as f32),
+                        )),
+                        ..Default::default()
+                    };
+                    let out_legacy_pin = ctx.run(input_legacy_pin, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.render_expanded_flyout(ui, ctx, &pal);
+                        });
+                    });
+                    assert!(!out_legacy_pin.shapes.is_empty());
+                    app.pinned_chart_moment = None;
+                    app.reading.wall_measured = false;
+
+                    // Verify archived Claude context isolates archived session from live session data.
+                    app.active_tab = ActiveTab::Summary;
+                    app.frozen_chart = Some(FrozenChart {
+                        points: vec![ChartPoint {
+                            t: 1_700_000_000_000,
+                            w: 210.0,
+                            cpu: Some(60.0),
+                            gpu: Some(80.0),
+                            top: vec![session::MomentApp { n: "blender".into(), c: 70.0, m: 3200 }],
+                        }],
+                        from: 1_700_000_000_000,
+                        to: 1_700_000_060_000,
+                        spikes: Vec::new(),
+                        label: "Session 10:00\u{2013}12:00".into(),
+                    });
+                    let arch_ctx = app.build_claude_context(None);
+                    assert_eq!(arch_ctx["contextKind"], "archivedSession");
+                    assert!(arch_ctx.get("now").is_none());
+                    assert_eq!(arch_ctx["chartLabel"], "Session 10:00\u{2013}12:00");
+                    app.frozen_chart = None;
+                    app.active_tab = ActiveTab::Live;
+                    let live_ctx = app.build_claude_context(None);
+                    assert_eq!(live_ctx["contextKind"], "liveSession");
+                    assert!(live_ctx.get("now").is_some());
+
+                    // Verify smartplug test generation counter advances monotonically on reset.
+                    let g0 = app.smartplug_test_gen.load(Ordering::Acquire);
+                    let g1 = app.reset_smartplug_test_state();
+                    assert_eq!(g1, g0 + 1);
 
                     // Verify secondary tabs (Settings + History) and strip with strip_sys toggled both ways render cleanly.
                     for tab in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings] {
@@ -3618,6 +3801,10 @@ mod tests {
             rest_w_buf: "35".into(),
             psu_w_buf: "750".into(),
             monitor_w_bufs: vec!["38".into(), "28".into()],
+            smartplug_host_buf: String::new(),
+            smartplug_poller: Arc::new(smartplug::SmartPlugPoller::new()),
+            smartplug_test_state: Arc::new(Mutex::new(SmartPlugTestState::Idle)),
+            smartplug_test_gen: Arc::new(AtomicU64::new(0)),
             applied_theme_id: settings.theme.clone(),
             settings,
             session_mgr,
@@ -3637,6 +3824,7 @@ mod tests {
             grows_up: true,
             active_tab: ActiveTab::System,
             chart_range_s: 900,
+            pinned_chart_moment: None,
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,

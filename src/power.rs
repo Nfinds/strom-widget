@@ -19,6 +19,31 @@ pub struct SavedBounds {
     pub y: i32,
 }
 
+/// Opt-in local LAN smart-plug configuration for true wall-socket power readings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmartPlugConfig {
+    pub enabled: bool,
+    /// `"shelly_gen2"` (Shelly Plus / Pro / Gen2 / Gen3) or `"tasmota"`.
+    pub kind: String,
+    /// Private LAN IPv4 (e.g. `"192.168.1.50"`) or `.local` mDNS hostname, optional `:port`.
+    pub host: String,
+    /// True when monitors share the same smart plug as the PC (default true).
+    #[serde(default = "default_true")]
+    pub includes_monitors: bool,
+}
+
+impl Default for SmartPlugConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: "shelly_gen2".to_string(),
+            host: String::new(),
+            includes_monitors: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -104,6 +129,9 @@ pub struct Settings {
     /// Default `false` (100% Zero-Admin). When enabled, unlocks ETW per-app network rates & all icons.
     #[serde(default)]
     pub admin_mode: bool,
+    /// Opt-in local LAN Smart Plug hook for true wall-socket wattage (default OFF).
+    #[serde(default)]
+    pub smart_plug: SmartPlugConfig,
 }
 
 /// Supported PSU efficiency rating identifiers.
@@ -206,6 +234,7 @@ impl Default for Settings {
             psu_rating: default_psu_rating(),
             high_watt_alert_w: 0.0,
             admin_mode: false,
+            smart_plug: SmartPlugConfig::default(),
         }
     }
 }
@@ -465,6 +494,24 @@ impl Settings {
                 if let Some(v) = obj.get("adminMode").and_then(|x| x.as_bool()) {
                     s.admin_mode = v;
                 }
+                if let Some(sp) = obj.get("smartPlug").and_then(|x| x.as_object()) {
+                    if let Some(v) = sp.get("enabled").and_then(|x| x.as_bool()) {
+                        s.smart_plug.enabled = v;
+                    }
+                    if let Some(v) = sp.get("kind").and_then(|x| x.as_str()) {
+                        s.smart_plug.kind = if v.eq_ignore_ascii_case("tasmota") {
+                            "tasmota".to_string()
+                        } else {
+                            "shelly_gen2".to_string()
+                        };
+                    }
+                    if let Some(v) = sp.get("host").and_then(|x| x.as_str()) {
+                        s.smart_plug.host = v.trim().chars().take(253).collect();
+                    }
+                    if let Some(v) = sp.get("includesMonitors").and_then(|x| x.as_bool()) {
+                        s.smart_plug.includes_monitors = v;
+                    }
+                }
             }
         }
         // Always normalize skin ID so legacy or unknown themes map cleanly to a valid Nativ+ skin.
@@ -652,7 +699,11 @@ pub struct RawSensorSample {
     pub battery: BatteryInfo,
     #[serde(default)]
     pub active_monitor_count: Option<usize>,
+    #[serde(default)]
+    pub wall_w: Option<f64>,
     pub top: Vec<TopProcSample>,
+    #[serde(default)]
+    pub top_moment: Vec<crate::session::MomentApp>,
     pub fg: Option<String>,
 }
 
@@ -669,6 +720,8 @@ pub struct ComputedReading {
     pub rapl: bool,
     pub nv: bool,
     #[serde(default)]
+    pub wall_measured: bool,
+    #[serde(default)]
     pub cpu_source: CpuSource,
     #[serde(default)]
     pub gpu_source: GpuSource,
@@ -679,6 +732,8 @@ pub struct ComputedReading {
     #[serde(default)]
     pub active_monitor_count: Option<usize>,
     pub top: Vec<TopProcSample>,
+    #[serde(default)]
+    pub top_moment: Vec<crate::session::MomentApp>,
     pub fg: Option<String>,
 }
 
@@ -706,12 +761,14 @@ impl ComputedReading {
             gpu_temp: None,
             rapl: false,
             nv: false,
+            wall_measured: false,
             cpu_source: CpuSource::Estimated,
             gpu_source: GpuSource::IdleOnly,
             battery: BatteryInfo::default(),
             monitor_factor: 1.0,
             active_monitor_count: None,
             top: Vec::new(),
+            top_moment: Vec::new(),
             fg: None,
         }
     }
@@ -858,6 +915,7 @@ pub fn compute_with_monitor_factor(
 
     // Measured battery discharge rate directly captures whole-system laptop draw
     // (including built-in screen and DC-DC regulation, bypassing ATX PSU losses).
+    let mut wall_measured = false;
     if let Some(bat_w) = bat_discharge_w {
         meas_total = bat_w;
         meas_eff = 1.0;
@@ -877,6 +935,31 @@ pub fn compute_with_monitor_factor(
             mon_part = PartReading {
                 w: 0.0,
                 src: "aus".to_string(),
+            };
+        }
+    } else if use_meas && !raw.battery.on_battery {
+        if let Some(wall_w) = raw
+            .wall_w
+            .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))
+        {
+            wall_measured = true;
+            cpu_part.w = cpu_part.w.min(wall_w);
+            gpu_part.w = gpu_part.w.min((wall_w - cpu_part.w).max(0.0));
+            let rest_plus_psu = if s.smart_plug.includes_monitors {
+                mon_part.w = mon_part.w.min((wall_w - cpu_part.w - gpu_part.w).max(0.0));
+                meas_total = wall_w;
+                (wall_w - cpu_part.w - gpu_part.w - mon_part.w).max(0.0)
+            } else {
+                meas_total = wall_w + mon_part.w;
+                (wall_w - cpu_part.w - gpu_part.w).max(0.0)
+            };
+            let dc_ref = cpu_part.w + gpu_part.w + rest_w;
+            let eff = psu_efficiency_for(dc_ref, psu_w, &s.psu_rating);
+            meas_eff = eff;
+            meas_loss = ((dc_ref / eff) - dc_ref).clamp(0.0, rest_plus_psu);
+            rest_part = PartReading {
+                w: (rest_plus_psu - meas_loss).max(0.0),
+                src: "gem.".to_string(),
             };
         }
     }
@@ -936,12 +1019,14 @@ pub fn compute_with_monitor_factor(
             effective_gpu_source,
             GpuSource::Nvml | GpuSource::Adl | GpuSource::Igcl
         ),
+        wall_measured,
         cpu_source: effective_cpu_source,
         gpu_source: effective_gpu_source,
         battery: raw.battery,
         monitor_factor: factor,
         active_monitor_count: raw.active_monitor_count,
         top: raw.top.clone(),
+        top_moment: raw.top_moment.clone(),
         fg: raw.fg.clone(),
     }
 }
@@ -1667,6 +1752,121 @@ mod tests {
         let s_explicit = Settings::load_from(&dir);
         assert!(!s_explicit.strip_disk);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_plug_wall_power_math_sum_identity_and_fallbacks() {
+        let mut s = Settings {
+            mode: "measured".to_string(),
+            rest_w: 35.0,
+            psu_w: 750.0,
+            psu_rating: "gold".to_string(),
+            monitors: vec![MonitorConfig {
+                name: "Main".into(),
+                w: 45.0,
+            }],
+            smart_plug: SmartPlugConfig {
+                enabled: true,
+                kind: "shelly_gen2".into(),
+                host: "192.168.1.50".into(),
+                includes_monitors: true,
+            },
+            ..Default::default()
+        };
+
+        // 1. Normal wall-power measurement (includes_monitors = true)
+        let raw = RawSensorSample {
+            cpu_w: Some(55.0),
+            gpu_w: Some(80.0),
+            util: 30.0,
+            gpu_util: Some(40.0),
+            rapl_available: true,
+            nv_available: true,
+            cpu_source: CpuSource::RaplPackage,
+            gpu_source: GpuSource::Nvml,
+            wall_w: Some(240.0),
+            ..Default::default()
+        };
+        let r = compute(&raw, &s, true);
+        assert!(r.wall_measured);
+        assert!((r.watts - 240.0).abs() < 1e-6);
+        assert!((r.measured_w - 240.0).abs() < 1e-6);
+        let sum = r.parts.cpu.w + r.parts.gpu.w + r.parts.mon.w + r.parts.rest.w + r.parts.psu.w;
+        assert!((sum - 240.0).abs() < 1e-6, "sum {sum} != 240.0");
+        assert!(((r.parts.rest.w + r.parts.psu.w) - 60.0).abs() < 1e-6);
+        assert_eq!(r.parts.rest.src, "gem.");
+
+        // 2. Clamping when wall_w < cpu + gpu + mon (still exact sum == wall, zero negatives)
+        let mut raw_low = raw.clone();
+        raw_low.wall_w = Some(90.0);
+        let r_low = compute(&raw_low, &s, true);
+        assert!(r_low.wall_measured);
+        assert!((r_low.watts - 90.0).abs() < 1e-6);
+        assert!((r_low.parts.cpu.w - 55.0).abs() < 1e-6);
+        assert!((r_low.parts.gpu.w - 35.0).abs() < 1e-6);
+        assert_eq!(r_low.parts.mon.w, 0.0);
+        assert_eq!(r_low.parts.rest.w, 0.0);
+        assert_eq!(r_low.parts.psu.w, 0.0);
+
+        // 3. includes_monitors = false: total = wall + monitors, rest+psu = wall - cpu - gpu
+        s.smart_plug.includes_monitors = false;
+        let r_excl = compute(&raw, &s, true);
+        assert!(r_excl.wall_measured);
+        assert!((r_excl.watts - 285.0).abs() < 1e-6);
+        assert!((r_excl.measured_w - 285.0).abs() < 1e-6);
+        let sum_excl = r_excl.parts.cpu.w
+            + r_excl.parts.gpu.w
+            + r_excl.parts.mon.w
+            + r_excl.parts.rest.w
+            + r_excl.parts.psu.w;
+        assert!((sum_excl - 285.0).abs() < 1e-6, "sum_excl {sum_excl} != 285.0");
+        assert!(((r_excl.parts.rest.w + r_excl.parts.psu.w) - 105.0).abs() < 1e-6);
+
+        // 4. Stale / None / invalid wall_w falls back cleanly to RAPL/NVML/PSU
+        for bad in [None, Some(-5.0), Some(4500.0), Some(f64::NAN)] {
+            let mut raw_bad = raw.clone();
+            raw_bad.wall_w = bad;
+            let r_fb = compute(&raw_bad, &s, true);
+            assert!(!r_fb.wall_measured);
+            assert!(r_fb.watts > 0.0 && r_fb.watts.is_finite());
+        }
+
+        // 5. Battery discharge takes precedence over Smart Plug
+        let mut raw_bat = raw.clone();
+        raw_bat.battery = BatteryInfo {
+            present: true,
+            on_battery: true,
+            percent: Some(68),
+            rate_w: Some(22.5),
+        };
+        let r_bat = compute(&raw_bat, &s, true);
+        assert!(!r_bat.wall_measured);
+        assert!((r_bat.watts - 22.5).abs() < 1e-6);
+
+        // 6. Estimated mode does not apply wall_w override
+        let mut s_est = s.clone();
+        s_est.mode = "estimated".to_string();
+        let r_est = compute(&raw, &s_est, true);
+        assert!(!r_est.wall_measured);
+
+        // 7. Settings smartPlug round-trip and v2.6.0 default OFF compat
+        let dir = std::env::temp_dir().join(format!("sw-settings-smartplug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("settings.json"), r#"{"priceCt": 35.0}"#).unwrap();
+        let def = Settings::load_from(&dir);
+        assert!(!def.smart_plug.enabled);
+        assert_eq!(def.smart_plug.kind, "shelly_gen2");
+        assert!(def.smart_plug.includes_monitors);
+
+        s.smart_plug.kind = "tasmota".into();
+        s.save_to(&dir);
+        let reloaded = Settings::load_from(&dir);
+        assert!(reloaded.smart_plug.enabled);
+        assert_eq!(reloaded.smart_plug.kind, "tasmota");
+        assert_eq!(reloaded.smart_plug.host, "192.168.1.50");
+        assert!(!reloaded.smart_plug.includes_monitors);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

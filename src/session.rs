@@ -82,6 +82,73 @@ fn median(a: &[f64]) -> f64 {
     }
 }
 
+/// Compact top-app snapshot embedded in timeline buckets and spikes (max 3 per bucket).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MomentApp {
+    /// Stripped process/app name (truncated safely on UTF-8 char boundary to max 24 chars).
+    pub n: String,
+    /// CPU usage in % of total system CPU, rounded to 0.1.
+    pub c: f32,
+    /// Working set memory in MiB (integer for compact JSON).
+    #[serde(default)]
+    pub m: u32,
+}
+
+/// Safely truncates a process/app label to at most `max_chars` Unicode scalar values.
+pub fn truncate_moment_name(name: &str, max_chars: usize) -> String {
+    name.chars().take(max_chars).collect()
+}
+
+impl MomentApp {
+    pub fn new(name: &str, cpu_pct: f64, mem_bytes: u64) -> Self {
+        let c = if cpu_pct.is_finite() {
+            ((cpu_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0) as f32
+        } else {
+            0.0
+        };
+        let m = (mem_bytes / 1_048_576).min(u32::MAX as u64) as u32;
+        Self {
+            n: truncate_moment_name(name, 24),
+            c,
+            m,
+        }
+    }
+}
+
+/// Sanitizes and caps a list of moment apps to at most 3 entries with UTF-8 safe 24-char names.
+pub fn sanitize_moment_apps(apps: &[MomentApp]) -> Vec<MomentApp> {
+    apps.iter()
+        .take(3)
+        .map(|a| MomentApp {
+            n: truncate_moment_name(&a.n, 24),
+            c: if a.c.is_finite() {
+                (a.c.clamp(0.0, 100.0) * 10.0).round() / 10.0
+            } else {
+                0.0
+            },
+            m: a.m,
+        })
+        .collect()
+}
+
+fn arc_vec_is_empty<T>(v: &Arc<Vec<T>>) -> bool {
+    v.is_empty()
+}
+
+mod arc_vec_moment {
+    use super::MomentApp;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(v: &Arc<Vec<MomentApp>>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<MomentApp>>, D::Error> {
+        Vec::<MomentApp>::deserialize(d).map(Arc::new)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeakRecord {
     pub w: f64,
@@ -100,6 +167,8 @@ pub struct MinuteBucket {
     pub gpu: f64,
     #[serde(default = "default_n")]
     pub n: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top: Vec<MomentApp>,
 }
 
 fn default_n() -> u32 {
@@ -126,9 +195,12 @@ pub struct CompactMinute {
     pub max: f64,
     pub cpu: f64,
     pub gpu: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top: Vec<MomentApp>,
 }
 
 pub fn compact_minute(m: &MinuteBucket) -> CompactMinute {
+    let top = sanitize_moment_apps(&m.top);
     if m.n > 0 && m.avg.is_none() {
         CompactMinute {
             t: m.t,
@@ -136,6 +208,7 @@ pub fn compact_minute(m: &MinuteBucket) -> CompactMinute {
             max: m.max.round(),
             cpu: (m.cpu / (m.n as f64)).round(),
             gpu: (m.gpu / (m.n as f64)).round(),
+            top,
         }
     } else {
         CompactMinute {
@@ -144,8 +217,42 @@ pub fn compact_minute(m: &MinuteBucket) -> CompactMinute {
             max: m.max.round(),
             cpu: m.cpu.round(),
             gpu: m.gpu.round(),
+            top,
         }
     }
+}
+
+/// Compacts minute buckets for session archival with smart top-app deduplication:
+/// retains `top` on minute `i` when `i == 0`, `i % 5 == 0`, average power shifted by >= 10 W
+/// from the last recorded minute, intra-minute spike `(max - avg) >= 25 W`, or top-1 app changed.
+pub fn compact_minutes_with_dedup(minutes: &[MinuteBucket]) -> Vec<CompactMinute> {
+    let mut out = Vec::with_capacity(minutes.len());
+    let mut prev_recorded_avg = 0.0_f64;
+    let mut prev_top1: Option<String> = None;
+
+    for (i, m) in minutes.iter().enumerate() {
+        let mut cm = compact_minute(m);
+        let cur_top1 = cm.top.first().map(|a| a.n.as_str());
+        let top1_changed = match (cur_top1, prev_top1.as_deref()) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let keep_top = !cm.top.is_empty()
+            && (i == 0
+                || i % 5 == 0
+                || (cm.avg - prev_recorded_avg).abs() >= 10.0
+                || (cm.max - cm.avg) >= 25.0
+                || top1_changed);
+        if keep_top {
+            prev_recorded_avg = cm.avg;
+            prev_top1 = cm.top.first().map(|a| a.n.clone());
+        } else {
+            cm.top.clear();
+        }
+        out.push(cm);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +275,8 @@ pub struct Spike {
     pub gpu_rise: f64,
     #[serde(default)]
     pub procs: Vec<TopProcSample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_apps: Vec<MomentApp>,
     pub fg: Option<String>,
     #[serde(default)]
     pub base_cpu: f64,
@@ -260,6 +369,9 @@ pub struct LiveSample {
     pub rx: f64,
     #[serde(default)]
     pub tx: f64,
+    /// Top-3 active apps shared via `Arc` across unchanged ticks (~15 KiB for 1800 samples).
+    #[serde(default, skip_serializing_if = "arc_vec_is_empty", with = "arc_vec_moment")]
+    pub top: Arc<Vec<MomentApp>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,10 +452,12 @@ pub struct SessionManager {
     calm: u32,
     above: u32,
     last_save_at: Option<Instant>,
-    /// Monotonic epoch bumped on `finalize()`, `end_on_quit()`, and `split_after_sleep()` so
-    /// preempted off-mutex checkpoint writes can never overwrite newer archives or resurrect
-    /// `current.json` (`P1-1`).
+    /// Monotonic epoch bumped on `finalize()`, `end_on_quit()`, `split_after_sleep()`, and
+    /// `reset()` so preempted off-mutex checkpoint writes can never overwrite newer archives or
+    /// resurrect `current.json` (`P1-1`).
     io_epoch: Arc<AtomicU64>,
+    /// Shared `Arc` of the latest top-3 `MomentApp` snapshot reused across unchanged live ticks.
+    last_live_top: Arc<Vec<MomentApp>>,
 }
 
 impl SessionManager {
@@ -368,6 +482,7 @@ impl SessionManager {
             above: 0,
             last_save_at: None,
             io_epoch: Arc::new(AtomicU64::new(0)),
+            last_live_top: Arc::new(Vec::new()),
         };
         // Recover first: it writes the interrupted session's archive, which the index and the
         // one-time day book rebuild then include.
@@ -445,6 +560,7 @@ impl SessionManager {
     }
 
     pub fn reset(&mut self) {
+        self.bump_io_epoch();
         self.s = Self::fresh_state();
         self.live.clear();
         self.total_stats = MetricStats::default();
@@ -454,6 +570,7 @@ impl SessionManager {
         self.calm = 0;
         self.above = 0;
         self.last_save_at = None;
+        self.last_live_top = Arc::new(Vec::new());
     }
 
     /// Where the end-of-session watcher leaves its marker (see endsession.rs).
@@ -540,6 +657,11 @@ impl SessionManager {
         self.cpu_stats.record(r.parts.cpu.w);
         self.gpu_stats.record(r.parts.gpu.w);
 
+        let top_moment = sanitize_moment_apps(&r.top_moment);
+        if self.last_live_top.as_slice() != top_moment.as_slice() {
+            self.last_live_top = Arc::new(top_moment.clone());
+        }
+
         self.live.push_back(LiveSample {
             t: now,
             w: r.watts,
@@ -547,6 +669,7 @@ impl SessionManager {
             gpu: r.parts.gpu.w,
             rx: net.0,
             tx: net.1,
+            top: Arc::clone(&self.last_live_top),
         });
         if self.live.len() > LIVE_KEEP {
             self.live.pop_front();
@@ -563,14 +686,19 @@ impl SessionManager {
                 cpu: 0.0,
                 gpu: 0.0,
                 n: 0,
+                top: Vec::new(),
             });
         }
         if let Some(m) = self.s.minutes.last_mut() {
+            let new_peak = r.watts > m.max;
             m.sum += r.watts;
             m.n += 1;
             m.max = m.max.max(r.watts);
             m.cpu += r.parts.cpu.w;
             m.gpu += r.parts.gpu.w;
+            if !top_moment.is_empty() && (new_peak || m.top.is_empty()) {
+                m.top = top_moment;
+            }
         }
 
         let evt = self.detect_spike(r, now, dt, price_ct);
@@ -685,6 +813,7 @@ impl SessionManager {
                     cpu_rise: 0.0,
                     gpu_rise: 0.0,
                     procs: r.top.clone(),
+                    top_apps: sanitize_moment_apps(&r.top_moment),
                     fg: r.fg.clone(),
                     base_cpu,
                     base_gpu,
@@ -737,6 +866,9 @@ impl SessionManager {
                 sp.peak_t = now;
                 if !r.top.is_empty() {
                     sp.procs = r.top.clone();
+                }
+                if !r.top_moment.is_empty() {
+                    sp.top_apps = sanitize_moment_apps(&r.top_moment);
                 }
                 if r.fg.is_some() {
                     sp.fg = r.fg.clone();
@@ -826,7 +958,7 @@ impl SessionManager {
         let file = self.sessions_dir.join(format!("{}.json", s.id));
         let archive = SessionFileArchive {
             summary: summary.clone(),
-            minutes: s.minutes.iter().map(compact_minute).collect(),
+            minutes: compact_minutes_with_dedup(&s.minutes),
             spikes: s.spikes.clone(),
         };
         let wrote = storage::atomic_write_json(&file, &archive).is_ok();
@@ -1100,6 +1232,7 @@ mod tests {
             cpu: 100.0,
             gpu: 80.0,
             n: 4,
+            top: Vec::new(),
         };
         let cm = compact_minute(&raw_bucket);
         assert_eq!(cm.avg, 100.0);
@@ -1114,6 +1247,7 @@ mod tests {
             cpu: 28.0,
             gpu: 12.0,
             n: 1,
+            top: Vec::new(),
         };
         let cm2 = compact_minute(&pre_avg);
         assert_eq!(cm2.avg, 152.0);
@@ -1228,18 +1362,19 @@ mod tests {
         let t0 = now_ms();
         mgr.s.start = t0;
         mgr.s.last = t0;
-        // Sampler produces a deferred checkpoint at epoch 0 and releases `session_mgr`.
+        let start_epoch = io_epoch.load(Ordering::Acquire);
+        // Sampler produces a deferred checkpoint at `start_epoch` and releases `session_mgr`.
         let (_, stale_pending) =
             mgr.add_with_timing_deferred(&r, 35.0, (0.0, 0.0), t0 + 2000, 2.0);
         assert!(!stale_pending.is_empty());
-        assert_eq!(stale_pending.epoch, 0);
+        assert_eq!(stale_pending.epoch, start_epoch);
 
         // Before sampler flushes, UI thread finalizes session (bumping epoch & deleting current.json).
         {
             let _g = io_mu.lock().unwrap();
             let _ = mgr.finalize("Good night");
         }
-        assert!(io_epoch.load(Ordering::Acquire) > 0);
+        assert!(io_epoch.load(Ordering::Acquire) > start_epoch);
         assert!(!mgr.current_file.exists(), "finalize must remove current.json");
         let days_after_finalize = fs::read(dir.join("days.json")).unwrap();
 
@@ -1264,6 +1399,172 @@ mod tests {
             flush_pending_io_guarded(shutdown_pending, &io_mu, &io_epoch, &shutdown).is_none()
         );
         assert!(!mgr.current_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v26_backward_compat_deserializes_current_and_archive_without_top_fields() {
+        // 1. Legacy v2.6.0 current.json (MinuteBucket and Spike lack `top` / `topApps`)
+        let v26_current = r#"{
+            "id": "2026-12-01T10-00-00-000Z",
+            "start": 100000,
+            "last": 220000,
+            "wh": 6.5,
+            "cost": 0.23,
+            "whMeasured": 5.0,
+            "whEstimated": 1.5,
+            "peak": {"w": 240.0, "t": 150000},
+            "minutes": [
+                {"t": 120000, "sum": 360.0, "max": 200.0, "cpu": 80.0, "gpu": 60.0, "n": 2}
+            ],
+            "spikes": [
+                {
+                    "start": 140000, "end": 160000, "base": 140.0, "peak": 240.0, "peakT": 150000,
+                    "extraWh": 0.5, "extraCt": 0.02, "cpuRise": 60.0, "gpuRise": 40.0,
+                    "procs": [{"n": "blender", "c": 75.0}], "fg": "Blender"
+                }
+            ],
+            "topProcs": {}
+        }"#;
+        let state: SessionState =
+            serde_json::from_str(v26_current).expect("v2.6.0 current.json compat");
+        assert_eq!(state.minutes.len(), 1);
+        assert!(state.minutes[0].top.is_empty());
+        assert_eq!(state.spikes.len(), 1);
+        assert!(state.spikes[0].top_apps.is_empty());
+        assert_eq!(state.spikes[0].procs.len(), 1);
+
+        // 2. Legacy v2.6.0 sessions/*.json archive (CompactMinute and Spike lack `top` / `topApps`)
+        let v26_archive = r#"{
+            "summary": {
+                "id": "2026-12-01T10-00-00-000Z",
+                "start": 100000, "end": 220000, "reason": "Good night", "durS": 120.0,
+                "wh": 6.5, "cost": 0.23, "avgW": 195.0, "whMeasured": 5.0, "whEstimated": 1.5,
+                "peak": {"w": 240.0, "t": 150000}, "spikes": 1, "top": []
+            },
+            "minutes": [
+                {"t": 120000, "avg": 180.0, "max": 200.0, "cpu": 40.0, "gpu": 30.0}
+            ],
+            "spikes": [
+                {
+                    "start": 140000, "end": 160000, "base": 140.0, "peak": 240.0, "peakT": 150000,
+                    "extraWh": 0.5, "extraCt": 0.02, "cpuRise": 60.0, "gpuRise": 40.0, "fg": null
+                }
+            ]
+        }"#;
+        let arch: SessionFileArchive =
+            serde_json::from_str(v26_archive).expect("v2.6.0 archive compat");
+        assert_eq!(arch.minutes.len(), 1);
+        assert!(arch.minutes[0].top.is_empty());
+        assert!(arch.spikes[0].top_apps.is_empty());
+
+        // 3. LiveSample backward compat & JSON array serialization for Arc<Vec<MomentApp>>
+        let legacy_live: LiveSample =
+            serde_json::from_str(r#"{"t":1000,"w":150.0,"cpu":40.0,"gpu":30.0}"#)
+                .expect("legacy LiveSample");
+        assert!(legacy_live.top.is_empty());
+        let ser_empty = serde_json::to_string(&legacy_live).unwrap();
+        assert!(!ser_empty.contains("\"top\""));
+
+        let populated_live = LiveSample {
+            t: 2000,
+            w: 220.0,
+            cpu: 75.0,
+            gpu: 55.0,
+            rx: 0.0,
+            tx: 0.0,
+            top: Arc::new(vec![MomentApp {
+                n: "chrome".into(),
+                c: 14.2,
+                m: 1840,
+            }]),
+        };
+        let ser_pop = serde_json::to_value(&populated_live).unwrap();
+        assert!(ser_pop["top"].is_array());
+        assert_eq!(ser_pop["top"][0]["n"], "chrome");
+        assert_eq!(ser_pop["top"][0]["m"], 1840);
+        let rt: LiveSample = serde_json::from_value(ser_pop).unwrap();
+        assert_eq!(*rt.top, *populated_live.top);
+    }
+
+    #[test]
+    fn moment_app_utf8_truncation_arc_sharing_and_archive_dedup() {
+        // UTF-8 safe truncation to max 24 chars with multi-byte umlauts and CJK chars
+        let long_utf8 = "B\u{00fc}ro-\u{00dc}berwachung-\u{00d6}ko-Steuerung-Extra";
+        let app = MomentApp::new(long_utf8, 12.345, 512 * 1_048_576);
+        assert_eq!(app.n.chars().count(), 24);
+        assert_eq!(app.n, "B\u{00fc}ro-\u{00dc}berwachung-\u{00d6}ko-Ste");
+        assert!((app.c - 12.3).abs() < 1e-4);
+        assert_eq!(app.m, 512);
+
+        // Cap at <= 3 apps
+        let five = vec![
+            MomentApp { n: "a".into(), c: 10.0, m: 100 },
+            MomentApp { n: "b".into(), c: 8.0, m: 90 },
+            MomentApp { n: "c".into(), c: 6.0, m: 80 },
+            MomentApp { n: "d".into(), c: 4.0, m: 70 },
+            MomentApp { n: "e".into(), c: 2.0, m: 60 },
+        ];
+        assert_eq!(sanitize_moment_apps(&five).len(), 3);
+
+        // Arc sharing across unchanged ticks + MinuteBucket peak tracking + reset bumps io_epoch
+        let dir = std::env::temp_dir().join(format!("sw-session-moment-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SessionManager::new(dir.clone());
+        let t0 = 1_700_000_040_000u64;
+        let mut r1 = make_reading(150.0, 30.0, 20.0, Some("Code"));
+        r1.top_moment = vec![MomentApp { n: "code".into(), c: 5.0, m: 900 }];
+        mgr.add_with_timing(&r1, 35.0, (0.0, 0.0), t0, 2.0);
+        mgr.add_with_timing(&r1, 35.0, (0.0, 0.0), t0 + 2000, 2.0);
+        assert!(
+            Arc::ptr_eq(&mgr.live[0].top, &mgr.live[1].top),
+            "unchanged ticks must share the same Arc<Vec<MomentApp>>"
+        );
+
+        let mut r_peak = make_reading(260.0, 120.0, 40.0, Some("Blender"));
+        r_peak.top_moment = vec![MomentApp { n: "blender".into(), c: 65.0, m: 3200 }];
+        mgr.add_with_timing(&r_peak, 35.0, (0.0, 0.0), t0 + 4000, 2.0);
+        assert_eq!(mgr.s.minutes.last().unwrap().top[0].n, "blender");
+
+        let epoch_before_reset = mgr.io_epoch().load(Ordering::Acquire);
+        mgr.reset();
+        assert!(mgr.io_epoch().load(Ordering::Acquire) > epoch_before_reset);
+
+        // Smart archive dedup rules on CompactMinute
+        let make_mb = |i: u64, avg: f64, max: f64, app_name: &str| MinuteBucket {
+            t: t0 + i * 60_000,
+            sum: 0.0,
+            avg: Some(avg),
+            max,
+            cpu: 30.0,
+            gpu: 20.0,
+            n: 1,
+            top: vec![
+                MomentApp { n: app_name.into(), c: 12.0, m: 500 },
+                MomentApp { n: "b".into(), c: 5.0, m: 200 },
+                MomentApp { n: "c".into(), c: 3.0, m: 100 },
+                MomentApp { n: "overflow_4th".into(), c: 1.0, m: 50 },
+            ],
+        };
+        let minutes = vec![
+            make_mb(0, 150.0, 155.0, "code"),    // i == 0 -> KEEP
+            make_mb(1, 152.0, 156.0, "code"),    // steady -> DEDUP (empty)
+            make_mb(2, 165.0, 170.0, "code"),    // |165 - 150| >= 10 -> KEEP
+            make_mb(3, 166.0, 195.0, "code"),    // max - avg == 29 >= 25 -> KEEP
+            make_mb(4, 167.0, 170.0, "blender"), // top1 changed -> KEEP
+            make_mb(5, 167.0, 170.0, "blender"), // i % 5 == 0 -> KEEP
+            make_mb(6, 168.0, 172.0, "blender"), // steady -> DEDUP (empty)
+        ];
+        let compacted = compact_minutes_with_dedup(&minutes);
+        assert_eq!(compacted.len(), 7);
+        assert_eq!(compacted[0].top.len(), 3);
+        assert!(compacted[1].top.is_empty());
+        assert_eq!(compacted[2].top.len(), 3);
+        assert_eq!(compacted[3].top.len(), 3);
+        assert_eq!(compacted[4].top[0].n, "blender");
+        assert_eq!(compacted[5].top.len(), 3);
+        assert!(compacted[6].top.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

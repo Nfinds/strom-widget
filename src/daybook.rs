@@ -559,8 +559,8 @@ mod tests {
                 top: Vec::new(),
             },
             minutes: vec![
-                CompactMinute { t: ts, avg: 180.0, max: 200.0, cpu: 40.0, gpu: 30.0 },
-                CompactMinute { t: ts + 60_000, avg: 180.0, max: 240.0, cpu: 45.0, gpu: 35.0 },
+                CompactMinute { t: ts, avg: 180.0, max: 200.0, cpu: 40.0, gpu: 30.0, top: Vec::new() },
+                CompactMinute { t: ts + 60_000, avg: 180.0, max: 240.0, cpu: 45.0, gpu: 35.0, top: Vec::new() },
             ],
             spikes: Vec::new(),
         };

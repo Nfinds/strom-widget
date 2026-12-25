@@ -223,6 +223,10 @@ impl StromWidgetApp {
             badge_g,
             pal.ink_muted,
         );
+        if let Some(tip) = self.status_badge_tooltip() {
+            ui.interact(badge_rect, egui::Id::new("inst_status_badge"), Sense::hover())
+                .on_hover_text(tip);
+        }
 
         // Adaptive compact live pill (`175 W · 6.1 ct/h`) shown ONLY on non-Live tabs
         // (reclaims ~85 px on History, Network, System, Settings & Summary!)
@@ -741,7 +745,10 @@ impl StromWidgetApp {
             Vec2::new(badge_w, 22.0),
         );
         let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect));
-        draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
+        let badge_resp = draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
+        if let Some(tip) = self.status_badge_tooltip() {
+            badge_resp.on_hover_text(tip);
+        }
 
         // Right controls: compact `Receipt`/`Beleg` moon button, `⚙` Settings, Pin, Quit, Close
         let btn = 26.0;
