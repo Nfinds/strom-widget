@@ -6,24 +6,52 @@ use crate::format::fmt_dec;
 use crate::i18n::t;
 use crate::power::{parse_budget, parse_price, MonitorConfig, PSU_RATINGS};
 use crate::theme::{
-    card, draw_status_badge, section_title, skin_layout, SkinLayout, StatusIcon, ThemePalette,
-    THEMES, TYPE_MD, TYPE_SM, TYPE_XS,
+    card, draw_status_badge, font_mono, font_semi, font_ui, skin_layout, SkinLayout, StatusIcon,
+    ThemePalette, RADIUS_CONTROL, RADIUS_PILL, THEMES, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::live::psu_rating_label;
 use crate::ui::two_columns;
 use crate::{autostart, i18n, smartplug, theme, SmartPlugTestState, StromWidgetApp};
-use eframe::egui::{self, Align, CursorIcon, FontId, Layout, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, CursorIcon, Layout, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
 
-/// Styled pill toggle button consistent across all Settings groups.
+/// Calm borderless pill segment button consistent across all Settings groups.
 fn toggle_btn(lbl: &str, on: bool, pal: &ThemePalette) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(lbl.to_string())
-            .font(FontId::proportional(TYPE_SM))
-            .color(if on { pal.action_ink } else { pal.ink }),
-    )
-    .fill(if on { pal.action } else { pal.input_ground })
-    .stroke(Stroke::new(1.0_f32, if on { pal.action } else { pal.rule }))
-    .rounding(Rounding::same(5.0))
+    let soft_a = if pal.is_light { 0.12 } else { 0.16 };
+    let (bg, fg, font) = if on {
+        (
+            pal.action.gamma_multiply(soft_a),
+            pal.action,
+            font_semi(TYPE_SM),
+        )
+    } else {
+        (pal.input_ground, pal.ink_muted, font_ui(TYPE_SM))
+    };
+    egui::Button::new(RichText::new(lbl.to_string()).font(font).color(fg))
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(RADIUS_PILL))
+}
+
+/// Calm borderless soft control button (`RADIUS_CONTROL`, `pal.input_ground`).
+fn soft_ctrl_btn(lbl: &str, fg: Color32, font: egui::FontId, pal: &ThemePalette) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(lbl.to_string()).font(font).color(fg))
+        .fill(pal.input_ground)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(RADIUS_CONTROL))
+}
+
+fn draw_hairline(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+        Stroke::new(1.0_f32, pal.rule),
+    );
+}
+
+fn settings_heading(ui: &mut egui::Ui, pal: &ThemePalette, title: &str) {
+    ui.label(RichText::new(title).font(font_semi(TYPE_MD)).color(pal.ink));
+    ui.add_space(4.0);
 }
 
 impl StromWidgetApp {
@@ -63,14 +91,13 @@ impl StromWidgetApp {
         // ---------------------------------------------------------------------
         // SECTION 1: PLACEMENT & APPEARANCE
         // ---------------------------------------------------------------------
-        section_title(ui, pal, t("Position & Darstellung", "Placement & appearance"), "");
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        settings_heading(ui, pal, t("Position & Darstellung", "Placement & appearance"));
+        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
             // Skin selector right at top for instant visual discovery
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Design / Skin", "Design / skin"))
-                        .font(FontId::proportional(TYPE_SM))
-                        .strong()
+                        .font(font_semi(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -100,21 +127,22 @@ impl StromWidgetApp {
             });
             ui.label(
                 RichText::new(i18n::skin_subtitle(&self.settings.theme))
-                    .font(FontId::monospace(TYPE_XS))
-                    .color(pal.ink_faint),
+                    .font(font_ui(TYPE_XS))
+                    .color(pal.ink_muted),
             );
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             if compact {
                 ui.label(
                     RichText::new(t("Position", "Placement"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     for (code, lbl) in [
                         ("taskbar", t("Taskleiste", "Taskbar")),
                         ("tr", t("Oben re.", "Top right")),
@@ -137,10 +165,11 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Position", "Placement"))
-                            .font(FontId::proportional(TYPE_MD))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (code, lbl) in [
                             ("br", t("Unten re.", "Bottom right")),
                             ("tc", t("Oben Mitte", "Top center")),
@@ -167,10 +196,11 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Taskleiste auf", "Taskbar on"))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (code, lbl) in [
                             ("secondary", t("Zweitbildschirm", "Second screen")),
                             ("primary", t("Hauptbildschirm", "Main screen")),
@@ -196,26 +226,17 @@ impl StromWidgetApp {
                 } else {
                     format!("{} px", ofs)
                 };
-                let small_btn = |s: &str| {
-                    egui::Button::new(
-                        RichText::new(s)
-                            .font(FontId::proportional(TYPE_SM))
-                            .color(pal.ink),
-                    )
-                    .fill(pal.input_ground)
-                    .stroke(Stroke::new(1.0_f32, pal.rule))
-                    .rounding(Rounding::same(5.0))
-                };
                 if compact {
                     ui.label(
                         RichText::new(t("Versatz (oder Streifen ziehen)", "Offset (or drag strip)"))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink_muted),
                     );
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
-                            .add(small_btn("\u{25c0} 10"))
+                            .add(soft_ctrl_btn("\u{25c0} 10", pal.ink, font_ui(TYPE_SM), pal))
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(t("10 px nach links", "10 px to the left"))
                             .clicked()
@@ -224,11 +245,11 @@ impl StromWidgetApp {
                         }
                         ui.label(
                             RichText::new(&ofs_label)
-                                .font(FontId::monospace(TYPE_SM))
+                                .font(font_mono(TYPE_XS))
                                 .color(pal.ink),
                         );
                         if ui
-                            .add(small_btn("10 \u{25b6}"))
+                            .add(soft_ctrl_btn("10 \u{25b6}", pal.ink, font_ui(TYPE_SM), pal))
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                             .clicked()
@@ -254,10 +275,11 @@ impl StromWidgetApp {
                                 "Versatz (oder Streifen ziehen)",
                                 "Offset (or drag strip)",
                             ))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink_muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if ui
                                 .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
                                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -270,7 +292,7 @@ impl StromWidgetApp {
                                 self.reset_taskbar_auto_pos(ctx);
                             }
                             if ui
-                                .add(small_btn("10 \u{25b6}"))
+                                .add(soft_ctrl_btn("10 \u{25b6}", pal.ink, font_ui(TYPE_SM), pal))
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                                 .clicked()
@@ -279,11 +301,11 @@ impl StromWidgetApp {
                             }
                             ui.label(
                                 RichText::new(&ofs_label)
-                                    .font(FontId::monospace(TYPE_SM))
+                                    .font(font_mono(TYPE_XS))
                                     .color(pal.ink),
                             );
                             if ui
-                                .add(small_btn("\u{25c0} 10"))
+                                .add(soft_ctrl_btn("\u{25c0} 10", pal.ink, font_ui(TYPE_SM), pal))
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text(t("10 px nach links", "10 px to the left"))
                                 .clicked()
@@ -299,10 +321,11 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Gr\u{00f6}\u{00df}e zugeklappt", "Collapsed size"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (code, lbl) in [
                         ("m", t("M (Breiter)", "M (wider)")),
                         ("xs", t("XS (Kompakt)", "XS (compact)")),
@@ -327,7 +350,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Leisten-Presets", "Strip presets"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -356,14 +379,14 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Leisten-Elemente", "Strip modules"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(t("Watt immer links", "Watts always left"))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_faint),
+                            .font(font_ui(TYPE_XS))
+                            .color(pal.ink_muted),
                     );
                 });
             });
@@ -507,7 +530,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Update-Takt", "Update interval"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -531,8 +554,8 @@ impl StromWidgetApp {
                     "Standard 1 s \u{00b7} Software-Direct2D im Taskleisten-Strip (0 GPU-Wakeups)",
                     "Default 1 s \u{00b7} Software Direct2D taskbar strip (0 GPU wakeups)",
                 ))
-                .font(FontId::proportional(TYPE_XS))
-                .color(pal.ink_faint),
+                .font(font_ui(TYPE_XS))
+                .color(pal.ink_muted),
             );
 
             // Taskbar pill theme mode (Auto sync with Windows 11 SystemUsesLightTheme)
@@ -540,7 +563,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Leisten-Farbe", "Strip theme"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -574,13 +597,16 @@ impl StromWidgetApp {
             }
 
             ui.add_space(6.0);
+            draw_hairline(ui, pal);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Sprache", "Language"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (code, lbl) in [("en", "English"), ("de", "Deutsch")] {
                         let on = self.settings.lang == code;
                         if ui
@@ -600,10 +626,11 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("W\u{00e4}hrung", "Currency"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (code, lbl) in [("USD", "$ Dollar"), ("EUR", "\u{20ac} Euro")] {
                         let on = self.settings.currency == code;
                         if ui
@@ -623,7 +650,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Deckkraft zugeklappt", "Collapsed opacity"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -631,11 +658,8 @@ impl StromWidgetApp {
                     ui.scope(|ui| {
                         let v = ui.visuals_mut();
                         v.slider_trailing_fill = true;
-                        v.widgets.inactive.bg_fill = if pal.is_light {
-                            pal.hover
-                        } else {
-                            egui::Color32::from_rgb(0x28, 0x2B, 0x32)
-                        };
+                        v.widgets.inactive.bg_fill = pal.input_ground;
+                        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.rule);
                         v.selection.bg_fill = pal
                             .action
                             .gamma_multiply(if pal.is_light { 0.40 } else { 0.60 });
@@ -662,13 +686,12 @@ impl StromWidgetApp {
         // ---------------------------------------------------------------------
         // SECTION 2: TARIFF, ALERTS & HARDWARE MODEL
         // ---------------------------------------------------------------------
-        section_title(
+        settings_heading(
             ui,
             pal,
             t("Stromtarif, Limits & Hardware", "Tariff, alerts & hardware"),
-            "",
         );
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
             // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
             let note_w = if compact { 68.0 } else { 88.0 };
             let input_w = if compact { 58.0 } else { 72.0 };
@@ -681,7 +704,7 @@ impl StromWidgetApp {
                         "Electricity price ({}/kWh)",
                         i18n::cent_unit()
                     ))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -695,7 +718,7 @@ impl StromWidgetApp {
                                     fmt_dec(self.settings.price_ct, 1),
                                     i18n::cent_unit()
                                 ))
-                                .font(FontId::monospace(TYPE_XS))
+                                .font(font_mono(TYPE_XS))
                                 .color(if self.price_input_valid {
                                     pal.action
                                 } else {
@@ -706,7 +729,8 @@ impl StromWidgetApp {
                     );
                     let resp = ui.add_sized(
                         [input_w, 22.0],
-                        egui::TextEdit::singleline(&mut self.price_input_buf),
+                        egui::TextEdit::singleline(&mut self.price_input_buf)
+                            .font(font_mono(TYPE_XS)),
                     );
                     if resp.changed() {
                         if let Some(p) = parse_price(&self.price_input_buf) {
@@ -730,7 +754,7 @@ impl StromWidgetApp {
                         "Monthly budget ({})",
                         if i18n::is_usd() { "$" } else { "\u{20ac}" }
                     ))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -744,14 +768,16 @@ impl StromWidgetApp {
                                 } else {
                                     t("aus", "off")
                                 })
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.ink_muted),
                             );
                         },
                     );
                     let resp = ui.add_sized(
                         [input_w, 22.0],
-                        egui::TextEdit::singleline(&mut self.budget_buf).hint_text("0"),
+                        egui::TextEdit::singleline(&mut self.budget_buf)
+                            .font(font_mono(TYPE_XS))
+                            .hint_text("0"),
                     );
                     if resp.changed() {
                         if let Some(v) = parse_budget(&self.budget_buf) {
@@ -768,7 +794,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Leistungswarnung (W)", "High-watt alert (W)"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -782,14 +808,16 @@ impl StromWidgetApp {
                                 } else {
                                     t("0 = aus", "0 = off")
                                 })
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.ink_muted),
                             );
                         },
                     );
                     let resp = ui.add_sized(
                         [input_w, 22.0],
-                        egui::TextEdit::singleline(&mut self.high_watt_alert_buf).hint_text("0"),
+                        egui::TextEdit::singleline(&mut self.high_watt_alert_buf)
+                            .font(font_mono(TYPE_XS))
+                            .hint_text("0"),
                     );
                     if resp.changed() {
                         let trimmed = self.high_watt_alert_buf.trim();
@@ -806,19 +834,20 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             // Measurement mode
             if compact {
                 ui.label(
                     RichText::new(t("Messmodus", "Measurement mode"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     for (code, lbl) in [
                         ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
                         ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
@@ -838,10 +867,11 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Messmodus", "Measurement mode"))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (code, lbl) in [
                             ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
                             ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
@@ -866,7 +896,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Netzteil-Effizienz", "PSU efficiency tier"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -897,7 +927,7 @@ impl StromWidgetApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Netzteil-Nennleistung", "PSU rated wattage"))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -907,13 +937,17 @@ impl StromWidgetApp {
                         |ui| {
                             ui.label(
                                 RichText::new("W")
-                                    .font(FontId::monospace(TYPE_XS))
+                                    .font(font_mono(TYPE_XS))
                                     .color(pal.ink_muted),
                             );
                         },
                     );
                     if ui
-                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.psu_w_buf))
+                        .add_sized(
+                            [input_w, 22.0],
+                            egui::TextEdit::singleline(&mut self.psu_w_buf)
+                                .font(font_mono(TYPE_XS)),
+                        )
                         .changed()
                     {
                         if let Ok(v) = self.psu_w_buf.trim().replace(',', ".").parse::<f64>() {
@@ -939,7 +973,7 @@ impl StromWidgetApp {
                             "Rest of system (board, RAM, NVMe)",
                         )
                     })
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -949,13 +983,17 @@ impl StromWidgetApp {
                         |ui| {
                             ui.label(
                                 RichText::new("W")
-                                    .font(FontId::monospace(TYPE_XS))
+                                    .font(font_mono(TYPE_XS))
                                     .color(pal.ink_muted),
                             );
                         },
                     );
                     if ui
-                        .add_sized([input_w, 22.0], egui::TextEdit::singleline(&mut self.rest_w_buf))
+                        .add_sized(
+                            [input_w, 22.0],
+                            egui::TextEdit::singleline(&mut self.rest_w_buf)
+                                .font(font_mono(TYPE_XS)),
+                        )
                         .changed()
                     {
                         if let Ok(v) = self.rest_w_buf.trim().replace(',', ".").parse::<f64>() {
@@ -968,9 +1006,9 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             // Opt-in Local LAN Smart Plug (Shelly Gen2/3 or Tasmota)
             if ui
@@ -995,7 +1033,7 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Typ", "Type"))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1028,6 +1066,7 @@ impl StromWidgetApp {
                     let resp = ui.add_sized(
                         [host_edit_w, 22.0],
                         egui::TextEdit::singleline(&mut self.smartplug_host_buf)
+                            .font(font_mono(TYPE_XS))
                             .char_limit(253)
                             .hint_text("192.168.1.50 / shelly.local"),
                     );
@@ -1042,18 +1081,16 @@ impl StromWidgetApp {
                         self.commit_smartplug_host_buf(false);
                     }
 
-                    let test_btn = egui::Button::new(
-                        RichText::new(if is_testing {
+                    let test_btn = soft_ctrl_btn(
+                        if is_testing {
                             "..."
                         } else {
                             t("Testen", "Test")
-                        })
-                        .font(FontId::proportional(TYPE_SM))
-                        .color(pal.ink),
+                        },
+                        pal.ink,
+                        font_semi(TYPE_SM),
+                        pal,
                     )
-                    .fill(pal.input_ground)
-                    .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                    .rounding(Rounding::same(5.0))
                     .min_size(Vec2::new(test_btn_w, 22.0));
                     if ui
                         .add_enabled(!is_testing, test_btn)
@@ -1111,30 +1148,30 @@ impl StromWidgetApp {
                     SmartPlugTestState::Testing => {
                         ui.label(
                             RichText::new(t("Teste Verbindung ...", "Testing connection ..."))
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.ink_muted),
                         );
                     }
                     SmartPlugTestState::Ok(w) => {
                         ui.label(
                             RichText::new(format!("OK: {} W", fmt_dec(w, 1)))
-                                .font(FontId::monospace(TYPE_XS))
+                                .font(font_mono(TYPE_XS))
                                 .color(pal.ok),
                         );
                     }
                     SmartPlugTestState::Err(ref msg) => {
                         ui.label(
                             RichText::new(msg)
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.danger),
                         );
                     }
                 }
             }
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             // Active connected monitors detected via QueryDisplayConfig
             let detected_count = self.detected_monitors.len();
@@ -1147,18 +1184,16 @@ impl StromWidgetApp {
                             "Detected displays ({} active)",
                             detected_count
                         ))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let sync_btn = egui::Button::new(
-                            RichText::new(t("\u{00dc}bernehmen", "Use detected"))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(pal.action),
-                        )
-                        .fill(pal.input_ground)
-                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                        .rounding(Rounding::same(5.0));
+                        let sync_btn = soft_ctrl_btn(
+                            t("\u{00dc}bernehmen", "Use detected"),
+                            pal.action,
+                            font_semi(TYPE_XS),
+                            pal,
+                        );
                         if ui
                             .add(sync_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -1191,8 +1226,8 @@ impl StromWidgetApp {
                 });
                 ui.label(
                     RichText::new(names_joined)
-                        .font(FontId::monospace(TYPE_XS))
-                        .color(pal.ink_faint),
+                        .font(font_ui(TYPE_XS))
+                        .color(pal.ink_muted),
                 );
                 ui.add_space(4.0);
             }
@@ -1207,7 +1242,7 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr!("Monitor: {}", "Monitor: {}", m_name))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1217,7 +1252,7 @@ impl StromWidgetApp {
                             |ui| {
                                 ui.label(
                                     RichText::new("W")
-                                        .font(FontId::monospace(TYPE_XS))
+                                        .font(font_mono(TYPE_XS))
                                         .color(pal.ink_muted),
                                 );
                             },
@@ -1225,7 +1260,8 @@ impl StromWidgetApp {
                         if ui
                             .add_sized(
                                 [input_w, 22.0],
-                                egui::TextEdit::singleline(&mut self.monitor_w_bufs[i]),
+                                egui::TextEdit::singleline(&mut self.monitor_w_bufs[i])
+                                    .font(font_mono(TYPE_XS)),
                             )
                             .changed()
                         {
@@ -1256,8 +1292,8 @@ impl StromWidgetApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(t("System & Verhalten", "System & behavior"))
-                    .font(FontId::proportional(TYPE_MD))
-                    .color(pal.ink_muted),
+                    .font(font_semi(TYPE_MD))
+                    .color(pal.ink),
             );
             if self.settings.sys_addon && !self.settings.auto_probe_web_uis {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1267,13 +1303,13 @@ impl StromWidgetApp {
                         t("OAuth-sicher", "OAuth-safe"),
                         pal.ok,
                         pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-                        pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 }),
+                        Color32::TRANSPARENT,
                     );
                 });
             }
         });
         ui.add_space(4.0);
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
             if ui
                 .checkbox(
                     &mut self.settings.monitors_off_after_idle,
@@ -1319,8 +1355,8 @@ impl StromWidgetApp {
                         "Aus (Standard) sch\u{00fc}tzt lokale OAuth-Logins (rclone, gh, gcloud usw.) vor ungewollten Port-Anfragen.",
                         "OFF (default) protects local OAuth logins (rclone, gh, gcloud, etc.) from unsolicited local port probes.",
                     ))
-                    .font(FontId::proportional(TYPE_XS))
-                    .color(pal.ink_faint),
+                    .font(font_ui(TYPE_XS))
+                    .color(pal.ink_muted),
                 );
                 ui.add_space(4.0);
             }
@@ -1370,16 +1406,15 @@ impl StromWidgetApp {
                 self.save_settings_now();
             }
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             let is_admin = crate::elevation::is_elevated();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Admin-Modus (optional)", "Admin mode (optional)"))
-                        .font(FontId::proportional(TYPE_SM))
-                        .strong()
+                        .font(font_semi(TYPE_SM))
                         .color(pal.ink),
                 );
                 draw_status_badge(
@@ -1400,11 +1435,7 @@ impl StromWidgetApp {
                     } else {
                         pal.input_ground
                     },
-                    if is_admin {
-                        pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.32 })
-                    } else {
-                        pal.rule
-                    },
+                    Color32::TRANSPARENT,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let lbl = if is_admin {
@@ -1426,13 +1457,13 @@ impl StromWidgetApp {
                     "Schaltet Pro-App-Netzwerk (ETW) & alle App-Icons via Aufgabenplanung frei (ohne Dienst/Treiber).",
                     "Unlocks per-app network rates (ETW) & all app icons via Task Scheduler (no service or driver).",
                 ))
-                .font(FontId::proportional(TYPE_XS))
-                .color(pal.ink_faint),
+                .font(font_ui(TYPE_XS))
+                .color(pal.ink_muted),
             );
             if let Some((ref note, is_err)) = self.admin_status_note {
                 ui.label(
                     RichText::new(note)
-                        .font(FontId::proportional(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(if is_err { pal.danger } else { pal.ink_muted }),
                 );
             }
