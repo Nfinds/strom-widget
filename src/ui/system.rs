@@ -32,7 +32,7 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
     !rest.is_empty() && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn open_safe_url(url: &str) {
+pub(crate) fn open_safe_url(url: &str) {
     if is_safe_http_url(url) {
         crate::elevation::open_url_unelevated(url);
     }
@@ -135,16 +135,16 @@ pub(crate) fn reset_port_filters(filter: &mut PortFilter, query: &mut String) {
     query.clear();
 }
 
-struct UnifiedPortItem {
-    title: String,
-    proc_name: String,
-    host_port: String,
-    port: u16,
-    pid: u32,
-    web_url: Option<String>,
-    is_web: bool,
-    is_db: bool,
-    is_lan: bool,
+pub(crate) struct UnifiedPortItem {
+    pub(crate) title: String,
+    pub(crate) proc_name: String,
+    pub(crate) host_port: String,
+    pub(crate) port: u16,
+    pub(crate) pid: u32,
+    pub(crate) web_url: Option<String>,
+    pub(crate) is_web: bool,
+    pub(crate) is_db: bool,
+    pub(crate) is_lan: bool,
 }
 
 fn draw_soft_pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, pal: &ThemePalette) {
@@ -202,6 +202,67 @@ fn flat_action_btn_enabled(
 }
 
 impl StromWidgetApp {
+    /// Collects the deduplicated unified list of passive listening ports merged with discovered web UIs.
+    pub(crate) fn collect_unified_ports(&self) -> Vec<UnifiedPortItem> {
+        let mut unified: Vec<UnifiedPortItem> = self
+            .sys_view
+            .all_ports
+            .iter()
+            .map(|p| {
+                let web_match = self
+                    .sys_view
+                    .web
+                    .iter()
+                    .find(|w| w.port == p.port && w.pid == p.pid);
+                let title = p
+                    .web_title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| web_match.map(|w| w.title.as_str()).filter(|s| !s.is_empty()))
+                    .unwrap_or(&p.name)
+                    .to_string();
+                let web_url = p
+                    .web_url
+                    .clone()
+                    .or_else(|| web_match.map(|w| w.url.clone()));
+                let is_lan = web_match.is_some_and(|w| w.lan)
+                    || matches!(p.addr.trim(), "0.0.0.0" | "::" | "[::]");
+                UnifiedPortItem {
+                    title,
+                    proc_name: p.name.clone(),
+                    host_port: format_host_port(&p.addr, p.port),
+                    port: p.port,
+                    pid: p.pid,
+                    is_web: p.is_web || web_url.is_some(),
+                    is_db: is_db_port(&p.name, p.port),
+                    web_url,
+                    is_lan,
+                }
+            })
+            .collect();
+        for w in self.sys_view.web.iter() {
+            if !unified.iter().any(|u| u.port == w.port && u.pid == w.pid) {
+                let title = if w.title.is_empty() {
+                    w.name.clone()
+                } else {
+                    w.title.clone()
+                };
+                unified.push(UnifiedPortItem {
+                    title,
+                    proc_name: w.name.clone(),
+                    host_port: format!("127.0.0.1:{}", w.port),
+                    port: w.port,
+                    pid: w.pid,
+                    web_url: Some(w.url.clone()),
+                    is_web: true,
+                    is_db: false,
+                    is_lan: w.lan,
+                });
+            }
+        }
+        unified
+    }
+
     // =========================================================================
     // TAB 4: SYSTEM & PORTS (Filter Chips, OAuth-Safe Scanner, Tool Pairs, Processes)
     // =========================================================================
@@ -211,7 +272,7 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
+        let wide = skin_layout(&self.settings.theme) == SkinLayout::Horizon;
 
         // 6-KPI system strip on vertical layouts: 2 calm 3-column rows (CPU/RAM/GPU + Disk/Down/Up)
         if !wide {
@@ -434,62 +495,7 @@ impl StromWidgetApp {
         });
 
         // Build unified deduplicated port list combining `all_ports` and any extra `web` entries.
-        let mut unified: Vec<UnifiedPortItem> = self
-            .sys_view
-            .all_ports
-            .iter()
-            .map(|p| {
-                let web_match = self
-                    .sys_view
-                    .web
-                    .iter()
-                    .find(|w| w.port == p.port && w.pid == p.pid);
-                let title = p
-                    .web_title
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| web_match.map(|w| w.title.as_str()).filter(|s| !s.is_empty()))
-                    .unwrap_or(&p.name)
-                    .to_string();
-                let web_url = p
-                    .web_url
-                    .clone()
-                    .or_else(|| web_match.map(|w| w.url.clone()));
-                let is_lan = web_match.is_some_and(|w| w.lan)
-                    || matches!(p.addr.trim(), "0.0.0.0" | "::" | "[::]");
-                UnifiedPortItem {
-                    title,
-                    proc_name: p.name.clone(),
-                    host_port: format_host_port(&p.addr, p.port),
-                    port: p.port,
-                    pid: p.pid,
-                    is_web: p.is_web || web_url.is_some(),
-                    is_db: is_db_port(&p.name, p.port),
-                    web_url,
-                    is_lan,
-                }
-            })
-            .collect();
-        for w in self.sys_view.web.iter() {
-            if !unified.iter().any(|u| u.port == w.port && u.pid == w.pid) {
-                let title = if w.title.is_empty() {
-                    w.name.clone()
-                } else {
-                    w.title.clone()
-                };
-                unified.push(UnifiedPortItem {
-                    title,
-                    proc_name: w.name.clone(),
-                    host_port: format!("127.0.0.1:{}", w.port),
-                    port: w.port,
-                    pid: w.pid,
-                    web_url: Some(w.url.clone()),
-                    is_web: true,
-                    is_db: false,
-                    is_lan: w.lan,
-                });
-            }
-        }
+        let unified = self.collect_unified_ports();
 
         let total_ports = unified.len();
         let query = self.sys_filter.trim().to_ascii_lowercase();

@@ -6,7 +6,7 @@ use crate::i18n::t;
 use crate::power::class_of;
 use crate::theme::{
     card, class_bg_color, draw_class_arrow, font_semi, font_ui, is_brand, number_color,
-    skin_layout, SkinLayout, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, TYPE_MD, TYPE_SM, TYPE_XS,
+    ThemePalette, RADIUS_CARD, RADIUS_CONTROL, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::flat_action_button;
 use crate::{ActiveTab, StromWidgetApp};
@@ -19,7 +19,7 @@ impl StromWidgetApp {
         }
         ui.add_space(6.0);
 
-        let rail = skin_layout(&self.settings.theme) == SkinLayout::Rail;
+        let rail = false;
         let mgr_arc = std::sync::Arc::clone(&self.session_mgr);
         let mut toggle_idx: Option<usize> = None;
         let mut ask_spike_req: Option<(usize, String)> = None;

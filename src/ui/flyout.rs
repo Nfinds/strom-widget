@@ -15,7 +15,7 @@ use crate::i18n::t;
 use crate::theme::{
     draw_bolt_icon, draw_brand_mark, draw_calendar_icon, draw_close_icon, draw_cpu_icon,
     draw_gear_icon, draw_moon_icon, draw_pin_icon, draw_power_icon, draw_pulse_icon,
-    draw_status_badge, draw_top_sheen, font_mono, font_semi, font_ui, skin_layout, SkinLayout,
+    draw_top_sheen, font_mono, font_semi, font_ui, skin_layout, SkinLayout,
     ThemePalette, RADIUS_CONTROL, RADIUS_PILL, RADIUS_WINDOW, TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::{ActiveTab, StromWidgetApp};
@@ -23,10 +23,8 @@ use eframe::egui::{
     self, Color32, CursorIcon, Margin, Pos2, Rect, Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
 
-/// Height of the footer row in vertical Instrument / Label skins.
+/// Height of the footer row in vertical Pulse / Label skins.
 const FOOTER_H: f32 = 42.0;
-/// Height of the bottom 4-tab keyboard dock in Silent Telemetry Rail.
-const RAIL_DOCK_H: f32 = 44.0;
 /// Chrome overhead of `render_claude_dock` (`1 px` top hairline + `6+6 px` vertical margins + `3 px` slack).
 const CLAUDE_DOCK_OVERHEAD_H: f32 = 16.0;
 /// Gap inserted between answer area and prompt bar when both are visible.
@@ -36,7 +34,7 @@ const CLAUDE_BAR_H: f32 = 68.0;
 /// Scroll-capped answer/error area of the Claude bar (`8` pad + `28` hdr + `55` scroll + `9` footer + `6` slack).
 const CLAUDE_ANSWER_H: f32 = 106.0;
 
-fn claude_dock_reserve(claude_active: bool, claude_bar_open: bool) -> f32 {
+pub(crate) fn claude_dock_reserve(claude_active: bool, claude_bar_open: bool) -> f32 {
     if !claude_active && !claude_bar_open {
         return 0.0;
     }
@@ -271,9 +269,8 @@ impl StromWidgetApp {
         );
 
         match skin_layout(&self.settings.theme) {
-            SkinLayout::Rail => self.render_flyout_rail(ui, ctx, pal, claude_active),
-            SkinLayout::Cockpit => self.render_flyout_cockpit(ui, ctx, pal, claude_active),
-            SkinLayout::Instrument | SkinLayout::Label => {
+            SkinLayout::Horizon => self.render_flyout_cockpit(ui, ctx, pal, claude_active),
+            SkinLayout::Pulse | SkinLayout::Label => {
                 self.render_flyout_instrument(ui, ctx, pal, claude_active);
             }
         }
@@ -299,7 +296,7 @@ impl StromWidgetApp {
 
         // Compute remaining scroll height above optional Claude bar + 42 px Footer
         let bottom_reserve = FOOTER_H + claude_dock_reserve(claude_active, self.claude_bar_open);
-        let body_h = (ui.available_height() - bottom_reserve).max(160.0);
+        let body_h = (ui.available_height() - bottom_reserve).max(80.0);
 
         // Scrollable Tab Body
         let mut scroll = egui::ScrollArea::vertical();
@@ -761,303 +758,7 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // 2. SILENT TELEMETRY RAIL (490 x 650 — Linear/Raycast Calm, Hairline Zones)
-    // =========================================================================
-    fn render_flyout_rail(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        pal: &ThemePalette,
-        claude_active: bool,
-    ) {
-        ui.spacing_mut().item_spacing.y = 0.0;
-
-        // Calm Top Bar directly on `pal.ground`
-        self.render_rail_topbar(ui, ctx, pal);
-
-        let bottom_reserve = RAIL_DOCK_H + claude_dock_reserve(claude_active, self.claude_bar_open);
-        let body_h = (ui.available_height() - bottom_reserve).max(160.0);
-
-        let mut scroll = egui::ScrollArea::vertical();
-        if let Some(y) = self.self_test_scroll {
-            scroll = scroll.vertical_scroll_offset(y);
-        } else if self.scroll_system_top && self.active_tab == ActiveTab::System {
-            self.scroll_system_top = false;
-            scroll = scroll.vertical_scroll_offset(0.0);
-        }
-        scroll
-            .max_height(body_h)
-            .min_scrolled_height(body_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.active_tab == ActiveTab::Live {
-                    // Edge-to-edge hairline zones on Now (zero outer card cages!)
-                    self.render_tab_live(ui, ctx, pal);
-                } else {
-                    egui::Frame::none()
-                        .inner_margin(Margin {
-                            left: 16.0,
-                            right: 16.0,
-                            top: 12.0,
-                            bottom: 10.0,
-                        })
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            self.render_active_tab_content(ui, ctx, pal);
-                        });
-                }
-            });
-
-        if claude_active || self.claude_bar_open {
-            self.render_claude_dock(ui, ctx, pal, claude_active);
-        }
-
-        // Seamless bottom 4-Tab Keyboard Dock (`1 Now · 2 History · 3 Network · 4 System`)
-        self.render_rail_keyboard_dock(ui, pal);
-    }
-
-    fn render_rail_topbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        pal: &ThemePalette,
-    ) {
-        let w = ui.available_width();
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::hover());
-        ui.painter().line_segment(
-            [bar.left_bottom(), bar.right_bottom()],
-            Stroke::new(1.0_f32, pal.rule),
-        );
-
-        let cy = bar.center().y;
-        let pad_x = 16.0;
-
-        // Left: Brand mark + "Strom-Widget" (SemiBold) + semantic status badge
-        draw_brand_mark(ui.painter(), Pos2::new(bar.left() + pad_x + 10.0, cy), 20.0, pal);
-        let title_g = ui.painter().layout_no_wrap(
-            "Strom-Widget".to_string(),
-            font_semi(TYPE_MD),
-            pal.ink,
-        );
-        let title_x = bar.left() + pad_x + 28.0;
-        let title_w = title_g.size().x;
-        ui.painter()
-            .galley(Pos2::new(title_x, cy - title_g.size().y * 0.5), title_g, pal.ink);
-
-        let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
-        let badge_g = ui.painter().layout_no_wrap(lbl.clone(), font_ui(TYPE_SM), fg);
-        let badge_w = 14.0 + 11.0 + 4.5 + badge_g.size().x;
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(title_x + title_w + 8.0, cy - 11.0),
-            Vec2::new(badge_w, 22.0),
-        );
-        let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect));
-        let badge_resp = draw_status_badge(&mut badge_ui, ic, &lbl, fg, bg, border);
-        if let Some(tip) = self.status_badge_tooltip() {
-            badge_resp.on_hover_text(tip);
-        }
-
-        // Right controls: compact flat `Receipt`/`Beleg` moon button, Gear, Pin, Quit, Close
-        let btn = 26.0;
-        let close_rect = Rect::from_min_size(
-            Pos2::new(bar.right() - pad_x - btn, cy - btn * 0.5),
-            Vec2::splat(btn),
-        );
-        let quit_rect = close_rect.translate(Vec2::new(-btn - 3.0, 0.0));
-        let pin_rect = quit_rect.translate(Vec2::new(-btn - 3.0, 0.0));
-        let gear_rect = pin_rect.translate(Vec2::new(-btn - 3.0, 0.0));
-
-        // Compact borderless Receipt / Beleg button left of gear (measured & drawn with `font_ui(TYPE_SM)`)
-        let rec_lbl = t("Beleg", "Receipt");
-        let rg_w = ui
-            .painter()
-            .layout_no_wrap(rec_lbl.to_string(), font_ui(TYPE_SM), pal.ink_muted)
-            .size()
-            .x;
-        let rec_w = rg_w + 32.0;
-        let rec_rect = Rect::from_min_size(
-            Pos2::new(gear_rect.left() - 6.0 - rec_w, cy - 12.5),
-            Vec2::new(rec_w, 25.0),
-        );
-        let rec_resp = flat_icon_button(
-            ui,
-            rec_rect,
-            "rail_receipt_btn",
-            rec_lbl,
-            pal,
-            false,
-            false,
-            draw_moon_icon,
-        );
-        if rec_resp
-            .on_hover_text(t("Gute-Nacht-Beleg anzeigen", "Show Good-night receipt"))
-            .clicked()
-        {
-            self.trigger_goodnight(ctx);
-        }
-
-        // Settings gear
-        let gear_on = self.active_tab == ActiveTab::Settings;
-        let gear_resp = icon_button(ui, gear_rect, "rail_gear_btn", pal, gear_on);
-        draw_gear_icon(
-            ui.painter(),
-            gear_rect.center(),
-            if gear_on {
-                pal.action
-            } else if gear_resp.hovered() {
-                pal.ink
-            } else {
-                pal.ink_muted
-            },
-        );
-        let settings_key = if self.settings.sys_addon { "5" } else { "3" };
-        if gear_resp
-            .on_hover_text(format!(
-                "{} ({})",
-                t("Einstellungen", "Settings"),
-                settings_key
-            ))
-            .clicked()
-        {
-            self.switch_tab(ActiveTab::Settings);
-        }
-
-        // Flat hover-red Quit icon button (no harsh box border)
-        let quit_resp = ui
-            .interact(quit_rect, egui::Id::new("rail_quit_btn"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if quit_resp.hovered() {
-            ui.painter().rect_filled(
-                quit_rect,
-                Rounding::same(RADIUS_CONTROL),
-                pal.danger
-                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-            );
-        }
-        draw_power_icon(
-            ui.painter(),
-            quit_rect.center(),
-            12.0,
-            if quit_resp.hovered() {
-                pal.danger
-            } else {
-                pal.ink_muted
-            },
-        );
-        if quit_resp
-            .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
-            .clicked()
-        {
-            self.shutdown_cleanly();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
-
-        // Pin + Close
-        self.render_pin_and_close(ui, ctx, pal, pin_rect, close_rect);
-    }
-
-    fn render_rail_keyboard_dock(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let w = ui.available_width();
-        let (dock, _) = ui.allocate_exact_size(Vec2::new(w, RAIL_DOCK_H), Sense::hover());
-        // Seamless on `pal.ground`, separated by a calm 1 px hairline.
-        ui.painter().line_segment(
-            [dock.left_top(), dock.right_top()],
-            Stroke::new(1.0_f32, pal.rule),
-        );
-
-        let mut tabs: Vec<(ActiveTab, &str, &str)> = vec![
-            (ActiveTab::Live, "1", t("Jetzt", "Now")),
-            (ActiveTab::Sessions, "2", t("Verlauf", "History")),
-        ];
-        if self.settings.sys_addon {
-            tabs.push((ActiveTab::Net, "3", t("Netz", "Network")));
-            tabs.push((ActiveTab::System, "4", "System"));
-        } else {
-            tabs.push((ActiveTab::Settings, "3", t("Einstellungen", "Settings")));
-        }
-
-        let shown = match self.active_tab {
-            ActiveTab::Spikes => ActiveTab::Live,
-            ActiveTab::Summary => ActiveTab::Sessions,
-            other => other,
-        };
-
-        let pad_x = 12.0;
-        let gap = 5.0;
-        let n = tabs.len().max(1) as f32;
-        let cell_w = ((dock.width() - pad_x * 2.0 - gap * (n - 1.0)) / n).max(40.0);
-        let cell_h = 28.0;
-        let cell_y = dock.center().y - cell_h * 0.5;
-
-        for (i, (tab_id, num, label)) in tabs.into_iter().enumerate() {
-            let is_on = shown == tab_id;
-            let rect = Rect::from_min_size(
-                Pos2::new(dock.left() + pad_x + i as f32 * (cell_w + gap), cell_y),
-                Vec2::new(cell_w, cell_h),
-            );
-            let resp = ui
-                .interact(rect, egui::Id::new(("rail_dock", num)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let draw_r = if resp.is_pointer_button_down_on() {
-                rect.shrink(0.5)
-            } else {
-                rect
-            };
-            if is_on {
-                ui.painter().rect_filled(
-                    draw_r,
-                    Rounding::same(RADIUS_CONTROL),
-                    pal.input_ground,
-                );
-            } else if resp.hovered() {
-                ui.painter()
-                    .rect_filled(draw_r, Rounding::same(RADIUS_CONTROL), pal.hover);
-            }
-
-            let num_g = ui.painter().layout_no_wrap(
-                num.to_string(),
-                font_mono(TYPE_XS),
-                if is_on { pal.action } else { pal.ink_faint },
-            );
-            let lbl_g = ui.painter().layout_no_wrap(
-                label.to_string(),
-                if is_on {
-                    font_semi(TYPE_SM)
-                } else {
-                    font_ui(TYPE_SM)
-                },
-                if is_on || resp.hovered() {
-                    pal.ink
-                } else {
-                    pal.ink_muted
-                },
-            );
-            let inner_w = num_g.size().x + 5.0 + lbl_g.size().x;
-            let sx = draw_r.center().x - inner_w * 0.5;
-            let cy = draw_r.center().y;
-            let num_w = num_g.size().x;
-            ui.painter().galley(
-                Pos2::new(sx, cy - num_g.size().y * 0.5),
-                num_g,
-                if is_on { pal.action } else { pal.ink_faint },
-            );
-            ui.painter().galley(
-                Pos2::new(sx + num_w + 5.0, cy - lbl_g.size().y * 0.5),
-                lbl_g,
-                if is_on || resp.hovered() {
-                    pal.ink
-                } else {
-                    pal.ink_muted
-                },
-            );
-            if resp.clicked() {
-                self.switch_tab(tab_id);
-            }
-        }
-    }
-
-    // =========================================================================
-    // 3. ULTRAWIDE COCKPIT (730 x 500 — 2-Column Zero-Scroll!)
+    // 2. HORIZON / ULTRAWIDE COCKPIT (804 x 316 / 520 — 2-Column Zero-Scroll!)
     // =========================================================================
     fn render_flyout_cockpit(
         &mut self,
@@ -1072,7 +773,7 @@ impl StromWidgetApp {
         self.render_cockpit_topbar(ui, ctx, pal);
 
         let bottom_reserve = claude_dock_reserve(claude_active, self.claude_bar_open);
-        let body_h = (ui.available_height() - bottom_reserve).max(160.0);
+        let body_h = (ui.available_height() - bottom_reserve).max(80.0);
 
         let mut scroll = egui::ScrollArea::vertical();
         if let Some(y) = self.self_test_scroll {
@@ -1519,7 +1220,7 @@ impl StromWidgetApp {
 }
 
 #[cfg(test)]
-pub(super) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
+pub(crate) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
     use std::sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8},
         Arc, Condvar, Mutex,
@@ -1550,6 +1251,7 @@ pub(super) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
         settings_snap: settings.clone(),
         expanded: true,
         ports_wanted: false,
+        probing_wanted: false,
         auto_probe_web_uis: false,
         scan_web_requested: false,
         wake_now: false,
@@ -1590,6 +1292,8 @@ pub(super) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
         active_tab: ActiveTab::Live,
         chart_range_s: 900,
         pinned_chart_moment: None,
+        selected_energy_part: None,
+        horizon_right_tab: crate::ui::overview::HorizonRightTab::default(),
         open_spike_idx: None,
         sys_filter: String::new(),
         sys_port_filter: crate::PortFilter::All,
@@ -1635,6 +1339,7 @@ pub(super) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
         initial_style_applied: true,
         strip_drag: None,
         last_applied_rect: (0, 0, 0, 0, 0),
+        last_expanded_size: (596, 536),
         z_state: Arc::new(AtomicU8::new(0)),
         sessions_cache,
         self_test_dir: None,
@@ -1723,7 +1428,7 @@ mod tests {
     fn claude_dock_reserve_covers_multiline_done_and_error_answers() {
         let (mut app, dir) = make_test_app("claude-dock");
         app.claude_bar_open = true;
-        let pal = ThemePalette::for_id("instrument");
+        let pal = ThemePalette::for_id("pulse");
         let ctx = egui::Context::default();
         StromWidgetApp::configure_fonts(&ctx);
 

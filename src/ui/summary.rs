@@ -109,8 +109,8 @@ impl StromWidgetApp {
         }
 
         let layout = skin_layout(&self.settings.theme);
-        let wide = layout == SkinLayout::Cockpit;
-        let rail = layout == SkinLayout::Rail;
+        let wide = layout == SkinLayout::Horizon;
+        let rail = false;
         let has_chart = self.frozen_chart.is_some();
         let mut action = SummaryAction::None;
 

@@ -66,8 +66,8 @@ fn net_section(
 impl StromWidgetApp {
     pub(crate) fn render_tab_net(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let layout = skin_layout(&self.settings.theme);
-        let wide = layout == SkinLayout::Cockpit;
-        let rail = layout == SkinLayout::Rail;
+        let wide = layout == SkinLayout::Horizon;
+        let rail = false;
 
         // Gather daily volume stats once for both vertical and 2-column Cockpit layouts.
         let today = daybook::today();

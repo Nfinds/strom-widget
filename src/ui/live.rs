@@ -103,34 +103,34 @@ fn gpu_source_label(src: GpuSource) -> &'static str {
     }
 }
 
-struct LiveSessionSnapshot {
-    dur_s: f64,
-    wh: f64,
-    cost: f64,
-    start: u64,
-    canonical_avg_w: Option<f64>,
-    min_w: Option<f64>,
-    max_w: f64,
-    peak_w: f64,
-    spike_count: usize,
-    latest_spike: Option<LatestSpikeSnapshot>,
+pub(crate) struct LiveSessionSnapshot {
+    pub(crate) dur_s: f64,
+    pub(crate) wh: f64,
+    pub(crate) cost: f64,
+    pub(crate) start: u64,
+    pub(crate) canonical_avg_w: Option<f64>,
+    pub(crate) min_w: Option<f64>,
+    pub(crate) max_w: f64,
+    pub(crate) peak_w: f64,
+    pub(crate) spike_count: usize,
+    pub(crate) latest_spike: Option<LatestSpikeSnapshot>,
 }
 
-struct LatestSpikeSnapshot {
-    idx: usize,
-    start: u64,
-    peak: f64,
-    rise_w: f64,
-    label: String,
-    extra_ct: f64,
+pub(crate) struct LatestSpikeSnapshot {
+    pub(crate) idx: usize,
+    pub(crate) start: u64,
+    pub(crate) peak: f64,
+    pub(crate) rise_w: f64,
+    pub(crate) label: String,
+    pub(crate) extra_ct: f64,
 }
 
-struct BudgetSnapshot {
-    budget_ct: f64,
-    spent_ct: f64,
-    projection_ct: f64,
-    share: f32,
-    peak_share: f32,
+pub(crate) struct BudgetSnapshot {
+    pub(crate) budget_ct: f64,
+    pub(crate) spent_ct: f64,
+    pub(crate) projection_ct: f64,
+    pub(crate) share: f32,
+    pub(crate) peak_share: f32,
 }
 
 impl StromWidgetApp {
@@ -416,7 +416,7 @@ impl StromWidgetApp {
             });
     }
 
-    fn live_session_snapshot(&self) -> LiveSessionSnapshot {
+    pub(crate) fn live_session_snapshot(&self) -> LiveSessionSnapshot {
         let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mgr.s;
         let dur_s = mgr.dur_s();
@@ -461,7 +461,7 @@ impl StromWidgetApp {
         }
     }
 
-    fn monthly_budget_snapshot(&self) -> Option<BudgetSnapshot> {
+    pub(crate) fn monthly_budget_snapshot(&self) -> Option<BudgetSnapshot> {
         if self.settings.monthly_budget <= 0.0 {
             return None;
         }
@@ -495,9 +495,8 @@ impl StromWidgetApp {
         pal: &ThemePalette,
     ) {
         match skin_layout(&self.settings.theme) {
-            SkinLayout::Rail => self.render_tab_live_rail(ui, pal),
-            SkinLayout::Cockpit => self.render_tab_live_cockpit(ui, ctx, pal),
-            SkinLayout::Instrument | SkinLayout::Label => {
+            SkinLayout::Horizon => self.render_tab_live_cockpit(ui, ctx, pal),
+            SkinLayout::Pulse | SkinLayout::Label => {
                 self.render_tab_live_vertical(ui, pal);
             }
         }
@@ -581,264 +580,7 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // 2. SILENT TELEMETRY RAIL (Hairline-Separated Horizontal Zones, ZERO Card Cages!)
-    // =========================================================================
-    fn render_tab_live_rail(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let mut any_banner = false;
-        let has_banner = (self.high_watt_alert_active && self.settings.high_watt_alert_w > 0.0)
-            || self.reading.battery.present
-            || (!self.has_real_reading && self.reading.watts <= 0.0);
-        if has_banner {
-            egui::Frame::none()
-                .inner_margin(Margin {
-                    left: 16.0,
-                    right: 16.0,
-                    top: 10.0,
-                    bottom: 0.0,
-                })
-                .show(ui, |ui| {
-                    any_banner = self.render_state_banners(ui, pal);
-                });
-        }
-
-        let snap = self.live_session_snapshot();
-        let budget = self.monthly_budget_snapshot();
-
-        // ZONE 1: Hero + Edge-to-Edge Area Chart
-        egui::Frame::none()
-            .inner_margin(Margin {
-                left: 16.0,
-                right: 16.0,
-                top: if any_banner { 10.0 } else { 13.0 },
-                bottom: 12.0,
-            })
-            .show(ui, |ui| {
-                let tariff_sub = format!(
-                    "{} {}/kWh \u{00b7} {}",
-                    fmt_dec(self.settings.price_ct, 1),
-                    i18n::cent_unit(),
-                    psu_rating_label(&self.settings.psu_rating)
-                );
-                self.render_hero_row(
-                    ui,
-                    pal,
-                    t("Systemleistung", "System power"),
-                    &tariff_sub,
-                    TYPE_2XL,
-                );
-                ui.add_space(10.0);
-
-                let chart_sub = match snap.canonical_avg_w {
-                    Some(avg) => tr!(
-                        "\u{00d8} {:.0} W \u{00b7} Peak {:.0} W",
-                        "Avg {:.0} W \u{00b7} Peak {:.0} W",
-                        avg,
-                        snap.peak_w
-                    ),
-                    None => t("Warte auf Messdaten", "Waiting for readings").to_string(),
-                };
-                self.render_chart_with_options(ui, pal, 106.0, Some(&chart_sub), true);
-            });
-
-        // Full-bleed hairline divider 1
-        self.draw_full_hairline(ui, pal);
-
-        // ZONE 2: 3-Column Hairline Metric Strip (Session | Monthly Budget | Spikes)
-        let strip_w = ui.available_width();
-        let strip_h = 72.0;
-        let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, strip_h), Sense::hover());
-        let col_w = strip_w / 3.0;
-
-        // Vertical hairline separators between the 3 columns
-        for c in 1..3 {
-            let x = strip_rect.left() + col_w * c as f32;
-            ui.painter().line_segment(
-                [Pos2::new(x, strip_rect.top()), Pos2::new(x, strip_rect.bottom())],
-                Stroke::new(1.0_f32, pal.rule),
-            );
-        }
-
-        let cell_rect = |idx: usize| -> Rect {
-            Rect::from_min_size(
-                Pos2::new(strip_rect.left() + col_w * idx as f32, strip_rect.top()),
-                Vec2::new(col_w, strip_h),
-            )
-        };
-
-        // Cell 1: Session (use `new_child` so parent cursor stays cleanly at `strip_rect.bottom()`)
-        let c0 = cell_rect(0);
-        {
-            let mut cui =
-                ui.new_child(egui::UiBuilder::new().max_rect(c0.shrink2(Vec2::new(14.0, 9.0))));
-            cui.spacing_mut().item_spacing.y = 2.0;
-            cui.label(
-                RichText::new(t("Sitzung", "Session"))
-                    .font(font_ui(TYPE_SM))
-                    .color(pal.ink_muted),
-            );
-            cui.label(
-                RichText::new(fmt_euro(snap.cost))
-                    .font(font_semi(TYPE_LG))
-                    .color(pal.ink),
-            );
-            cui.label(
-                RichText::new(format!(
-                    "{} kWh \u{00b7} {}",
-                    fmt_dec(snap.wh / 1000.0, 2),
-                    fmt_dur(snap.dur_s)
-                ))
-                .font(font_ui(TYPE_XS))
-                .color(pal.ink_faint),
-            );
-        }
-
-        // Cell 2: Monthly Budget
-        let c1 = cell_rect(1);
-        let budget_resp = ui
-            .interact(c1, egui::Id::new("rail_budget_cell"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if budget_resp.hovered() {
-            ui.painter().rect_filled(c1, Rounding::ZERO, pal.hover.gamma_multiply(0.50));
-        }
-        {
-            let mut cui =
-                ui.new_child(egui::UiBuilder::new().max_rect(c1.shrink2(Vec2::new(14.0, 9.0))));
-            cui.spacing_mut().item_spacing.y = 2.0;
-            cui.label(
-                RichText::new(t("Monatsbudget", "Monthly budget"))
-                    .font(font_ui(TYPE_SM))
-                    .color(pal.ink_muted),
-            );
-            if let Some(ref b) = budget {
-                let pct_col = if b.peak_share >= 1.0 {
-                    pal.danger
-                } else if b.peak_share >= 0.80 {
-                    pal.warn
-                } else {
-                    pal.ok
-                };
-                cui.label(
-                    RichText::new(format!("{:.0} %", b.share * 100.0))
-                        .font(font_semi(TYPE_LG))
-                        .color(pct_col),
-                );
-                cui.label(
-                    RichText::new(format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)))
-                        .font(font_ui(TYPE_XS))
-                        .color(pal.ink_faint),
-                );
-            } else {
-                cui.label(
-                    RichText::new("\u{2013}")
-                        .font(font_semi(TYPE_LG))
-                        .color(pal.ink_muted),
-                );
-                cui.label(
-                    RichText::new(t("festlegen", "set limit"))
-                        .font(font_ui(TYPE_XS))
-                        .color(pal.action),
-                );
-            }
-        }
-        if budget_resp.clicked() {
-            if budget.is_some() {
-                self.switch_tab(ActiveTab::Sessions);
-            } else {
-                self.switch_tab(ActiveTab::Settings);
-            }
-        }
-
-        // Cell 3: Spikes
-        let c2 = cell_rect(2);
-        let spike_resp = ui
-            .interact(c2, egui::Id::new("rail_spike_cell"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if spike_resp.hovered() {
-            ui.painter().rect_filled(c2, Rounding::ZERO, pal.hover.gamma_multiply(0.50));
-        }
-        {
-            let mut cui =
-                ui.new_child(egui::UiBuilder::new().max_rect(c2.shrink2(Vec2::new(14.0, 9.0))));
-            cui.spacing_mut().item_spacing.y = 2.0;
-            cui.label(
-                RichText::new(t("Spitzen", "Spikes"))
-                    .font(font_ui(TYPE_SM))
-                    .color(pal.ink_muted),
-            );
-            if let Some(ref sp) = snap.latest_spike {
-                cui.label(
-                    RichText::new(format!("{:.0} W", sp.peak))
-                        .font(font_semi(TYPE_LG))
-                        .color(pal.warn),
-                );
-                cui.label(
-                    RichText::new(format!("{} \u{00b7} {}", fmt_clock(sp.start), sp.label))
-                        .font(font_ui(TYPE_XS))
-                        .color(pal.ink_faint),
-                );
-            } else {
-                cui.label(
-                    RichText::new(t("Stabil", "Calm"))
-                        .font(font_semi(TYPE_LG))
-                        .color(pal.ok),
-                );
-                cui.label(
-                    RichText::new(t("0 Spikes", "0 spikes"))
-                        .font(font_ui(TYPE_XS))
-                        .color(pal.ink_faint),
-                );
-            }
-        }
-        if spike_resp.clicked() {
-            self.open_spike_idx = snap.latest_spike.as_ref().map(|s| s.idx);
-            self.switch_tab(ActiveTab::Spikes);
-        }
-
-        // Full-bleed hairline divider 2
-        self.draw_full_hairline(ui, pal);
-
-        // ZONE 3: Hairline Components Breakdown (Hover-Card 3px row pattern)
-        egui::Frame::none()
-            .inner_margin(Margin {
-                left: 16.0,
-                right: 16.0,
-                top: 12.0,
-                bottom: 10.0,
-            })
-            .show(ui, |ui| {
-                let gpu_str = self
-                    .reading
-                    .gpu_util
-                    .map(|u| format!("{:.0} %", u))
-                    .unwrap_or_else(|| "\u{2013}".to_string());
-                let temp_str = self
-                    .reading
-                    .gpu_temp
-                    .filter(|v| v.is_finite())
-                    .map(|t| format!(" \u{00b7} {:.0} \u{00b0}C", t))
-                    .unwrap_or_default();
-                let telem = format!("CPU {:.0} % \u{00b7} GPU {}{}", self.reading.util, gpu_str, temp_str);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t("Komponenten", "Components"))
-                            .font(font_semi(TYPE_MD))
-                            .color(pal.ink),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(telem)
-                                .font(font_ui(TYPE_XS))
-                                .color(pal.ink_muted),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-                self.render_breakdown_rows(ui, pal, false);
-            });
-    }
-
-    // =========================================================================
-    // 3. ULTRAWIDE COCKPIT (730 x 500 True 2-Column Zero-Scroll!)
+    // 2. HORIZON / ULTRAWIDE COCKPIT (804 x 316 / 520 True 2-Column Zero-Scroll!)
     // =========================================================================
     fn render_tab_live_cockpit(
         &mut self,
@@ -1395,18 +1137,8 @@ impl StromWidgetApp {
     // SHARED NATIV+ BUILDING BLOCKS
     // =========================================================================
 
-    /// Full-width 1px hairline divider (for Silent Telemetry Rail).
-    fn draw_full_hairline(&self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let w = ui.available_width();
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-        ui.painter().line_segment(
-            [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
-            Stroke::new(1.0_f32, pal.rule),
-        );
-    }
-
     /// Hero live figures row: Left = Label + EU Badge + Large Watts, Right = Label + ct/h.
-    fn render_hero_row(
+    pub(crate) fn render_hero_row(
         &self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
@@ -1534,7 +1266,7 @@ impl StromWidgetApp {
 
     /// Stacked multi-color split bar + 5 crisp graphic bar rows:
     /// `[7px dot] Name | [rounded horizontal bar in category color] | 34 W | [✓ Measured / ~ Estimated]`
-    fn render_breakdown_rows(&self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
+    pub(crate) fn render_breakdown_rows(&self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
         let r = &self.reading;
         let mon_label = if r.monitor_factor <= 0.05 {
             t("Monitore (aus)", "Monitors (off)").to_string()
@@ -1918,12 +1650,12 @@ mod tests {
     #[test]
     fn cockpit_730x500_stays_zero_scroll_and_trio_truncates_long_spike_label() {
         let (mut app, dir) = crate::ui::flyout::make_test_app("cockpit-zero-scroll");
-        app.settings.theme = "cockpit".into();
+        app.settings.theme = "horizon".into();
         app.settings.lang = "de".into();
         app.settings.monthly_budget = 25.0;
         let ctx = egui::Context::default();
         StromWidgetApp::configure_fonts(&ctx);
-        let pal = ThemePalette::for_id("cockpit");
+        let pal = ThemePalette::for_id("horizon");
 
         // 1. Cockpit 730x500 must fit completely without vertical scrolling (content bottom <= 500.0)
         let mut content_bottom = 0.0_f32;
