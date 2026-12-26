@@ -378,7 +378,28 @@ impl StromWidgetApp {
             }
 
             if let Some(ref view) = self.hist_period_cache {
-                ui.painter().text(
+                let period_labels = [
+                    t("Tag", "Day"),
+                    t("Woche", "Week"),
+                    t("Monat", "Month"),
+                    t("Jahr", "Year"),
+                ];
+                let seg_est_w: f32 = period_labels
+                    .iter()
+                    .map(|l| {
+                        ui.painter()
+                            .layout_no_wrap((*l).to_string(), font_semi(TYPE_SM), pal.ink)
+                            .size()
+                            .x
+                            + 16.0
+                    })
+                    .sum::<f32>()
+                    + 12.0;
+                let title_clip = Rect::from_min_max(
+                    row.min,
+                    Pos2::new((row.right() - seg_est_w - 8.0).max(row.left() + 60.0), row.bottom()),
+                );
+                ui.painter().with_clip_rect(title_clip).text(
                     Pos2::new(row.left(), row.center().y),
                     egui::Align2::LEFT_CENTER,
                     &view.label,

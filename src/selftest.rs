@@ -42,8 +42,8 @@ struct ShotSpec {
     landscape: bool,
 }
 
-/// Complete v2.4 Nativ+ shot matrix covering all 3 strip variants, all 4 skin families, light
-/// variants, and every key expanded tab (15 verified PNGs).
+/// Complete Pulse x Horizon shot matrix covering all 3 strip variants, 5 main layout captures,
+/// and 7 drill-down / Claude states (15 verified PNGs).
 const SHOTS: [ShotSpec; 15] = [
     ShotSpec {
         name: "compact-strip",
@@ -56,7 +56,7 @@ const SHOTS: [ShotSpec; 15] = [
         landscape: true,
     },
     ShotSpec {
-        name: "strip-rail",
+        name: "strip-minimal",
         skin: "pulse",
         expanded: false,
         tab: ActiveTab::Live,
@@ -66,7 +66,7 @@ const SHOTS: [ShotSpec; 15] = [
         landscape: true,
     },
     ShotSpec {
-        name: "strip-cockpit",
+        name: "strip-sparkline",
         skin: "horizon",
         expanded: false,
         tab: ActiveTab::Live,
@@ -81,8 +81,8 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Live,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -91,38 +91,28 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Live,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
-        name: "skin-rail",
-        skin: "pulse",
-        expanded: true,
-        tab: ActiveTab::Live,
-        open_claude: false,
-        min_w: 400,
-        min_h: 480,
-        landscape: true,
-    },
-    ShotSpec {
-        name: "skin-cockpit",
+        name: "skin-horizon",
         skin: "horizon",
         expanded: true,
         tab: ActiveTab::Live,
         open_claude: false,
-        min_w: 580,
-        min_h: 280,
+        min_w: 660,
+        min_h: 260,
         landscape: true,
     },
     ShotSpec {
-        name: "skin-cockpit-light",
+        name: "skin-horizon-light",
         skin: "horizon_light",
         expanded: true,
         tab: ActiveTab::Live,
         open_claude: false,
-        min_w: 580,
-        min_h: 280,
+        min_w: 660,
+        min_h: 260,
         landscape: true,
     },
     ShotSpec {
@@ -141,8 +131,8 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Sessions,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -151,8 +141,8 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Net,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -161,8 +151,8 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::System,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -171,8 +161,8 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Settings,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -181,8 +171,18 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Summary,
         open_claude: false,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
+        landscape: true,
+    },
+    ShotSpec {
+        name: "horizon-history",
+        skin: "horizon",
+        expanded: true,
+        tab: ActiveTab::Sessions,
+        open_claude: false,
+        min_w: 660,
+        min_h: 420,
         landscape: true,
     },
     ShotSpec {
@@ -191,11 +191,40 @@ const SHOTS: [ShotSpec; 15] = [
         expanded: true,
         tab: ActiveTab::Live,
         open_claude: true,
-        min_w: 360,
-        min_h: 480,
+        min_w: 480,
+        min_h: 420,
         landscape: true,
     },
 ];
+
+fn spec_claude_extra_h(spec: ShotSpec) -> i32 {
+    if spec.open_claude {
+        crate::ui::flyout::claude_dock_reserve(true, true).ceil() as i32
+    } else {
+        0
+    }
+}
+
+fn shot_is_resize_step(prev: ShotSpec, cur: ShotSpec) -> bool {
+    if prev.expanded != cur.expanded {
+        return true;
+    }
+    if !cur.expanded {
+        return prev.name != cur.name
+            || theme::skin_layout(prev.skin) != theme::skin_layout(cur.skin);
+    }
+    let prev_sz = theme::expanded_window_size_for_state(
+        prev.skin,
+        prev.tab == ActiveTab::Live,
+        spec_claude_extra_h(prev),
+    );
+    let cur_sz = theme::expanded_window_size_for_state(
+        cur.skin,
+        cur.tab == ActiveTab::Live,
+        spec_claude_extra_h(cur),
+    );
+    prev_sz != cur_sz || theme::skin_layout(prev.skin) != theme::skin_layout(cur.skin)
+}
 
 /// Creates a clean, unique temporary directory to isolate `%APPDATA%` during `--self-test-screenshots`.
 pub(crate) fn create_isolated_appdata_dir() -> PathBuf {
@@ -410,6 +439,9 @@ pub(crate) fn validate_saved_png(
 
 impl StromWidgetApp {
     fn apply_selftest_step(&mut self, ctx: &egui::Context, spec: ShotSpec) {
+        let prev_tab = self.active_tab;
+        let prev_claude = self.claude_bar_open;
+
         self.claude_bar_open = false;
         {
             let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
@@ -431,12 +463,12 @@ impl StromWidgetApp {
         }
 
         // Showcase modular strip presets cleanly across the 3 strip captures:
-        // - compact-strip: default modular strip (Watts + Cost + CPU/RAM + Net, no sparkline)
-        // - strip-rail: compact Rail (Watts + Cost only) proving live modular shrinking
-        // - strip-cockpit: full Cockpit with optional 45 s Watt-Kurve enabled
+        // - compact-strip: default modular strip (Watts + Cost + CPU/RAM + GPU + Disk + Net, no sparkline)
+        // - strip-minimal: Watts + Cost only proving live modular shrinking
+        // - strip-sparkline: full Horizon strip with optional 45 s Watt-Kurve enabled
         let prev_mods = self.settings.strip_modules();
         match spec.name {
-            "strip-rail" => {
+            "strip-minimal" => {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = false;
                 self.settings.strip_gpu = false;
@@ -444,7 +476,7 @@ impl StromWidgetApp {
                 self.settings.strip_net = false;
                 self.settings.strip_sparkline = false;
             }
-            "strip-cockpit" => {
+            "strip-sparkline" => {
                 self.settings.strip_cost = true;
                 self.settings.strip_cpu_ram = true;
                 self.settings.strip_gpu = true;
@@ -482,9 +514,11 @@ impl StromWidgetApp {
             };
         }
 
+        let geometry_relevant_change =
+            skin_changed || mods_changed || prev_tab != spec.tab || prev_claude != spec.open_claude;
         if self.expanded != spec.expanded {
             self.toggle_expand(ctx, Some(spec.expanded));
-        } else if skin_changed || mods_changed {
+        } else if geometry_relevant_change {
             self.sync_window_geometry(ctx, true);
         }
     }
@@ -696,7 +730,7 @@ impl StromWidgetApp {
 
         // Wait until the viewport has actually resized to the active skin's target logical
         // dimensions (with a bounded 2.5 s fallback for tiny clamped screens) plus >= 3 settled
-        // frames so multi-skin transitions (Instrument 460x720, Rail 490x650, Cockpit 730x500,
+        // frames so multi-skin transitions (Pulse 596x536, Horizon 804x316 / 804x520,
         // Label 460x740, and all 3 strips) never capture a stale pre-resize frame.
         let step_idx = self.self_test_step as usize;
         let cur_sz = ctx.screen_rect().size();
@@ -713,9 +747,8 @@ impl StromWidgetApp {
 
         let is_resize_step = if step_idx == 0 {
             true
-        } else if let (Some(prev), Some(cur)) = (SHOTS.get(step_idx - 1), SHOTS.get(step_idx)) {
-            prev.expanded != cur.expanded
-                || theme::skin_layout(prev.skin) != theme::skin_layout(cur.skin)
+        } else if let (Some(&prev), Some(&cur)) = (SHOTS.get(step_idx - 1), SHOTS.get(step_idx)) {
+            shot_is_resize_step(prev, cur)
         } else {
             false
         };
@@ -1507,25 +1540,26 @@ mod tests {
         assert_eq!(SHOTS.len(), 15);
         let expected_names = [
             "compact-strip",
-            "strip-rail",
-            "strip-cockpit",
+            "strip-minimal",
+            "strip-sparkline",
             "expanded-live",
             "brand-light-live",
-            "skin-rail",
-            "skin-cockpit",
-            "skin-cockpit-light",
+            "skin-horizon",
+            "skin-horizon-light",
             "skin-label",
             "history",
             "network",
             "system-ports",
             "settings",
             "summary",
+            "horizon-history",
             "claude-open",
         ];
         let got_names: Vec<&str> = SHOTS.iter().map(|s| s.name).collect();
         assert_eq!(got_names, expected_names);
 
-        // Every shot references a canonical skin in THEMES and matches expected orientation.
+        // Every shot references a canonical skin in THEMES and matches expected orientation
+        // using dynamic state-aware window dimensions (`expanded_window_size_for_state`).
         let mut covered_layouts = HashSet::new();
         for spec in SHOTS {
             assert!(
@@ -1537,7 +1571,11 @@ mod tests {
             let layout = theme::skin_layout(spec.skin);
             covered_layouts.insert(layout as u8);
             if spec.expanded {
-                let (ew, eh) = theme::expanded_window_size(spec.skin);
+                let (ew, eh) = theme::expanded_window_size_for_state(
+                    spec.skin,
+                    spec.tab == ActiveTab::Live,
+                    spec_claude_extra_h(spec),
+                );
                 assert_eq!(
                     spec.landscape,
                     ew > eh,
@@ -1546,12 +1584,56 @@ mod tests {
                     ew,
                     eh
                 );
+                assert!(
+                    ew >= spec.min_w as i32 && eh >= spec.min_h as i32,
+                    "shot '{}' target {}x{} below min {}x{}",
+                    spec.name,
+                    ew,
+                    eh,
+                    spec.min_w,
+                    spec.min_h
+                );
             } else {
                 assert!(spec.landscape, "collapsed strip '{}' must be landscape", spec.name);
             }
         }
         // All 3 skin layout families (Pulse, Horizon, Label) are captured.
         assert_eq!(covered_layouts.len(), 3);
+
+        // Verify Horizon overview (804x316) -> drill-down (804x520) dimensions and resize detection.
+        let horizon_overview = SHOTS.iter().copied().find(|s| s.name == "skin-horizon").unwrap();
+        let horizon_history = SHOTS
+            .iter()
+            .copied()
+            .find(|s| s.name == "horizon-history")
+            .unwrap();
+        assert_eq!(
+            theme::expanded_window_size_for_state(
+                horizon_overview.skin,
+                horizon_overview.tab == ActiveTab::Live,
+                spec_claude_extra_h(horizon_overview),
+            ),
+            (804, 316)
+        );
+        assert_eq!(
+            theme::expanded_window_size_for_state(
+                horizon_history.skin,
+                horizon_history.tab == ActiveTab::Live,
+                spec_claude_extra_h(horizon_history),
+            ),
+            (804, 520)
+        );
+        assert!(shot_is_resize_step(horizon_overview, horizon_history));
+
+        let horizon_claude = ShotSpec {
+            open_claude: true,
+            ..horizon_overview
+        };
+        assert!(shot_is_resize_step(horizon_overview, horizon_claude));
+        assert!(!shot_is_resize_step(
+            SHOTS.iter().copied().find(|s| s.name == "history").unwrap(),
+            SHOTS.iter().copied().find(|s| s.name == "network").unwrap(),
+        ));
     }
 
     #[test]

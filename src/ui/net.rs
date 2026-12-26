@@ -246,7 +246,7 @@ impl StromWidgetApp {
                             pal,
                             &bars,
                             Some(cur_vol / span),
-                            132.0,
+                            156.0,
                             pal.net_down,
                             &fmt_volume,
                         );
@@ -466,25 +466,31 @@ impl StromWidgetApp {
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
         ui.painter()
             .circle_filled(Pos2::new(row.left() + 4.0, row.center().y), 3.5, dot);
-        ui.painter().text(
+        let val_g = ui
+            .painter()
+            .layout_no_wrap(value.to_string(), font_semi(TYPE_MD), pal.ink);
+        let val_w = val_g.size().x;
+        let text_clip = Rect::from_min_max(
+            Pos2::new(row.left() + 14.0, row.top()),
+            Pos2::new((row.right() - val_w - 8.0).max(row.left() + 60.0), row.bottom()),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
             Pos2::new(row.left() + 15.0, row.center().y - 7.5),
             egui::Align2::LEFT_CENTER,
             title,
             font_semi(TYPE_SM),
             pal.ink,
         );
-        ui.painter().text(
+        ui.painter().with_clip_rect(text_clip).text(
             Pos2::new(row.left() + 15.0, row.center().y + 7.5),
             egui::Align2::LEFT_CENTER,
             sub,
             font_ui(TYPE_XS),
             pal.ink_muted,
         );
-        ui.painter().text(
-            Pos2::new(row.right(), row.center().y),
-            egui::Align2::RIGHT_CENTER,
-            value,
-            font_semi(TYPE_MD),
+        ui.painter().galley(
+            Pos2::new(row.right() - val_w, row.center().y - val_g.size().y * 0.5),
+            val_g,
             pal.ink,
         );
     }

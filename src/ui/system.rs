@@ -274,93 +274,106 @@ impl StromWidgetApp {
     ) {
         let wide = skin_layout(&self.settings.theme) == SkinLayout::Horizon;
 
-        // 6-KPI system strip on vertical layouts: 2 calm 3-column rows (CPU/RAM/GPU + Disk/Down/Up)
-        if !wide {
-            let gpu_pct = self.sys_view.gpu.or(self.reading.gpu_util).unwrap_or(0.0);
-            let gpu_w = self.sys_view.gpu_w.unwrap_or(self.reading.parts.gpu.w);
-            let gpu_lbl = if let Some(temp) = self.sys_view.gpu_temp.or(self.reading.gpu_temp) {
-                format!("GPU {:.0} W \u{00b7} {:.0}\u{00b0}", gpu_w, temp)
-            } else {
-                "GPU".to_string()
-            };
-            let disk_total_bps = self.sys_view.disk_read_bps + self.sys_view.disk_write_bps;
-            let disk_active = self.sys_view.disk_active_pct.clamp(0.0, 100.0);
-            let disk_lbl = if disk_active >= 1.0 {
-                format!("Disk \u{00b7} {:.0}%", disk_active)
-            } else {
-                "Disk".to_string()
-            };
+        // 6-KPI system strip: 1 panoramic 6-column row on Horizon (804 px),
+        // or 2 calm 3-column rows on vertical layouts (Pulse 596 px / Label 460 px).
+        let gpu_pct = self.sys_view.gpu.or(self.reading.gpu_util).unwrap_or(0.0);
+        let gpu_w = self.sys_view.gpu_w.unwrap_or(self.reading.parts.gpu.w);
+        let gpu_lbl = if let Some(temp) = self.sys_view.gpu_temp.or(self.reading.gpu_temp) {
+            format!("GPU {:.0} W \u{00b7} {:.0}\u{00b0}", gpu_w, temp)
+        } else {
+            "GPU".to_string()
+        };
+        let disk_total_bps = self.sys_view.disk_read_bps + self.sys_view.disk_write_bps;
+        let disk_active = self.sys_view.disk_active_pct.clamp(0.0, 100.0);
+        let disk_lbl = if disk_active >= 1.0 {
+            format!("Disk \u{00b7} {:.0}%", disk_active)
+        } else {
+            "Disk".to_string()
+        };
 
-            let row1 = [
-                (
-                    "CPU".to_string(),
-                    format!("{:.0}%", self.sys_view.cpu),
-                    (self.sys_view.cpu / 100.0) as f32,
-                    pal.cat_cpu,
-                    pct_color(self.sys_view.cpu, pal),
-                ),
-                (
-                    "RAM".to_string(),
-                    format!("{:.0}%", self.sys_view.ram),
-                    (self.sys_view.ram / 100.0) as f32,
-                    pal.cat_ram,
-                    pct_color(self.sys_view.ram, pal),
-                ),
-                (
-                    gpu_lbl,
-                    format!("{:.0}%", gpu_pct),
-                    (gpu_pct / 100.0) as f32,
-                    pal.cat_gpu,
-                    pct_color(gpu_pct, pal),
-                ),
-            ];
-            let row2 = [
-                (
-                    disk_lbl,
-                    fmt_rate(disk_total_bps),
-                    (disk_active / 100.0) as f32,
-                    pal.cat_disk,
-                    pal.ink,
-                ),
-                (
-                    "\u{2193} Down".to_string(),
-                    fmt_rate(self.sys_view.down),
-                    ((self.sys_view.down / 10_485_760.0) as f32).clamp(0.0, 1.0),
-                    pal.net_down,
-                    pal.ink,
-                ),
-                (
-                    "\u{2191} Up".to_string(),
-                    fmt_rate(self.sys_view.up),
-                    ((self.sys_view.up / 5_242_880.0) as f32).clamp(0.0, 1.0),
-                    pal.net_up,
-                    pal.ink,
-                ),
-            ];
+        let all_kpis = [
+            (
+                "CPU".to_string(),
+                format!("{:.0}%", self.sys_view.cpu),
+                (self.sys_view.cpu / 100.0) as f32,
+                pal.cat_cpu,
+                pct_color(self.sys_view.cpu, pal),
+            ),
+            (
+                "RAM".to_string(),
+                format!("{:.0}%", self.sys_view.ram),
+                (self.sys_view.ram / 100.0) as f32,
+                pal.cat_ram,
+                pct_color(self.sys_view.ram, pal),
+            ),
+            (
+                gpu_lbl,
+                format!("{:.0}%", gpu_pct),
+                (gpu_pct / 100.0) as f32,
+                pal.cat_gpu,
+                pct_color(gpu_pct, pal),
+            ),
+            (
+                disk_lbl,
+                fmt_rate(disk_total_bps),
+                (disk_active / 100.0) as f32,
+                pal.cat_disk,
+                pal.ink,
+            ),
+            (
+                "\u{2193} Down".to_string(),
+                fmt_rate(self.sys_view.down),
+                ((self.sys_view.down / 10_485_760.0) as f32).clamp(0.0, 1.0),
+                pal.net_down,
+                pal.ink,
+            ),
+            (
+                "\u{2191} Up".to_string(),
+                fmt_rate(self.sys_view.up),
+                ((self.sys_view.up / 5_242_880.0) as f32).clamp(0.0, 1.0),
+                pal.net_up,
+                pal.ink,
+            ),
+        ];
 
-            for (row_idx, figures) in [row1, row2].iter().enumerate() {
+        let draw_kpi_cell = |ui: &mut egui::Ui,
+                             (lbl, val, share, col, num_col): &(String, String, f32, Color32, Color32)| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(lbl)
+                        .font(font_ui(TYPE_XS))
+                        .color(pal.ink_muted),
+                )
+                .truncate(),
+            );
+            ui.label(
+                RichText::new(val)
+                    .font(font_semi(TYPE_MD))
+                    .color(*num_col),
+            );
+            let (bar, _) = ui.allocate_exact_size(
+                Vec2::new((ui.available_width() - 6.0).max(12.0), 3.0),
+                Sense::hover(),
+            );
+            draw_hover_row_bar(ui.painter(), bar, *share, *col, pal);
+        };
+
+        if wide {
+            ui.columns(6, |cols| {
+                for (i, fig) in all_kpis.iter().enumerate() {
+                    draw_kpi_cell(&mut cols[i], fig);
+                }
+            });
+            ui.add_space(8.0);
+        } else {
+            for (row_idx, figures) in [&all_kpis[0..3], &all_kpis[3..6]].iter().enumerate() {
                 if row_idx > 0 {
                     ui.add_space(7.0);
                 }
                 ui.columns(3, |cols| {
-                    for (i, (lbl, val, share, col, num_col)) in figures.iter().enumerate() {
-                        let ui = &mut cols[i];
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new(lbl)
-                                .font(font_ui(TYPE_XS))
-                                .color(pal.ink_muted),
-                        );
-                        ui.label(
-                            RichText::new(val)
-                                .font(font_semi(TYPE_MD))
-                                .color(*num_col),
-                        );
-                        let (bar, _) = ui.allocate_exact_size(
-                            Vec2::new((ui.available_width() - 6.0).max(12.0), 3.0),
-                            Sense::hover(),
-                        );
-                        draw_hover_row_bar(ui.painter(), bar, *share, *col, pal);
+                    for (i, fig) in figures.iter().enumerate() {
+                        draw_kpi_cell(&mut cols[i], fig);
                     }
                 });
             }
@@ -1383,7 +1396,7 @@ fn render_processes_card(
             .fold(1024.0_f64, f64::max) as f32;
         let sort_bar_col = sort_accent(*state.proc_sort);
 
-        let max_list_h = if compact { 250.0 } else { 320.0 };
+        let max_list_h = if compact { 210.0 } else { 320.0 };
         egui::ScrollArea::vertical()
             .id_salt("sys_proc_list")
             .max_height(max_list_h)

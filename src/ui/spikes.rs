@@ -14,7 +14,7 @@ use eframe::egui::{self, Align, CursorIcon, Layout, Margin, RichText, Rounding, 
 
 impl StromWidgetApp {
     pub(crate) fn render_tab_spikes(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        if flat_action_button(ui, t("\u{2190} Jetzt", "\u{2190} Now"), pal, false).clicked() {
+        if flat_action_button(ui, t("\u{2190} Zur\u{00fc}ck", "\u{2190} Back"), pal, false).clicked() {
             self.switch_tab(ActiveTab::Live);
         }
         ui.add_space(6.0);
