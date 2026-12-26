@@ -47,12 +47,12 @@ fn fmt_moment_metrics(app: &MomentApp) -> String {
 }
 
 fn moment_hw_parts(pm: &PinnedChartMoment) -> Option<String> {
-    match (pm.cpu, pm.gpu) {
-        (Some(c), Some(g)) if c > 0.0 || g > 0.0 => {
-            Some(format!("CPU {:.0} W \u{00b7} GPU {:.0} W", c, g))
-        }
-        (Some(c), None) if c > 0.0 => Some(format!("CPU {:.0} W", c)),
-        (None, Some(g)) if g > 0.0 => Some(format!("GPU {:.0} W", g)),
+    let cpu = pm.cpu.filter(|v| v.is_finite() && *v > 0.0);
+    let gpu = pm.gpu.filter(|v| v.is_finite() && *v > 0.0);
+    match (cpu, gpu) {
+        (Some(c), Some(g)) => Some(format!("CPU {:.0} W \u{00b7} GPU {:.0} W", c, g)),
+        (Some(c), None) => Some(format!("CPU {:.0} W", c)),
+        (None, Some(g)) => Some(format!("GPU {:.0} W", g)),
         _ => None,
     }
 }
@@ -244,8 +244,18 @@ impl StromWidgetApp {
         let mut close_pin = false;
         let mut ask_claude_q: Option<(String, String)> = None;
 
-        let cost_h = format!("{}/h", fmt_money_ct(pm.ct_h));
-        let header_txt = format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(pm.t), pm.w, cost_h);
+        let safe_w = if pm.w.is_finite() && pm.w >= 0.0 {
+            pm.w
+        } else {
+            0.0
+        };
+        let safe_ct_h = if pm.ct_h.is_finite() && pm.ct_h >= 0.0 {
+            pm.ct_h
+        } else {
+            0.0
+        };
+        let cost_h = format!("{}/h", fmt_money_ct(safe_ct_h));
+        let header_txt = format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(pm.t), safe_w, cost_h);
         let sub_parts = moment_hw_parts(pm);
 
         let inset_stroke = if pal.is_light {
@@ -454,7 +464,8 @@ impl StromWidgetApp {
         };
         let axis_col = faint(pal);
         let y_of = |w: f64| {
-            plot_rect.bottom() - (w / max_scale).clamp(0.0, 1.0) as f32 * plot_rect.height()
+            let safe = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+            plot_rect.bottom() - (safe / max_scale).clamp(0.0, 1.0) as f32 * plot_rect.height()
         };
 
         let mut v = 0.0;
@@ -570,6 +581,9 @@ impl StromWidgetApp {
         let mut peak_bucket: Option<(usize, f64)> = None;
         for (i, b) in buckets.iter().enumerate() {
             if let Some(ref bk) = *b {
+                if !bk.w.is_finite() || bk.w < 0.0 {
+                    continue;
+                }
                 sum_w += bk.w;
                 count_b += 1;
                 if peak_bucket.is_none_or(|(_, prev_w)| bk.w > prev_w) {
@@ -656,23 +670,25 @@ impl StromWidgetApp {
         // Horizontal dashed average line across filled buckets.
         if count_b >= 2 {
             let avg_w = sum_w / count_b as f64;
-            let avg_y = y_of(avg_w);
-            painter.extend(Shape::dashed_line(
-                &[
-                    Pos2::new(plot_rect.left(), avg_y),
-                    Pos2::new(plot_rect.right(), avg_y),
-                ],
-                Stroke::new(1.0_f32, pal.ink_muted.gamma_multiply(0.65)),
-                3.0,
-                3.0,
-            ));
-            painter.text(
-                Pos2::new(plot_rect.right() - 2.0, avg_y - 2.0),
-                egui::Align2::RIGHT_BOTTOM,
-                tr!("\u{00d8} {:.0} W", "avg {:.0} W", avg_w),
-                font_ui(TYPE_XS),
-                pal.ink_muted,
-            );
+            if avg_w.is_finite() {
+                let avg_y = y_of(avg_w);
+                painter.extend(Shape::dashed_line(
+                    &[
+                        Pos2::new(plot_rect.left(), avg_y),
+                        Pos2::new(plot_rect.right(), avg_y),
+                    ],
+                    Stroke::new(1.0_f32, pal.ink_muted.gamma_multiply(0.65)),
+                    3.0,
+                    3.0,
+                ));
+                painter.text(
+                    Pos2::new(plot_rect.right() - 2.0, avg_y - 2.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    tr!("\u{00d8} {:.0} W", "avg {:.0} W", avg_w),
+                    font_ui(TYPE_XS),
+                    pal.ink_muted,
+                );
+            }
         }
 
         // Draw subtle accent guide line for an actively pinned chart moment.
@@ -708,12 +724,22 @@ impl StromWidgetApp {
         };
 
         let clicked_moment = clicked.and_then(find_nearest_bucket).map(|(_, bk)| {
-            let ct_h = (bk.w / 1000.0) * self.settings.price_ct;
+            let safe_w = if bk.w.is_finite() && bk.w >= 0.0 {
+                bk.w
+            } else {
+                0.0
+            };
+            let price = if self.settings.price_ct.is_finite() && self.settings.price_ct >= 0.0 {
+                self.settings.price_ct
+            } else {
+                0.0
+            };
+            let ct_h = (safe_w / 1000.0) * price;
             PinnedChartMoment {
                 t: bk.t,
-                w: bk.w,
-                cpu: bk.cpu,
-                gpu: bk.gpu,
+                w: safe_w,
+                cpu: bk.cpu.filter(|v| v.is_finite() && *v >= 0.0),
+                gpu: bk.gpu.filter(|v| v.is_finite() && *v >= 0.0),
                 ct_h,
                 top: bk.top.clone(),
             }
@@ -781,18 +807,35 @@ impl StromWidgetApp {
             Stroke::new(1.8_f32, if is_brand() { curve_col } else { load_color(bk.w, pal) }),
         );
 
-        let ct_h = (bk.w / 1000.0) * self.settings.price_ct;
+        let safe_bw = if bk.w.is_finite() && bk.w >= 0.0 {
+            bk.w
+        } else {
+            0.0
+        };
+        let price = if self.settings.price_ct.is_finite() && self.settings.price_ct >= 0.0 {
+            self.settings.price_ct
+        } else {
+            0.0
+        };
+        let ct_h = (safe_bw / 1000.0) * price;
         let cost_h = format!("{}/h", fmt_money_ct(ct_h));
-        let tip = match (bk.cpu, bk.gpu) {
-            (Some(c), Some(g)) if c > 0.0 || g > 0.0 => format!(
+        let cpu_f = bk.cpu.filter(|v| v.is_finite() && *v > 0.0);
+        let gpu_f = bk.gpu.filter(|v| v.is_finite() && *v > 0.0);
+        let tip = match (cpu_f, gpu_f) {
+            (Some(c), Some(g)) => format!(
                 "{} \u{00b7} {:.0} W \u{00b7} CPU {:.0} W \u{00b7} GPU {:.0} W \u{00b7} {}",
                 fmt_clock(bk.t),
-                bk.w,
+                safe_bw,
                 c,
                 g,
                 cost_h
             ),
-            _ => format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(bk.t), bk.w, cost_h),
+            _ => format!(
+                "{} \u{00b7} {:.0} W \u{00b7} {}",
+                fmt_clock(bk.t),
+                safe_bw,
+                cost_h
+            ),
         };
         let label = painter.layout_no_wrap(tip, font_semi(TYPE_SM), pal.ink);
 
@@ -921,5 +964,26 @@ mod tests {
         let arch_q = format_pinned_moment_prompt(&pm_no_hw, Some("Session 10:00\u{2013}12:00"));
         assert!(!arch_q.contains("(-)"), "unexpected dash placeholder: {arch_q}");
         assert!(arch_q.contains("Session 10:00\u{2013}12:00"));
+    }
+
+    #[test]
+    fn chart_max_scale_and_hw_parts_guard_non_finite_values() {
+        let pts = vec![
+            ChartPoint { t: 1000, w: f64::NAN, cpu: Some(f64::NAN), gpu: Some(f64::INFINITY), top: Vec::new() },
+            ChartPoint { t: 2000, w: f64::INFINITY, cpu: None, gpu: None, top: Vec::new() },
+            ChartPoint { t: 3000, w: -50.0, cpu: None, gpu: None, top: Vec::new() },
+        ];
+        let scale = chart_max_scale(&pts);
+        assert!(scale.is_finite() && scale >= 200.0);
+
+        let pm = PinnedChartMoment {
+            t: 1_700_000_000_000,
+            w: f64::NAN,
+            cpu: Some(f64::INFINITY),
+            gpu: Some(f64::NAN),
+            ct_h: f64::NAN,
+            top: Vec::new(),
+        };
+        assert!(moment_hw_parts(&pm).is_none());
     }
 }

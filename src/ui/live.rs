@@ -496,7 +496,8 @@ impl StromWidgetApp {
     ) {
         match skin_layout(&self.settings.theme) {
             SkinLayout::Horizon => self.render_tab_live_cockpit(ui, ctx, pal),
-            SkinLayout::Pulse | SkinLayout::Label => {
+            SkinLayout::Pulse => self.render_pulse_overview(ui, ctx, pal),
+            SkinLayout::Label => {
                 self.render_tab_live_vertical(ui, pal);
             }
         }
@@ -1720,6 +1721,44 @@ mod tests {
             },
         );
         assert!(trio_h <= 75.0, "Metric trio exceeded expected height: {trio_h:.1}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_tab_live_dispatches_pulse_cleanly() {
+        let (mut app, dir) = crate::ui::flyout::make_test_app("live-pulse-dispatch");
+        app.settings.theme = "pulse".into();
+        app.settings.lang = "de".into();
+        app.settings.monthly_budget = 45.0;
+        let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
+        let pal = ThemePalette::for_id("pulse");
+        let mut content_bottom = 0.0_f32;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(596.0, 536.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(pal.ground))
+                    .show(ctx, |ui| {
+                        let mut body_ui = ui.new_child(
+                            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                Pos2::new(14.0, 54.0),
+                                Vec2::new(568.0, 472.0),
+                            )),
+                        );
+                        app.render_tab_live(&mut body_ui, ctx, &pal);
+                        content_bottom = body_ui.min_rect().bottom() + 10.0;
+                    });
+            },
+        );
+        assert!(!out.shapes.is_empty());
+        assert!(
+            content_bottom <= 536.0,
+            "Pulse via render_tab_live overflowed: {content_bottom:.1} > 536.0"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
