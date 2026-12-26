@@ -863,12 +863,11 @@ pub(crate) fn render_drilldown_topbar(
                 pal.ink_muted
             };
             let bg_col = if active {
-                let c = pal
-                    .action
-                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 });
+                let a = if pal.is_light { 0.11 } else { 0.14 };
+                let c = pal.action.gamma_multiply(a);
                 ui.painter()
                     .rect_filled(t_rect, Rounding::same(RADIUS_PILL), c);
-                c
+                pal.ground.lerp_to_gamma(pal.action, a)
             } else if resp.hovered() {
                 ui.painter()
                     .rect_filled(t_rect, Rounding::same(RADIUS_PILL), pal.hover);
