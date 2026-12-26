@@ -11,13 +11,12 @@
 
 use crate::format::{fmt_euro, fmt_money_ct, fmt_rate};
 use crate::theme::{
-    draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, number_color,
-    skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
+    draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, font_semi, font_ui,
+    number_color, skin_layout, SkinLayout, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::{taskbar, StromWidgetApp};
-use eframe::egui::{
-    self, Color32, CursorIcon, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2,
-};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
 /// Draws a sleek filled SVG-style mini-sparkline inside `rect` from up to the last 24 watt samples.
 pub(crate) fn draw_mini_sparkline(
@@ -119,7 +118,11 @@ impl StromWidgetApp {
         let low_battery = on_battery && self.reading.battery.percent.is_some_and(|p| p <= 20);
 
         // Subtle 1px top highlight sheen along the upper inner edge of the capsule.
-        let radius = if in_taskbar { 8.0 } else { 10.0 };
+        let radius = if in_taskbar {
+            RADIUS_CONTROL
+        } else {
+            RADIUS_CARD
+        };
         draw_top_sheen(ui.painter(), avail, radius, pal.top_sheen);
         if alert {
             ui.painter().rect_stroke(
@@ -182,7 +185,7 @@ impl StromWidgetApp {
                 pal.ok
             };
             let edge_rect = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(3.0, 20.0));
-            painter.rect_filled(edge_rect, Rounding::same(1.5), edge_col);
+            painter.rect_filled(edge_rect, Rounding::same(RADIUS_PILL), edge_col);
             x += 3.0 + 7.5;
         }
 
@@ -192,14 +195,14 @@ impl StromWidgetApp {
         } else {
             TYPE_LG
         };
-        let w_galley = painter.layout_no_wrap(watt_str, FontId::monospace(w_font), num_col);
+        let w_galley = painter.layout_no_wrap(watt_str, font_semi(w_font), num_col);
         let w_w = w_galley.size().x;
         painter.galley(Pos2::new(x, cy - w_galley.size().y * 0.5), w_galley, num_col);
         x += w_w + 2.0;
 
         let u_galley = painter.layout_no_wrap(
             "W".to_string(),
-            FontId::proportional(if size_m || !in_taskbar {
+            font_ui(if size_m || !in_taskbar {
                 TYPE_SM
             } else {
                 TYPE_XS
@@ -243,7 +246,7 @@ impl StromWidgetApp {
             *cur_x += gap;
             painter.line_segment(
                 [Pos2::new(*cur_x, cy - 10.0), Pos2::new(*cur_x, cy + 10.0)],
-                Stroke::new(1.0_f32, pal.rule_strong),
+                Stroke::new(1.0_f32, pal.rule),
             );
             *cur_x += 1.0 + gap;
         };
@@ -252,13 +255,9 @@ impl StromWidgetApp {
         if mods.cost && x + 44.0 < content_right {
             draw_divider(&painter, &mut x);
             let ct_txt = format!("{}/h", fmt_money_ct(ct_per_h));
-            let ct_galley =
-                painter.layout_no_wrap(ct_txt, FontId::monospace(stack_font), pal.ink);
-            let cost_galley = painter.layout_no_wrap(
-                fmt_euro(sess_cost),
-                FontId::monospace(TYPE_XS),
-                pal.ink_muted,
-            );
+            let ct_galley = painter.layout_no_wrap(ct_txt, font_semi(stack_font), pal.ink);
+            let cost_galley =
+                painter.layout_no_wrap(fmt_euro(sess_cost), font_ui(TYPE_XS), pal.ink_muted);
             let min_col_w = if size_m { 58.0 } else { 52.0 };
             let col_w = ct_galley.size().x.max(cost_galley.size().x).max(min_col_w);
             painter.galley(
@@ -283,17 +282,17 @@ impl StromWidgetApp {
                 let ram_col = strip_load_color(self.sys_view.ram, pal);
 
                 let cpu_lbl =
-                    painter.layout_no_wrap("CPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                    painter.layout_no_wrap("CPU".to_string(), font_ui(TYPE_XS), pal.ink_muted);
                 let cpu_val = painter.layout_no_wrap(
                     format!("{:.0}%", self.sys_view.cpu),
-                    FontId::monospace(stack_font),
+                    font_semi(stack_font),
                     cpu_col,
                 );
                 let ram_lbl =
-                    painter.layout_no_wrap("RAM".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                    painter.layout_no_wrap("RAM".to_string(), font_ui(TYPE_XS), pal.ink_muted);
                 let ram_val = painter.layout_no_wrap(
                     format!("{:.0}%", self.sys_view.ram),
-                    FontId::monospace(stack_font),
+                    font_semi(stack_font),
                     ram_col,
                 );
 
@@ -329,10 +328,11 @@ impl StromWidgetApp {
                 }
                 let gpu_pct = self.sys_view.gpu.unwrap_or(0.0);
                 let gpu_col = strip_load_color(gpu_pct, pal);
-                let gl = painter.layout_no_wrap("GPU".to_string(), FontId::monospace(TYPE_XS), pal.ink_muted);
+                let gl =
+                    painter.layout_no_wrap("GPU".to_string(), font_ui(TYPE_XS), pal.ink_muted);
                 let gv = painter.layout_no_wrap(
                     format!("{:.0}", gpu_pct.clamp(0.0, 100.0)),
-                    FontId::monospace(if size_m { TYPE_SM } else { TYPE_MD }),
+                    font_semi(if size_m { TYPE_SM } else { TYPE_MD }),
                     gpu_col,
                 );
                 painter.galley(Pos2::new(x, row1_y - gl.size().y * 0.5), gl, pal.ink_muted);
@@ -346,16 +346,9 @@ impl StromWidgetApp {
             draw_divider(&painter, &mut x);
             let disk_bps = self.sys_view.disk_read_bps + self.sys_view.disk_write_bps;
             let disk_col = strip_load_color(self.sys_view.disk_active_pct, pal);
-            let dl = painter.layout_no_wrap(
-                "Disk".to_string(),
-                FontId::monospace(TYPE_XS),
-                pal.cat_disk,
-            );
-            let dv = painter.layout_no_wrap(
-                fmt_rate(disk_bps),
-                FontId::monospace(stack_font),
-                disk_col,
-            );
+            let dl =
+                painter.layout_no_wrap("Disk".to_string(), font_ui(TYPE_XS), pal.cat_disk);
+            let dv = painter.layout_no_wrap(fmt_rate(disk_bps), font_semi(stack_font), disk_col);
             let col_w = dl.size().x.max(dv.size().x).max(44.0);
             painter.galley(Pos2::new(x, row1_y - dl.size().y * 0.5), dl, pal.cat_disk);
             painter.galley(Pos2::new(x, row2_y - dv.size().y * 0.5), dv, disk_col);
@@ -367,11 +360,8 @@ impl StromWidgetApp {
         if mods.net && x + 46.0 < content_right {
             draw_divider(&painter, &mut x);
             draw_net_arrow(&painter, Pos2::new(x + 2.5, row1_y), true, pal.net_down);
-            let down_g = painter.layout_no_wrap(
-                fmt_rate(self.sys_view.down),
-                FontId::monospace(stack_font),
-                pal.ink,
-            );
+            let down_g =
+                painter.layout_no_wrap(fmt_rate(self.sys_view.down), font_semi(stack_font), pal.ink);
             painter.galley(
                 Pos2::new(x + 9.5, row1_y - down_g.size().y * 0.5),
                 down_g,
@@ -381,7 +371,7 @@ impl StromWidgetApp {
             draw_net_arrow(&painter, Pos2::new(x + 2.5, row2_y), false, pal.net_up);
             let up_g = painter.layout_no_wrap(
                 fmt_rate(self.sys_view.up),
-                FontId::monospace(TYPE_XS),
+                font_ui(TYPE_XS),
                 pal.ink_muted,
             );
             painter.galley(

@@ -15,14 +15,15 @@ use crate::power::{class_of, normalize_psu_rating, CpuSource, GpuSource};
 use crate::theme::{
     card, class_bg_color, draw_battery_icon, draw_check_icon, draw_class_arrow,
     draw_class_arrow_outlined, draw_moon_icon, draw_power_icon, draw_status_badge,
-    draw_warn_triangle_icon, draw_wave_icon, faint, is_brand, number_color, skin_layout,
-    SkinLayout, StatusIcon, ThemePalette, TYPE_2XL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
+    draw_warn_triangle_icon, draw_wave_icon, faint, font_semi, font_ui, is_brand, number_color,
+    skin_layout, SkinLayout, StatusIcon, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    TYPE_2XL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
-use crate::ui::{draw_meter_bar, two_columns};
+use crate::ui::{draw_hover_row_bar, two_columns};
 use crate::{ActiveTab, StromWidgetApp};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
-    Sense, Stroke, Vec2, ViewportCommand,
+    self, Align, Color32, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense,
+    Stroke, Vec2, ViewportCommand,
 };
 
 /// Gap between the segments of the stacked bar.
@@ -275,7 +276,7 @@ impl StromWidgetApp {
             egui::Frame::none()
                 .fill(bg)
                 .stroke(Stroke::new(1.0_f32, border))
-                .rounding(Rounding::same(8.0))
+                .rounding(Rounding::same(RADIUS_CONTROL))
                 .inner_margin(Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -289,8 +290,7 @@ impl StromWidgetApp {
                                 "High load ({:.0} W)",
                                 self.reading.watts
                             ))
-                            .font(FontId::proportional(TYPE_SM))
-                            .strong()
+                            .font(font_semi(TYPE_SM))
                             .color(pal.danger),
                         );
                         ui.label(
@@ -299,7 +299,7 @@ impl StromWidgetApp {
                                 "\u{00b7} Limit {:.0} W exceeded (3/3)",
                                 self.settings.high_watt_alert_w
                             ))
-                            .font(FontId::proportional(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.danger),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -313,7 +313,7 @@ impl StromWidgetApp {
                             if !right_parts.is_empty() {
                                 ui.label(
                                     RichText::new(right_parts.join(" \u{00b7} "))
-                                        .font(FontId::monospace(TYPE_XS))
+                                        .font(font_ui(TYPE_XS))
                                         .color(pal.danger),
                                 );
                             }
@@ -340,7 +340,7 @@ impl StromWidgetApp {
             egui::Frame::none()
                 .fill(pal.input_ground)
                 .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                .rounding(Rounding::same(8.0))
+                .rounding(Rounding::same(RADIUS_CONTROL))
                 .inner_margin(Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -349,7 +349,7 @@ impl StromWidgetApp {
                             "Startphase: Erster Hardware-Messwert wird eingelesen ...",
                             "Starting up: reading first hardware power sample ...",
                         ))
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink_muted),
                     );
                 });
@@ -403,7 +403,7 @@ impl StromWidgetApp {
         egui::Frame::none()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
-            .rounding(Rounding::same(8.0))
+            .rounding(Rounding::same(RADIUS_CONTROL))
             .inner_margin(Margin::symmetric(10.0, 6.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -411,11 +411,7 @@ impl StromWidgetApp {
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::new(16.0, 10.0), Sense::hover());
                     draw_battery_icon(ui.painter(), icon_rect, bat.percent, bat_col);
-                    ui.label(
-                        RichText::new(text)
-                            .font(FontId::monospace(TYPE_SM))
-                            .color(bat_col),
-                    );
+                    ui.label(RichText::new(text).font(font_ui(TYPE_SM)).color(bat_col));
                 });
             });
     }
@@ -532,13 +528,13 @@ impl StromWidgetApp {
 
         ui.add_space(10.0);
 
-        // Card 1: Power Curve with 15m / 1h / Session pill switch & filled area gradient
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        // Power Curve (soft borderless card in dark, ultra-subtle hairline in light — no box cage!)
+        card(ui, pal, RADIUS_CARD, Vec2::new(11.0, 9.0), |ui| {
             self.render_chart_with_options(ui, pal, 102.0, None, false);
         });
         ui.add_space(10.0);
 
-        // Card 2: Consumer Breakdown with split bar & graphic bar rows + micro-icon badges
+        // Consumer Breakdown in the native Win11 Hover-Card row pattern
         let dpms_note = if self.reading.monitor_factor <= 0.05 {
             t("DPMS Aus", "DPMS Off")
         } else if self.reading.monitor_factor < 0.95 {
@@ -556,28 +552,27 @@ impl StromWidgetApp {
                 dpms_note
             )
         };
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        card(ui, pal, RADIUS_CARD, Vec2::new(11.0, 9.0), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Verbraucher-Aufschl\u{00fc}sselung", "Power breakdown"))
-                        .font(FontId::proportional(TYPE_MD))
-                        .strong()
+                        .font(font_semi(TYPE_MD))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(&bd_sub)
-                            .font(FontId::monospace(TYPE_XS))
+                            .font(font_ui(TYPE_XS))
                             .color(pal.ink_muted),
                     );
                 });
             });
-            ui.add_space(7.0);
+            ui.add_space(8.0);
             self.render_breakdown_rows(ui, pal, false);
         });
         ui.add_space(10.0);
 
-        // 3-Column Compact Session / Min-Avg-Max / Spikes strip (matches Obsidian Instrument!)
+        // Box-free 3-Column Metadata Trio between two 1 px hairlines (matches Power Hover Card)
         let snap = self.live_session_snapshot();
         self.render_vertical_metric_trio(ui, pal, &snap);
 
@@ -678,13 +673,12 @@ impl StromWidgetApp {
             cui.spacing_mut().item_spacing.y = 2.0;
             cui.label(
                 RichText::new(t("Sitzung", "Session"))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
             );
             cui.label(
                 RichText::new(fmt_euro(snap.cost))
-                    .font(FontId::monospace(TYPE_LG))
-                    .strong()
+                    .font(font_semi(TYPE_LG))
                     .color(pal.ink),
             );
             cui.label(
@@ -693,7 +687,7 @@ impl StromWidgetApp {
                     fmt_dec(snap.wh / 1000.0, 2),
                     fmt_dur(snap.dur_s)
                 ))
-                .font(FontId::monospace(TYPE_XS))
+                .font(font_ui(TYPE_XS))
                 .color(pal.ink_faint),
             );
         }
@@ -704,7 +698,7 @@ impl StromWidgetApp {
             .interact(c1, egui::Id::new("rail_budget_cell"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if budget_resp.hovered() {
-            ui.painter().rect_filled(c1, Rounding::ZERO, pal.hover.gamma_multiply(0.35));
+            ui.painter().rect_filled(c1, Rounding::ZERO, pal.hover.gamma_multiply(0.50));
         }
         {
             let mut cui =
@@ -712,7 +706,7 @@ impl StromWidgetApp {
             cui.spacing_mut().item_spacing.y = 2.0;
             cui.label(
                 RichText::new(t("Monatsbudget", "Monthly budget"))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
             );
             if let Some(ref b) = budget {
@@ -725,25 +719,23 @@ impl StromWidgetApp {
                 };
                 cui.label(
                     RichText::new(format!("{:.0} %", b.share * 100.0))
-                        .font(FontId::monospace(TYPE_LG))
-                        .strong()
+                        .font(font_semi(TYPE_LG))
                         .color(pct_col),
                 );
                 cui.label(
                     RichText::new(format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)))
-                        .font(FontId::monospace(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             } else {
                 cui.label(
                     RichText::new("\u{2013}")
-                        .font(FontId::monospace(TYPE_LG))
-                        .strong()
+                        .font(font_semi(TYPE_LG))
                         .color(pal.ink_muted),
                 );
                 cui.label(
                     RichText::new(t("festlegen", "set limit"))
-                        .font(FontId::proportional(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.action),
                 );
             }
@@ -762,7 +754,7 @@ impl StromWidgetApp {
             .interact(c2, egui::Id::new("rail_spike_cell"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if spike_resp.hovered() {
-            ui.painter().rect_filled(c2, Rounding::ZERO, pal.hover.gamma_multiply(0.35));
+            ui.painter().rect_filled(c2, Rounding::ZERO, pal.hover.gamma_multiply(0.50));
         }
         {
             let mut cui =
@@ -770,31 +762,29 @@ impl StromWidgetApp {
             cui.spacing_mut().item_spacing.y = 2.0;
             cui.label(
                 RichText::new(t("Spitzen", "Spikes"))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
             );
             if let Some(ref sp) = snap.latest_spike {
                 cui.label(
                     RichText::new(format!("{:.0} W", sp.peak))
-                        .font(FontId::monospace(TYPE_LG))
-                        .strong()
+                        .font(font_semi(TYPE_LG))
                         .color(pal.warn),
                 );
                 cui.label(
                     RichText::new(format!("{} \u{00b7} {}", fmt_clock(sp.start), sp.label))
-                        .font(FontId::monospace(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             } else {
                 cui.label(
                     RichText::new(t("Stabil", "Calm"))
-                        .font(FontId::monospace(TYPE_LG))
-                        .strong()
+                        .font(font_semi(TYPE_LG))
                         .color(pal.ok),
                 );
                 cui.label(
                     RichText::new(t("0 Spikes", "0 spikes"))
-                        .font(FontId::monospace(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                 );
             }
@@ -807,7 +797,7 @@ impl StromWidgetApp {
         // Full-bleed hairline divider 2
         self.draw_full_hairline(ui, pal);
 
-        // ZONE 3: Hairline Components Breakdown (with graphic bars & micro-icon badges)
+        // ZONE 3: Hairline Components Breakdown (Hover-Card 3px row pattern)
         egui::Frame::none()
             .inner_margin(Margin {
                 left: 16.0,
@@ -831,14 +821,13 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Komponenten", "Components"))
-                            .font(FontId::proportional(TYPE_MD))
-                            .strong()
+                            .font(font_semi(TYPE_MD))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(telem)
-                                .font(FontId::monospace(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.ink_muted),
                         );
                     });
@@ -871,8 +860,12 @@ impl StromWidgetApp {
 
         // 58.5% Left Column (Live Hero + Chart + Breakdown) / 41.5% Right Column (Session + Budget + Spike + Actions)
         two_columns(ui, 0.585, 12.0, |left, right| {
-            // Left Card 1: Live Hero + Filled Area Chart
-            card(left, pal, 10.0, Vec2::new(13.0, 12.0), |ui| {
+            left.spacing_mut().item_spacing.y = 0.0;
+            right.spacing_mut().item_spacing.y = 0.0;
+
+            // Left Card 1: Live Hero + Filled Area Chart (tight spacing guarantees <= 426 px inside 434 px)
+            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 9.0), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let tariff = tr!(
                     "Strompreis {} {}/kWh",
                     "Tariff {} {}/kWh",
@@ -886,7 +879,7 @@ impl StromWidgetApp {
                     &tariff,
                     TYPE_2XL,
                 );
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 let chart_sub = match snap.canonical_avg_w {
                     Some(avg) => tr!(
                         "\u{00d8} {:.0} W \u{00b7} Peak {:.0} W",
@@ -896,19 +889,19 @@ impl StromWidgetApp {
                     ),
                     None => t("Warte auf Messdaten", "Waiting for readings").to_string(),
                 };
-                self.render_chart_with_options(ui, pal, 112.0, Some(&chart_sub), true);
+                self.render_chart_with_options(ui, pal, 108.0, Some(&chart_sub), true);
             });
 
-            left.add_space(10.0);
+            left.add_space(8.0);
 
-            // Left Card 2: Graphic Components Breakdown + Semantic Sensor Badge
-            card(left, pal, 10.0, Vec2::new(13.0, 11.0), |ui| {
+            // Left Card 2: Compact Hover-Card Breakdown Rows + Semantic Sensor Badge
+            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 8.0), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Woher die Leistung kommt", "Where the power goes"))
-                            .font(FontId::proportional(TYPE_MD))
-                            .strong()
+                            .font(font_semi(TYPE_MD))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -918,19 +911,18 @@ impl StromWidgetApp {
                         }
                     });
                 });
-                ui.add_space(7.0);
+                ui.add_space(6.0);
                 self.render_breakdown_rows(ui, pal, true);
             });
 
             let left_bottom_y = left.min_rect().bottom();
 
             // Right Card 1: Active Session
-            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+            card(right, pal, RADIUS_CARD, Vec2::new(14.0, 14.0), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Aktive Sitzung", "Active session"))
-                            .font(FontId::proportional(TYPE_MD))
-                            .strong()
+                            .font(font_semi(TYPE_MD))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -941,7 +933,7 @@ impl StromWidgetApp {
                                 fmt_clock(snap.start),
                                 fmt_dur(snap.dur_s)
                             ))
-                            .font(FontId::monospace(TYPE_XS))
+                            .font(font_ui(TYPE_XS))
                             .color(pal.ink_muted),
                         );
                     });
@@ -950,8 +942,7 @@ impl StromWidgetApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(fmt_euro(snap.cost))
-                            .font(FontId::monospace(TYPE_XL))
-                            .strong()
+                            .font(font_semi(TYPE_XL))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -965,7 +956,7 @@ impl StromWidgetApp {
                                 fmt_dec(snap.wh / 1000.0, 2),
                                 avg_str
                             ))
-                            .font(FontId::monospace(TYPE_SM))
+                            .font(font_ui(TYPE_SM))
                             .color(pal.ink_muted),
                         );
                     });
@@ -997,14 +988,14 @@ impl StromWidgetApp {
                     Pos2::new(row_r.left(), rcy),
                     egui::Align2::LEFT_CENTER,
                     min_str,
-                    FontId::monospace(TYPE_XS),
+                    font_ui(TYPE_XS),
                     pal.ink_muted,
                 );
                 ui.painter().text(
                     Pos2::new(row_r.center().x, rcy),
                     egui::Align2::CENTER_CENTER,
                     max_str,
-                    FontId::monospace(TYPE_XS),
+                    font_ui(TYPE_XS),
                     pal.ink_muted,
                 );
                 let temp_col = if self.reading.gpu_temp.is_some_and(|t| t >= 90.0) {
@@ -1018,7 +1009,7 @@ impl StromWidgetApp {
                     Pos2::new(row_r.right(), rcy),
                     egui::Align2::RIGHT_CENTER,
                     third_str,
-                    FontId::monospace(TYPE_XS),
+                    font_ui(TYPE_XS),
                     temp_col,
                 );
             });
@@ -1026,7 +1017,7 @@ impl StromWidgetApp {
             right.add_space(12.0);
 
             // Right Card 2: Monthly Budget
-            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+            card(right, pal, RADIUS_CARD, Vec2::new(14.0, 14.0), |ui| {
                 if let Some(ref b) = budget {
                     let (b_col, b_ic) = if b.peak_share >= 1.0 {
                         (pal.danger, StatusIcon::WarnTriangle)
@@ -1040,8 +1031,7 @@ impl StromWidgetApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(t("Monatsbudget", "Monthly budget"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
+                                .font(font_semi(TYPE_MD))
                                 .color(pal.ink),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1057,8 +1047,8 @@ impl StromWidgetApp {
                     });
                     ui.add_space(12.0);
                     let (bar_r, _) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
-                    draw_meter_bar(
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
+                    draw_hover_row_bar(
                         ui.painter(),
                         bar_r,
                         b.share.min(1.0),
@@ -1069,7 +1059,7 @@ impl StromWidgetApp {
                         } else {
                             pal.action_solid
                         },
-                        pal.input_ground,
+                        pal,
                     );
                     ui.add_space(12.0);
                     let (sub_r, _) = ui
@@ -1078,22 +1068,21 @@ impl StromWidgetApp {
                         Pos2::new(sub_r.left(), sub_r.center().y),
                         egui::Align2::LEFT_CENTER,
                         format!("{} / {}", fmt_euro(b.spent_ct), fmt_euro(b.budget_ct)),
-                        FontId::monospace(TYPE_XS),
+                        font_ui(TYPE_XS),
                         pal.ink_muted,
                     );
                     ui.painter().text(
                         Pos2::new(sub_r.right(), sub_r.center().y),
                         egui::Align2::RIGHT_CENTER,
                         tr!("Prognose {}", "Forecast {}", fmt_euro(b.projection_ct)),
-                        FontId::monospace(TYPE_XS),
+                        font_ui(TYPE_XS),
                         pal.ink_muted,
                     );
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(t("Monatsbudget", "Monthly budget"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
+                                .font(font_semi(TYPE_MD))
                                 .color(pal.ink),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1101,7 +1090,7 @@ impl StromWidgetApp {
                                 .add(
                                     egui::Label::new(
                                         RichText::new(t("Festlegen", "Set limit"))
-                                            .font(FontId::proportional(TYPE_SM))
+                                            .font(font_semi(TYPE_SM))
                                             .color(pal.action),
                                     )
                                     .sense(Sense::click()),
@@ -1118,7 +1107,7 @@ impl StromWidgetApp {
                             "Optionales Monatslimit in den Einstellungen aktivieren.",
                             "Enable an optional monthly limit in Settings.",
                         ))
-                        .font(FontId::proportional(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                     );
                 }
@@ -1127,15 +1116,14 @@ impl StromWidgetApp {
             right.add_space(12.0);
 
             // Right Card 3: Latest Spike
-            card(right, pal, 10.0, Vec2::new(14.0, 14.0), |ui| {
+            card(right, pal, RADIUS_CARD, Vec2::new(14.0, 14.0), |ui| {
                 let soft = if pal.is_light { 0.11 } else { 0.14 };
                 let line = if pal.is_light { 0.30 } else { 0.34 };
                 if let Some(ref sp) = snap.latest_spike {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(t("Letzte Lastspitze", "Latest spike"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
+                                .font(font_semi(TYPE_MD))
                                 .color(pal.ink),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1169,14 +1157,14 @@ impl StromWidgetApp {
                             fmt_clock(sp.start),
                             sp.peak
                         ),
-                        FontId::proportional(TYPE_SM),
+                        font_ui(TYPE_SM),
                         if resp.hovered() { pal.action } else { pal.ink },
                     );
                     ui.painter().text(
                         Pos2::new(row_r.right(), top_y),
                         egui::Align2::RIGHT_CENTER,
                         format!("+{}", fmt_money_ct(sp.extra_ct)),
-                        FontId::monospace(TYPE_SM),
+                        font_semi(TYPE_SM),
                         pal.warn,
                     );
                     let count_sub = if snap.spike_count == 1 {
@@ -1192,14 +1180,14 @@ impl StromWidgetApp {
                         Pos2::new(row_r.left(), bot_y),
                         egui::Align2::LEFT_CENTER,
                         count_sub,
-                        FontId::proportional(TYPE_XS),
+                        font_ui(TYPE_XS),
                         pal.ink_faint,
                     );
                     ui.painter().text(
                         Pos2::new(row_r.right(), bot_y),
                         egui::Align2::RIGHT_CENTER,
                         t("Details \u{2192}", "Details \u{2192}"),
-                        FontId::proportional(TYPE_XS),
+                        font_ui(TYPE_XS),
                         if resp.hovered() {
                             pal.action
                         } else {
@@ -1213,8 +1201,7 @@ impl StromWidgetApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(t("Letzte Lastspitze", "Latest spike"))
-                                .font(FontId::proportional(TYPE_MD))
-                                .strong()
+                                .font(font_semi(TYPE_MD))
                                 .color(pal.ink),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1234,7 +1221,7 @@ impl StromWidgetApp {
                             "Noch keine Lastspitze in dieser Sitzung.",
                             "No power spikes recorded in this session yet.",
                         ))
-                        .font(FontId::proportional(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                     );
                 }
@@ -1245,147 +1232,147 @@ impl StromWidgetApp {
             let align_gap = (left_bottom_y - action_h - right.cursor().top()).max(10.0);
             right.add_space(align_gap);
 
-            // Bottom Action Row inside Right Column: [🌙 Good night (flex)] [Claude] [⏻ Quit (coral-red)]
+            // Bottom Action Row inside Right Column: flat hover controls [Good night] [Claude] [Quit (danger)]
             let row_w = right.available_width();
             let (act_rect, _) = right.allocate_exact_size(Vec2::new(row_w, action_h), Sense::hover());
-                let gap = 6.0;
-                let quit_w = 34.0;
-                let claude_w = 64.0;
-                let night_w = (row_w - quit_w - claude_w - gap * 2.0).max(80.0);
+            let gap = 6.0;
+            let quit_w = 34.0;
+            let claude_w = 66.0;
+            let night_w = (row_w - quit_w - claude_w - gap * 2.0).max(80.0);
 
-                // 1. Calm neutral Good night button (moon icon, NOT green!)
-                let night_rect =
-                    Rect::from_min_size(act_rect.min, Vec2::new(night_w, act_rect.height()));
-                let night_resp = right
-                    .interact(night_rect, egui::Id::new("cockpit_goodnight"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let night_draw = if night_resp.is_pointer_button_down_on() {
-                    night_rect.shrink(0.6)
-                } else {
-                    night_rect
-                };
-                let night_bg = if night_resp.hovered() {
+            // 1. Flat Good night button (moon icon, subtle `pal.hover` on hover)
+            let night_rect =
+                Rect::from_min_size(act_rect.min, Vec2::new(night_w, act_rect.height()));
+            let night_resp = right
+                .interact(night_rect, egui::Id::new("cockpit_goodnight"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let night_draw = if night_resp.is_pointer_button_down_on() {
+                night_rect.shrink(0.6)
+            } else {
+                night_rect
+            };
+            let night_bg = if night_resp.hovered() {
+                pal.hover
+            } else {
+                pal.input_ground
+            };
+            right
+                .painter()
+                .rect_filled(night_draw, Rounding::same(RADIUS_CONTROL), night_bg);
+            let night_lbl = t("Gute Nacht", "Good night");
+            let night_fg = if night_resp.hovered() {
+                pal.ink
+            } else {
+                pal.ink_muted
+            };
+            let ng = right
+                .painter()
+                .layout_no_wrap(night_lbl.to_string(), font_semi(TYPE_SM), night_fg);
+            let content_w = 14.0 + 5.0 + ng.size().x;
+            let start_x = night_draw.center().x - content_w * 0.5;
+            draw_moon_icon(
+                right.painter(),
+                Pos2::new(start_x + 6.0, night_draw.center().y),
+                night_fg,
+                night_bg,
+            );
+            right.painter().galley(
+                Pos2::new(start_x + 16.0, night_draw.center().y - ng.size().y * 0.5),
+                ng,
+                night_fg,
+            );
+            if night_resp
+                .on_hover_text(t(
+                    "Schlie\u{00df}t die Session ab und zeigt den Beleg",
+                    "Ends the session and shows the receipt",
+                ))
+                .clicked()
+            {
+                do_goodnight = true;
+            }
+
+            // 2. Flat Claude toggle button
+            let cl_rect = Rect::from_min_size(
+                Pos2::new(night_rect.right() + gap, act_rect.top()),
+                Vec2::new(claude_w, act_rect.height()),
+            );
+            let cl_resp = right
+                .interact(cl_rect, egui::Id::new("cockpit_claude"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let cl_on = self.claude_bar_open;
+            let cl_draw = if cl_resp.is_pointer_button_down_on() {
+                cl_rect.shrink(0.6)
+            } else {
+                cl_rect
+            };
+            right.painter().rect_filled(
+                cl_draw,
+                Rounding::same(RADIUS_CONTROL),
+                if cl_on {
+                    pal.action
+                        .gamma_multiply(if pal.is_light { 0.11 } else { 0.15 })
+                } else if cl_resp.hovered() {
                     pal.hover
                 } else {
                     pal.input_ground
-                };
-                right.painter().rect(
-                    night_draw,
-                    Rounding::same(8.0),
-                    night_bg,
-                    Stroke::new(1.0_f32, pal.rule_strong),
-                );
-                let night_lbl = t("Gute Nacht", "Good night");
-                let ng = right.painter().layout_no_wrap(
-                    night_lbl.to_string(),
-                    FontId::proportional(TYPE_SM),
-                    pal.ink,
-                );
-                let content_w = 14.0 + 5.0 + ng.size().x;
-                let start_x = night_draw.center().x - content_w * 0.5;
-                draw_moon_icon(
-                    right.painter(),
-                    Pos2::new(start_x + 6.0, night_draw.center().y),
-                    pal.ink_muted,
-                    night_bg,
-                );
-                right.painter().galley(
-                    Pos2::new(start_x + 16.0, night_draw.center().y - ng.size().y * 0.5),
-                    ng,
-                    pal.ink,
-                );
-                if night_resp
-                    .on_hover_text(t(
-                        "Schlie\u{00df}t die Session ab und zeigt den Beleg",
-                        "Ends the session and shows the receipt",
-                    ))
-                    .clicked()
-                {
-                    do_goodnight = true;
-                }
+                },
+            );
+            right.painter().text(
+                cl_draw.center(),
+                egui::Align2::CENTER_CENTER,
+                "Claude",
+                if cl_on {
+                    font_semi(TYPE_SM)
+                } else {
+                    font_ui(TYPE_SM)
+                },
+                if cl_on {
+                    pal.action
+                } else if cl_resp.hovered() {
+                    pal.ink
+                } else {
+                    pal.ink_muted
+                },
+            );
+            if cl_resp
+                .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
+                .clicked()
+            {
+                self.claude_bar_open = !self.claude_bar_open;
+            }
 
-                // 2. Neutral Claude toggle button
-                let cl_rect = Rect::from_min_size(
-                    Pos2::new(night_rect.right() + gap, act_rect.top()),
-                    Vec2::new(claude_w, act_rect.height()),
-                );
-                let cl_resp = right
-                    .interact(cl_rect, egui::Id::new("cockpit_claude"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let cl_on = self.claude_bar_open;
-                let cl_draw = if cl_resp.is_pointer_button_down_on() {
-                    cl_rect.shrink(0.6)
-                } else {
-                    cl_rect
-                };
-                right.painter().rect(
-                    cl_draw,
-                    Rounding::same(8.0),
-                    if cl_on {
-                        pal.action.gamma_multiply(if pal.is_light { 0.12 } else { 0.16 })
-                    } else if cl_resp.hovered() {
-                        pal.hover
-                    } else {
-                        pal.input_ground
-                    },
-                    Stroke::new(
-                        1.0_f32,
-                        if cl_on {
-                            pal.action.gamma_multiply(0.55)
-                        } else {
-                            pal.rule_strong
-                        },
-                    ),
-                );
-                right.painter().text(
-                    cl_draw.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Claude",
-                    FontId::proportional(TYPE_SM),
-                    if cl_on { pal.action } else { pal.ink },
-                );
-                if cl_resp
-                    .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
-                    .clicked()
-                {
-                    self.claude_bar_open = !self.claude_bar_open;
-                }
-
-                // 3. Coral-Red Danger Quit icon button (NEVER green!)
-                let q_rect = Rect::from_min_size(
-                    Pos2::new(cl_rect.right() + gap, act_rect.top()),
-                    Vec2::new(quit_w, act_rect.height()),
-                );
-                let q_resp = right
-                    .interact(q_rect, egui::Id::new("cockpit_quit"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let q_draw = if q_resp.is_pointer_button_down_on() {
-                    q_rect.shrink(0.6)
-                } else {
-                    q_rect
-                };
-                let (q_bg, q_border, q_fg) = if q_resp.hovered() {
-                    (pal.danger_solid, pal.danger_solid, pal.danger_ink)
-                } else {
-                    (
-                        pal.danger.gamma_multiply(if pal.is_light { 0.10 } else { 0.14 }),
-                        pal.danger.gamma_multiply(if pal.is_light { 0.34 } else { 0.40 }),
-                        pal.danger,
-                    )
-                };
-                right.painter().rect(
-                    q_draw,
-                    Rounding::same(8.0),
-                    q_bg,
-                    Stroke::new(1.0_f32, q_border),
-                );
-                draw_power_icon(right.painter(), q_draw.center(), 14.0, q_fg);
-                if q_resp
-                    .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
-                    .clicked()
-                {
-                    do_quit = true;
-                }
+            // 3. Coral-Red Danger Quit icon button (strictly red semantics, NEVER green!)
+            let q_rect = Rect::from_min_size(
+                Pos2::new(cl_rect.right() + gap, act_rect.top()),
+                Vec2::new(quit_w, act_rect.height()),
+            );
+            let q_resp = right
+                .interact(q_rect, egui::Id::new("cockpit_quit"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let q_draw = if q_resp.is_pointer_button_down_on() {
+                q_rect.shrink(0.6)
+            } else {
+                q_rect
+            };
+            let (q_bg, q_fg) = if q_resp.hovered() {
+                (pal.danger_solid, pal.danger_ink)
+            } else {
+                (
+                    pal.danger
+                        .gamma_multiply(if pal.is_light { 0.10 } else { 0.14 }),
+                    pal.danger,
+                )
+            };
+            right
+                .painter()
+                .rect_filled(q_draw, Rounding::same(RADIUS_CONTROL), q_bg);
+            draw_power_icon(right.painter(), q_draw.center(), 14.0, q_fg);
+            if q_resp
+                .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
+                .clicked()
+            {
+                do_quit = true;
+            }
         });
 
         if let Some(tab) = go_tab {
@@ -1457,7 +1444,7 @@ impl StromWidgetApp {
             Pos2::new(row.left(), label_y),
             egui::Align2::LEFT_CENTER,
             left_label,
-            FontId::proportional(TYPE_SM),
+            font_ui(TYPE_SM),
             pal.ink_muted,
         );
         let arrow_w = if is_brand() { 23.0 } else { 28.0 };
@@ -1480,36 +1467,34 @@ impl StromWidgetApp {
                 "EU energy class by power\nA below 150 W, +100 W per class, G from 650 W",
             ));
 
-        // Left: Big tabular watts + W unit
+        // Left: Big SemiBold watts (`28 pt`) + UI unit (`12 pt`)
         let wg = ui
             .painter()
-            .layout_no_wrap(watt_str, FontId::monospace(watt_font), num_col);
+            .layout_no_wrap(watt_str, font_semi(watt_font), num_col);
         let ws = wg.size();
         ui.painter().galley(Pos2::new(row.left(), val_bot - ws.y), wg, num_col);
         ui.painter().text(
             Pos2::new(row.left() + ws.x + 3.0, val_bot - 5.0),
             egui::Align2::LEFT_BOTTOM,
             "W",
-            FontId::proportional(TYPE_LG),
+            font_ui(TYPE_MD),
             pal.ink_muted,
         );
 
-        // Right: Label + Running ct/h right-aligned
+        // Right: Label + Running ct/h right-aligned (`font_semi(TYPE_XL)` + `font_ui(TYPE_SM)`)
         ui.painter().text(
             Pos2::new(row.right(), label_y),
             egui::Align2::RIGHT_CENTER,
             right_label,
-            FontId::proportional(TYPE_SM),
+            font_ui(TYPE_SM),
             pal.ink_muted,
         );
-        let ug = ui.painter().layout_no_wrap(
-            cost_unit,
-            FontId::proportional(TYPE_MD),
-            pal.ink_muted,
-        );
+        let ug = ui
+            .painter()
+            .layout_no_wrap(cost_unit, font_ui(TYPE_SM), pal.ink_muted);
         let ng = ui
             .painter()
-            .layout_no_wrap(cost_num, FontId::monospace(TYPE_XL), pal.ink);
+            .layout_no_wrap(cost_num, font_semi(TYPE_XL), pal.ink);
         let u_x = row.right() - ug.size().x;
         let n_x = u_x - 3.0 - ng.size().x;
         let ng_h = ng.size().y;
@@ -1609,116 +1594,137 @@ impl StromWidgetApp {
             .sum::<f64>()
             .max(1.0);
 
-        // 1. Stacked multi-color split bar
-        let weights: [f64; 5] = [parts[0].1, parts[1].1, parts[2].1, parts[3].1, parts[4].1];
-        let bar_w = ui.available_width();
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
-        ui.painter()
-            .rect_filled(bar_rect, Rounding::same(4.0), pal.input_ground);
-        let seg_widths = compute_breakdown_segment_widths(&weights, bar_w, SEG_GAP);
-        let mut x = bar_rect.left();
-        for (orig_idx, seg_w) in seg_widths {
-            let (name, w, _, col) = parts[orig_idx];
-            let seg = Rect::from_min_size(
-                Pos2::new(x, bar_rect.top()),
-                Vec2::new(seg_w, bar_rect.height()),
-            );
-            ui.painter().rect_filled(seg, Rounding::same(3.0), col);
-            ui.interact(seg, ui.id().with(("bd_seg", orig_idx)), Sense::hover())
-                .on_hover_text(format!("{} \u{00b7} {:.0} W", name, w));
-            x += seg_w + SEG_GAP;
+        // EU Label skin keeps an ultra-thin 3 px pill summary bar at top; Nativ+ skins omit it
+        // so the per-row 3 px hover-card bars below stand cleanly with zero visual duplication.
+        if !is_brand() {
+            let weights: [f64; 5] = [parts[0].1, parts[1].1, parts[2].1, parts[3].1, parts[4].1];
+            let bar_w = ui.available_width();
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 3.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, Rounding::same(RADIUS_PILL), pal.input_ground);
+            let seg_widths = compute_breakdown_segment_widths(&weights, bar_w, SEG_GAP);
+            let mut x = bar_rect.left();
+            for (orig_idx, seg_w) in seg_widths {
+                let (name, w, _, col) = parts[orig_idx];
+                let seg = Rect::from_min_size(
+                    Pos2::new(x, bar_rect.top()),
+                    Vec2::new(seg_w, bar_rect.height()),
+                );
+                ui.painter().rect_filled(seg, Rounding::same(RADIUS_PILL), col);
+                ui.interact(seg, ui.id().with(("bd_seg", orig_idx)), Sense::hover())
+                    .on_hover_text(format!("{} \u{00b7} {:.0} W", name, w));
+                x += seg_w + SEG_GAP;
+            }
+            ui.add_space(if compact { 5.0 } else { 8.0 });
         }
 
-        ui.add_space(if compact { 6.0 } else { 8.0 });
-
-        // 2. Calm single-line breakdown rows below the stacked split bar (no duplicate sub-bars):
-        //    [7px dot] Name | Share % | 34 W | [✓ Measured / ~ Estimated]
-        let row_h = if compact { 18.0 } else { 20.0 };
-        let row_gap = if compact { 2.0 } else { 3.0 };
-        let watt_col_w = 46.0;
-        let pct_col_w = 38.0;
-        let src_col_w = 80.0;
-        let col_gap = 8.0;
+        // Hover-Card row pattern (`hover_render.rs`):
+        // Line 1: [7px dot] Name (SemiBold) + [✓ Measured / ~ Estimated] | Share % | 34 W (SemiBold)
+        // Line 2: Sleek 3 px rounded progress bar in category color (`draw_hover_row_bar`)
+        // Zero implicit item spacing so compact Cockpit height stays exact & zero-scroll.
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let row_h = if compact { 22.0 } else { 30.0 };
+        let row_gap = if compact { 2.0 } else { 4.0 };
+        let text_cy_off = if compact { 7.5 } else { 10.5 };
+        let bar_y_off = if compact { 17.5 } else { 23.0 };
 
         for (idx, (name, w, measured, col)) in parts.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(row_gap);
             }
             let avail_w = ui.available_width();
-            let (row, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
-            let cy = row.center().y;
-
-            // Col 1: 7px category dot + Name
-            ui.painter()
-                .circle_filled(Pos2::new(row.left() + 3.5, cy), 3.5, *col);
-            let name_left = row.left() + 12.0;
-            let name_right = (row.right() - src_col_w - watt_col_w - pct_col_w - col_gap * 3.0)
-                .max(name_left + 40.0);
-            let name_clip = Rect::from_min_max(
-                Pos2::new(name_left, row.top()),
-                Pos2::new(name_right, row.bottom()),
-            );
-            ui.painter().with_clip_rect(name_clip).text(
-                Pos2::new(name_left, cy),
-                egui::Align2::LEFT_CENTER,
-                *name,
-                FontId::proportional(TYPE_SM),
-                pal.ink,
-            );
-
-            // Col 2: Right-aligned percentage share ("29 %")
-            let share_pct = if w.is_finite() {
-                (*w / total_w * 100.0).clamp(0.0, 100.0)
+            let (row, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+            let cy = row.top() + text_cy_off;
+            let share_frac = if w.is_finite() {
+                (*w / total_w).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let pct_right = row.right() - src_col_w - watt_col_w - col_gap * 2.0;
-            ui.painter().text(
-                Pos2::new(pct_right, cy),
-                egui::Align2::RIGHT_CENTER,
-                format!("{:.0} %", share_pct),
-                FontId::monospace(TYPE_XS),
+            let share_pct = share_frac * 100.0;
+
+            // Col 1: 7px category dot
+            ui.painter()
+                .circle_filled(Pos2::new(row.left() + 3.5, cy), 3.5, *col);
+
+            // Right block: Share % (muted UI) + Watt (SemiBold)
+            let watt_g = ui.painter().layout_no_wrap(
+                format!("{:.0} W", w),
+                font_semi(TYPE_MD),
+                pal.ink,
+            );
+            let pct_g = ui.painter().layout_no_wrap(
+                format!("{:.0}%", share_pct),
+                font_ui(TYPE_SM),
                 pal.ink_muted,
             );
+            let watt_x = row.right() - watt_g.size().x;
+            let pct_x = watt_x - 8.0 - pct_g.size().x;
+            let right_limit = pct_x - 8.0;
+            ui.painter()
+                .galley(Pos2::new(pct_x, cy - pct_g.size().y * 0.5), pct_g, pal.ink_muted);
+            ui.painter()
+                .galley(Pos2::new(watt_x, cy - watt_g.size().y * 0.5), watt_g, pal.ink);
 
-            // Col 3: Right-aligned tabular watts ("34 W")
-            let watt_right = row.right() - src_col_w - col_gap;
-            ui.painter().text(
-                Pos2::new(watt_right, cy),
-                egui::Align2::RIGHT_CENTER,
-                format!("{:.0} W", w),
-                FontId::monospace(TYPE_SM),
+            // Left block: Name (SemiBold) + subtle provenance tag (`Measured` / `Estimated`)
+            let name_left = row.left() + 14.0;
+            let name_g =
+                ui.painter()
+                    .layout_no_wrap((*name).to_string(), font_semi(TYPE_MD), pal.ink);
+            let name_w = name_g.size().x;
+            let name_h = name_g.size().y;
+            let name_clip = Rect::from_min_max(
+                Pos2::new(name_left, row.top()),
+                Pos2::new(right_limit.max(name_left + 32.0), row.bottom()),
+            );
+            ui.painter().with_clip_rect(name_clip).galley(
+                Pos2::new(name_left, cy - name_h * 0.5),
+                name_g,
                 pal.ink,
             );
 
-            // Col 4: Right-aligned micro-icon + short source label ("✓ Gemessen" / "~ Geschätzt")
             let (src_lbl, src_col) = if *measured {
                 (t("Gemessen", "Measured"), pal.ok)
             } else {
                 (t("Gesch\u{00e4}tzt", "Estimated"), pal.ink_muted)
             };
-            let src_g = ui.painter().layout_no_wrap(
-                src_lbl.to_string(),
-                FontId::proportional(TYPE_XS),
-                src_col,
-            );
-            let txt_x = row.right() - src_g.size().x;
-            let ic_center = Pos2::new(txt_x - 7.5, cy);
-            if *measured {
-                draw_check_icon(ui.painter(), ic_center, 9.5, src_col);
-            } else {
-                draw_wave_icon(ui.painter(), ic_center, 9.5, src_col);
+            let tag_x = name_left + name_w + 7.0;
+            let tag_rem = right_limit - tag_x;
+            let src_g = ui
+                .painter()
+                .layout_no_wrap(src_lbl.to_string(), font_ui(TYPE_XS), src_col);
+            if tag_rem >= src_g.size().x + 12.0 {
+                let ic_center = Pos2::new(tag_x + 4.5, cy + 0.5);
+                if *measured {
+                    draw_check_icon(ui.painter(), ic_center, 8.5, src_col);
+                } else {
+                    draw_wave_icon(ui.painter(), ic_center, 8.5, src_col);
+                }
+                ui.painter().galley(
+                    Pos2::new(tag_x + 11.5, cy + 0.5 - src_g.size().y * 0.5),
+                    src_g,
+                    src_col,
+                );
             }
-            ui.painter().galley(
-                Pos2::new(txt_x, cy - src_g.size().y * 0.5),
-                src_g,
-                src_col,
+
+            // Directly beneath: sleek 3 px rounded progress bar aligned with name text
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(name_left, row.top() + bar_y_off),
+                Pos2::new(row.right(), row.top() + bar_y_off + 3.0),
             );
+            draw_hover_row_bar(ui.painter(), bar_rect, share_frac as f32, *col, pal);
+
+            resp.on_hover_text(format!(
+                "{} \u{00b7} {:.0} W ({:.0}%) \u{00b7} {}",
+                name, w, share_pct, src_lbl
+            ));
         }
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
     }
 
-    /// Quiet unified 3-column metric strip (`Session | Min / Ø / Max | Spikes`) separated by
-    /// crisp vertical hairlines instead of three competing bordered boxes.
+    /// Box-free 3-column metadata trio (`Session | Min / Ø / Max | Spikes`) between two
+    /// continuous `1 px` `pal.rule` hairlines (matches the Power Hover Card). Soft `pal.hover`
+    /// appears only on the clickable Spikes column.
     fn render_vertical_metric_trio(
         &mut self,
         ui: &mut egui::Ui,
@@ -1728,129 +1734,127 @@ impl StromWidgetApp {
         let mut open_spikes = false;
         let mut open_idx: Option<usize> = None;
 
-        egui::Frame::none()
-            .fill(pal.card)
-            .stroke(Stroke::new(1.0_f32, pal.rule))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 9.0))
-            .show(ui, |ui| {
-                let container_rect = ui.available_rect_before_wrap();
-                let mut spikes_rect = Rect::NOTHING;
-                ui.columns(3, |cols| {
-                    // Cell 1: Session (dur) -> Cost / kWh
-                    cols[0].spacing_mut().item_spacing.y = 2.0;
-                    cols[0].label(
-                        RichText::new(tr!("Sitzung ({})", "Session ({})", fmt_dur(snap.dur_s)))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                    cols[0].label(
-                        RichText::new(fmt_euro(snap.cost))
-                            .font(FontId::monospace(TYPE_LG))
-                            .strong()
-                            .color(pal.ink),
-                    );
-                    cols[0].label(
-                        RichText::new(format!("{} kWh", fmt_dec(snap.wh / 1000.0, 2)))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pal.ink_faint),
-                    );
+        let w = ui.available_width();
+        let strip_h = 70.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, strip_h), Sense::hover());
 
-                    // Cell 2: Min / Avg / Max
-                    cols[1].spacing_mut().item_spacing.y = 2.0;
-                    cols[1].label(
-                        RichText::new(t("Min / \u{00d8} / Max", "Min / Avg / Max"))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                    let avg_txt = snap
-                        .canonical_avg_w
-                        .map(|a| format!("{:.0} W", a))
-                        .unwrap_or_else(|| "\u{2013}".to_string());
-                    cols[1].label(
-                        RichText::new(avg_txt)
-                            .font(FontId::monospace(TYPE_LG))
-                            .strong()
-                            .color(pal.ink),
-                    );
-                    let min_s = snap
-                        .min_w
-                        .map(|m| format!("{:.0}", m))
-                        .unwrap_or_else(|| "\u{2013}".to_string());
-                    cols[1].label(
-                        RichText::new(format!("{} \u{00b7} {:.0} W", min_s, snap.max_w))
-                            .font(FontId::monospace(TYPE_XS))
-                            .color(pal.ink_faint),
-                    );
+        // Top & bottom continuous 1 px hairlines
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(1.0_f32, pal.rule),
+        );
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0_f32, pal.rule),
+        );
 
-                    // Cell 3: Spikes (clickable to open Spikes detail tab)
-                    let cell_start = cols[2].cursor().min;
-                    cols[2].spacing_mut().item_spacing.y = 2.0;
-                    cols[2].label(
-                        RichText::new(t("Spitzen", "Spikes"))
-                            .font(FontId::proportional(TYPE_XS))
-                            .color(pal.ink_muted),
-                    );
-                    if let Some(ref sp) = snap.latest_spike {
-                        let cnt_lbl = if snap.spike_count == 1 {
-                            t("1 Spike", "1 spike").to_string()
-                        } else {
-                            tr!("{} Spikes", "{} spikes", snap.spike_count)
-                        };
-                        cols[2].label(
-                            RichText::new(cnt_lbl)
-                                .font(FontId::monospace(TYPE_LG))
-                                .strong()
-                                .color(pal.warn),
-                        );
-                        cols[2].label(
-                            RichText::new(format!("{} +{:.0} W", sp.label, sp.rise_w))
-                                .font(FontId::monospace(TYPE_XS))
-                                .color(pal.ink_faint),
-                        );
-                    } else {
-                        cols[2].label(
-                            RichText::new(t("0 Spikes", "0 spikes"))
-                                .font(FontId::monospace(TYPE_LG))
-                                .strong()
-                                .color(pal.ok),
-                        );
-                        cols[2].label(
-                            RichText::new(t("Ruhige Last", "Steady load"))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(pal.ink_faint),
-                        );
-                    }
-                    spikes_rect = Rect::from_min_max(
-                        cell_start,
-                        Pos2::new(
-                            cols[2].max_rect().right(),
-                            cols[2].min_rect().bottom().max(cell_start.y + 42.0),
-                        ),
-                    );
-                });
+        let col_w = w / 3.0;
+        let col_rect = |idx: usize| -> Rect {
+            Rect::from_min_size(
+                Pos2::new(rect.left() + col_w * idx as f32, rect.top() + 1.0),
+                Vec2::new(col_w, (strip_h - 2.0).max(1.0)),
+            )
+        };
 
-                // Subtle vertical hairline dividers between the 3 columns.
-                let min_r = ui.min_rect();
-                let y0 = container_rect.top() + 2.0;
-                let y1 = min_r.bottom() - 2.0;
-                let w = container_rect.width();
-                for frac in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
-                    let dx = container_rect.left() + w * frac - 4.0;
-                    ui.painter().line_segment(
-                        [Pos2::new(dx, y0), Pos2::new(dx, y1)],
-                        Stroke::new(1.0_f32, pal.rule),
-                    );
-                }
+        // Interact with Spikes column FIRST so soft hover background paints cleanly behind text.
+        let c2 = col_rect(2);
+        let spike_resp = ui
+            .interact(c2, egui::Id::new("live_trio_spikes"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if spike_resp.hovered() {
+            ui.painter().rect_filled(
+                c2.shrink2(Vec2::new(2.0, 4.0)),
+                Rounding::same(RADIUS_CONTROL),
+                pal.hover,
+            );
+        }
 
-                let click_resp = ui
-                    .interact(spikes_rect, egui::Id::new("live_trio_spikes"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if click_resp.clicked() {
-                    open_spikes = true;
-                    open_idx = snap.latest_spike.as_ref().map(|s| s.idx);
-                }
-            });
+        // Subtle vertical hairlines between the 3 columns
+        for c in 1..3 {
+            let dx = rect.left() + col_w * c as f32;
+            ui.painter().line_segment(
+                [Pos2::new(dx, rect.top() + 10.0), Pos2::new(dx, rect.bottom() - 10.0)],
+                Stroke::new(1.0_f32, pal.rule),
+            );
+        }
+
+        let draw_cell = |ui: &mut egui::Ui, r: Rect, label: &str, value: &str, val_col: Color32, sub: &str| {
+            let inner = r.shrink2(Vec2::new(8.0, 6.0));
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            cui.set_clip_rect(inner);
+            cui.spacing_mut().item_spacing.y = 2.0;
+            cui.add(
+                egui::Label::new(RichText::new(label).font(font_ui(TYPE_XS)).color(pal.ink_muted))
+                    .truncate(),
+            );
+            cui.add(
+                egui::Label::new(RichText::new(value).font(font_semi(TYPE_LG)).color(val_col))
+                    .truncate(),
+            );
+            cui.add(
+                egui::Label::new(RichText::new(sub).font(font_ui(TYPE_XS)).color(pal.ink_faint))
+                    .truncate(),
+            );
+        };
+
+        // Col 1: Session (dur) -> Cost / kWh
+        draw_cell(
+            ui,
+            col_rect(0),
+            &tr!("Sitzung ({})", "Session ({})", fmt_dur(snap.dur_s)),
+            &fmt_euro(snap.cost),
+            pal.ink,
+            &format!("{} kWh", fmt_dec(snap.wh / 1000.0, 2)),
+        );
+
+        // Col 2: Min / Avg / Max
+        let avg_txt = snap
+            .canonical_avg_w
+            .map(|a| format!("{:.0} W", a))
+            .unwrap_or_else(|| "\u{2013}".to_string());
+        let min_s = snap
+            .min_w
+            .map(|m| format!("{:.0}", m))
+            .unwrap_or_else(|| "\u{2013}".to_string());
+        draw_cell(
+            ui,
+            col_rect(1),
+            t("Min / \u{00d8} / Max", "Min / Avg / Max"),
+            &avg_txt,
+            pal.ink,
+            &format!("{} \u{00b7} {:.0} W", min_s, snap.max_w),
+        );
+
+        // Col 3: Spikes (clickable)
+        if let Some(ref sp) = snap.latest_spike {
+            let cnt_lbl = if snap.spike_count == 1 {
+                t("1 Spike", "1 spike").to_string()
+            } else {
+                tr!("{} Spikes", "{} spikes", snap.spike_count)
+            };
+            draw_cell(
+                ui,
+                c2,
+                t("Spitzen", "Spikes"),
+                &cnt_lbl,
+                pal.warn,
+                &format!("{} +{:.0} W", sp.label, sp.rise_w),
+            );
+        } else {
+            draw_cell(
+                ui,
+                c2,
+                t("Spitzen", "Spikes"),
+                t("0 Spikes", "0 spikes"),
+                pal.ok,
+                t("Ruhige Last", "Steady load"),
+            );
+        }
+
+        if spike_resp.clicked() {
+            open_spikes = true;
+            open_idx = snap.latest_spike.as_ref().map(|s| s.idx);
+        }
 
         if open_spikes {
             self.open_spike_idx = open_idx;
@@ -1885,11 +1889,7 @@ impl StromWidgetApp {
             fmt_dec(self.settings.price_ct, 1),
             i18n::cent_unit()
         );
-        ui.label(
-            RichText::new(footer)
-                .font(FontId::proportional(TYPE_XS))
-                .color(faint(pal)),
-        );
+        ui.label(RichText::new(footer).font(font_ui(TYPE_XS)).color(faint(pal)));
     }
 }
 
@@ -1913,5 +1913,81 @@ mod tests {
         // Extreme NaN / zero / empty inputs never panic
         assert!(compute_breakdown_segment_widths(&[0.0, f64::NAN, 0.2], 400.0, SEG_GAP).is_empty());
         assert!(compute_breakdown_segment_widths(&skewed, f32::NAN, SEG_GAP).is_empty());
+    }
+
+    #[test]
+    fn cockpit_730x500_stays_zero_scroll_and_trio_truncates_long_spike_label() {
+        let (mut app, dir) = crate::ui::flyout::make_test_app("cockpit-zero-scroll");
+        app.settings.theme = "cockpit".into();
+        app.settings.lang = "de".into();
+        app.settings.monthly_budget = 25.0;
+        let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
+        let pal = ThemePalette::for_id("cockpit");
+
+        // 1. Cockpit 730x500 must fit completely without vertical scrolling (content bottom <= 500.0)
+        let mut content_bottom = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(730.0, 500.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(pal.ground))
+                    .show(ctx, |ui| {
+                        let mut body_ui = ui.new_child(
+                            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                Pos2::new(14.0, 56.0),
+                                Vec2::new(730.0 - 28.0, 500.0 - 56.0),
+                            )),
+                        );
+                        body_ui.spacing_mut().item_spacing.y = 4.0;
+                        app.render_tab_live_cockpit(&mut body_ui, ctx, &pal);
+                        content_bottom = body_ui.min_rect().bottom() + 10.0;
+                    });
+            },
+        );
+        assert!(
+            content_bottom <= 500.0,
+            "Cockpit 730x500 overflowed vertically: bottom={content_bottom:.1} > 500.0"
+        );
+
+        // 2. Vertical metric trio truncates long spike app names strictly inside strip_h = 70.0
+        let snap = LiveSessionSnapshot {
+            dur_s: 3600.0,
+            wh: 210.0,
+            cost: 7.35,
+            start: 1_700_000_000_000,
+            canonical_avg_w: Some(175.0),
+            min_w: Some(68.0),
+            max_w: 382.0,
+            peak_w: 382.0,
+            spike_count: 3,
+            latest_spike: Some(LatestSpikeSnapshot {
+                idx: 2,
+                start: 1_700_001_000_000,
+                peak: 382.0,
+                rise_w: 142.0,
+                label: "Google Chrome Canary Extended Renderer".into(),
+                extra_ct: 1.8,
+            }),
+        };
+        let mut trio_h = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(432.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let y0 = ui.cursor().top();
+                    app.render_vertical_metric_trio(ui, &pal, &snap);
+                    trio_h = ui.cursor().top() - y0;
+                });
+            },
+        );
+        assert!(trio_h <= 75.0, "Metric trio exceeded expected height: {trio_h:.1}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
