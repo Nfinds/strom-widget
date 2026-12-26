@@ -16,7 +16,7 @@ mod summary;
 pub(crate) mod system;
 
 use crate::theme::{font_semi, font_ui, ThemePalette, RADIUS_CONTROL, RADIUS_PILL, TYPE_SM};
-use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, Rounding, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, Rounding, Stroke, Vec2};
 
 pub(crate) fn draw_meter_bar(
     painter: &egui::Painter,
@@ -57,7 +57,7 @@ pub(crate) fn draw_hover_row_bar(
     {
         return;
     }
-    let bar_h = 3.0_f32.min(rect.height().max(1.0));
+    let bar_h = rect.height().min(3.0);
     let bar_y = rect.center().y - bar_h * 0.5;
     let track = Rect::from_min_size(Pos2::new(rect.left(), bar_y), Vec2::new(rect.width(), bar_h));
     let track_col = if pal.is_light {
@@ -90,7 +90,7 @@ pub(crate) fn flat_action_button(
 ) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font_semi(TYPE_SM), pal.ink_muted);
+        .layout_no_wrap(label.to_string(), font_semi(TYPE_SM), Color32::PLACEHOLDER);
     let pad_x = 10.0;
     let h = (galley.size().y + 10.0).max(26.0);
     let total_w = galley.size().x + pad_x * 2.0;
@@ -115,14 +115,18 @@ pub(crate) fn flat_action_button(
         ui.painter()
             .rect_filled(rect, Rounding::same(RADIUS_CONTROL), bg);
     }
-    let text_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font_semi(TYPE_SM), fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(RADIUS_CONTROL),
+            Stroke::new(1.0_f32, pal.action),
+        );
+    }
     let text_pos = Pos2::new(
-        rect.center().x - text_galley.size().x * 0.5,
-        rect.center().y - text_galley.size().y * 0.5,
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
-    ui.painter().galley(text_pos, text_galley, fg);
+    ui.painter().galley(text_pos, galley, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -143,13 +147,13 @@ pub(crate) fn pill_chip(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), pal.ink);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let pad_x = 10.0;
     let h = (galley.size().y + 7.0).max(22.0);
     let total_w = galley.size().x + pad_x * 2.0;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), egui::Sense::click());
-    let hovered = resp.hovered();
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
     let (bg, fg) = if active {
         let soft_a = if pal.is_light { 0.11 } else { 0.14 };
         (accent.gamma_multiply(soft_a), accent)
@@ -159,14 +163,18 @@ pub(crate) fn pill_chip(
         (pal.input_ground, pal.ink_muted)
     };
     ui.painter().rect_filled(rect, Rounding::same(RADIUS_PILL), bg);
-    let text_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(RADIUS_PILL),
+            Stroke::new(1.0_f32, pal.action),
+        );
+    }
     let text_pos = Pos2::new(
-        rect.center().x - text_galley.size().x * 0.5,
-        rect.center().y - text_galley.size().y * 0.5,
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
-    ui.painter().galley(text_pos, text_galley, fg);
+    ui.painter().galley(text_pos, galley, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -253,17 +261,28 @@ mod tests {
                     let row_rect = Rect::from_min_size(Pos2::new(0.0, 8.0), Vec2::new(180.0, 6.0));
                     draw_hover_row_bar(ui.painter(), row_rect, 0.42, pal.cat_ram, &pal);
                     draw_hover_row_bar(ui.painter(), row_rect, 0.0, pal.cat_disk, &pal);
+                    draw_hover_row_bar(ui.painter(), row_rect, -1.0, pal.cat_disk, &pal);
+                    draw_hover_row_bar(ui.painter(), row_rect, f32::INFINITY, pal.cat_cpu, &pal);
                     draw_hover_row_bar(ui.painter(), Rect::NOTHING, f32::NAN, pal.cat_cpu, &pal);
+
+                    let narrow_rect = Rect::from_min_size(Pos2::new(0.0, 16.0), Vec2::new(1.5, 2.0));
+                    draw_hover_row_bar(ui.painter(), narrow_rect, 1.0, pal.action, &pal);
+                    draw_meter_bar(ui.painter(), narrow_rect, f32::INFINITY, pal.action, pal.rule);
+                    draw_meter_bar(ui.painter(), narrow_rect, -1.0, pal.action, pal.rule);
 
                     let r1 = flat_action_button(ui, "Open Live", &pal, false);
                     let r2 = flat_action_button(ui, "Quit", &pal, true);
+                    let r_empty = flat_action_button(ui, "", &pal, false);
                     assert!(r1.rect.height() >= 26.0);
                     assert!(r2.rect.height() >= 26.0);
+                    assert!(r_empty.rect.height() >= 26.0);
 
                     let c1 = pill_chip(ui, "All", true, pal.action, &pal);
                     let c2 = pill_chip(ui, "Web", false, pal.cat_cpu, &pal);
+                    let c_empty = pill_chip(ui, "", false, pal.action, &pal);
                     assert!(c1.rect.height() >= 22.0);
                     assert!(c2.rect.height() >= 22.0);
+                    assert!(c_empty.rect.height() >= 22.0);
                 });
             });
             assert!(!out.shapes.is_empty(), "expected painted shapes for {skin}");

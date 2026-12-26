@@ -1149,9 +1149,12 @@ impl StromWidgetApp {
     ) -> Self {
         let in_self_test = self_test_dir.is_some();
         let start_collapsed_native = !in_self_test && settings.placement == "taskbar";
-        // F-20: defer loading ~6 MB of Windows system fonts (SegUIVar/CascadiaMono/seguisym)
+        // F-20: defer loading ~6 MB of Windows system fonts (Segoe UI / CascadiaMono / seguisym)
         // until first flyout expand when starting collapsed with the native Win32 D2D strip.
+        // Register a zero-disk-I/O alias for `FontFamily::Name("semibold")` so Frame 1 can never
+        // panic before lazy `configure_fonts` takes effect on the next egui pass.
         let fonts_loaded = if start_collapsed_native {
+            Self::register_semibold_alias(&cc.egui_ctx);
             false
         } else {
             Self::configure_fonts(&cc.egui_ctx);
@@ -1838,6 +1841,21 @@ impl StromWidgetApp {
         }
     }
 
+    /// Registers a zero-disk-I/O alias for `FontFamily::Name("semibold")` pointing at egui's
+    /// default proportional font so Frame 1 never panics before lazy `configure_fonts` applies.
+    pub(crate) fn register_semibold_alias(ctx: &egui::Context) {
+        let mut fonts = FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("semibold".into()), prop);
+        ctx.set_fonts(fonts);
+    }
+
     pub(crate) fn configure_fonts(ctx: &egui::Context) {
         let mut fonts = FontDefinitions::empty();
         let windir = std::env::var_os("WINDIR").unwrap_or_else(|| OsString::from(r"C:\Windows"));
@@ -1856,7 +1874,7 @@ impl StromWidgetApp {
         };
 
         let has_prop = load_first("ui_prop", &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"]);
-        let has_semi = load_first("ui_semi", &["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf"]);
+        let has_semi = load_first("ui_semi", &["seguisb.ttf", "segoeuib.ttf"]);
         let has_mono = load_first(
             "ui_mono",
             &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"],
@@ -1882,6 +1900,9 @@ impl StromWidgetApp {
             .or_default();
         if has_semi {
             semi.push("ui_semi".to_string());
+            if has_prop {
+                semi.push("ui_prop".to_string());
+            }
         } else if has_prop {
             semi.push("ui_prop".to_string());
         } else if has_mono {
@@ -2705,6 +2726,7 @@ impl eframe::App for StromWidgetApp {
                 self.pending_show_flyout = self.pending_show_flyout.max(3);
             }
             ctx.request_repaint();
+            return;
         }
 
         if self.strip_host.is_some() && self.pending_show_flyout == 0 {
@@ -4062,5 +4084,39 @@ mod tests {
             OsString::from("--mcp"),
         ];
         assert!(has_mcp_flag(os_args));
+    }
+
+    #[test]
+    fn lazy_font_load_after_semibold_alias_does_not_panic_on_frame_1() {
+        let ctx = egui::Context::default();
+        StromWidgetApp::register_semibold_alias(&ctx);
+        let pal = ThemePalette::for_id("instrument");
+        theme::set_brand(true);
+        theme::apply_visuals(&ctx, &pal);
+
+        // Frame 1: `configure_fonts` is called inside `ctx.run`, which egui 0.29.1 only applies
+        // on the next pass; rendering `draw_class_arrow` & `kpi` immediately must not panic.
+        let mut fonts_called = false;
+        for frame in 0..2 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                if !fonts_called {
+                    StromWidgetApp::configure_fonts(ctx);
+                    fonts_called = true;
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    theme::draw_class_arrow(
+                        ui.painter(),
+                        egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 18.0)),
+                        5.0,
+                        theme::class_bg_color("A"),
+                        "A",
+                        &pal,
+                        theme::TYPE_XS,
+                    );
+                    theme::kpi(ui, &pal, "Heute", "1,42 \u{20ac}", "5,1 kWh", None);
+                });
+            });
+            assert!(!out.shapes.is_empty(), "frame {frame} should emit shapes");
+        }
     }
 }
