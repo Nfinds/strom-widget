@@ -102,20 +102,28 @@ impl StromWidgetApp {
                         );
                     }
                     ClaudeStatus::Done { answer, .. } => {
-                        egui::ScrollArea::vertical().max_height(55.0).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(answer)
-                                    .font(font_ui(TYPE_MD))
-                                    .color(pal.ink),
-                            );
-                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("claude_done_scroll")
+                            .max_height(55.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(answer)
+                                        .font(font_ui(TYPE_MD))
+                                        .color(pal.ink),
+                                );
+                            });
                     }
                     ClaudeStatus::Error { error, .. } => {
-                        ui.label(
-                            RichText::new(tr!("Keine Antwort: {}", "No answer: {}", error))
-                                .font(font_ui(TYPE_SM))
-                                .color(pal.danger),
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("claude_error_scroll")
+                            .max_height(55.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(tr!("Keine Antwort: {}", "No answer: {}", error))
+                                        .font(font_ui(TYPE_SM))
+                                        .color(pal.danger),
+                                );
+                            });
                     }
                     ClaudeStatus::Idle => {}
                 }

@@ -27,10 +27,31 @@ use eframe::egui::{
 const FOOTER_H: f32 = 42.0;
 /// Height of the bottom 4-tab keyboard dock in Silent Telemetry Rail.
 const RAIL_DOCK_H: f32 = 44.0;
+/// Chrome overhead of `render_claude_dock` (`1 px` top hairline + `6+6 px` vertical margins + `3 px` slack).
+const CLAUDE_DOCK_OVERHEAD_H: f32 = 16.0;
+/// Gap inserted between answer area and prompt bar when both are visible.
+const CLAUDE_DOCK_GAP_H: f32 = 4.0;
 /// Quick questions and input line of the Claude bar.
-const CLAUDE_BAR_H: f32 = 66.0;
-/// Answer area of the Claude bar.
-const CLAUDE_ANSWER_H: f32 = 88.0;
+const CLAUDE_BAR_H: f32 = 68.0;
+/// Scroll-capped answer/error area of the Claude bar (`8` pad + `28` hdr + `55` scroll + `9` footer + `6` slack).
+const CLAUDE_ANSWER_H: f32 = 106.0;
+
+fn claude_dock_reserve(claude_active: bool, claude_bar_open: bool) -> f32 {
+    if !claude_active && !claude_bar_open {
+        return 0.0;
+    }
+    let mut h = CLAUDE_DOCK_OVERHEAD_H;
+    if claude_active {
+        h += CLAUDE_ANSWER_H;
+    }
+    if claude_bar_open {
+        h += CLAUDE_BAR_H;
+    }
+    if claude_active && claude_bar_open {
+        h += CLAUDE_DOCK_GAP_H;
+    }
+    h
+}
 
 /// Square borderless icon button (>= 26 px hit target): transparent at rest, `pal.hover` with
 /// `RADIUS_CONTROL` on hover, soft emerald tint when toggled `on`.
@@ -142,8 +163,57 @@ fn flat_icon_button(
     resp
 }
 
+/// Flat borderless text-only hover-ghost button with exact caller-supplied `rect` and `font_ui(TYPE_SM)`
+/// so sibling footer buttons never jump vertically or change font weight on toggle.
+fn flat_text_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    pal: &ThemePalette,
+    active: bool,
+) -> egui::Response {
+    let resp = ui
+        .interact(rect, egui::Id::new(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+    let draw_rect = if resp.is_pointer_button_down_on() {
+        rect.shrink(0.5)
+    } else {
+        rect
+    };
+    let (bg, fg) = if active {
+        (
+            pal.action
+                .gamma_multiply(if pal.is_light { 0.11 } else { 0.15 }),
+            pal.action,
+        )
+    } else if hovered {
+        (pal.hover, pal.ink)
+    } else {
+        (Color32::TRANSPARENT, pal.ink_muted)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(draw_rect, Rounding::same(RADIUS_CONTROL), bg);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(RADIUS_CONTROL),
+            Stroke::new(1.0_f32, pal.action),
+        );
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_ui(TYPE_SM), fg);
+    ui.painter()
+        .galley(draw_rect.center() - galley.size() * 0.5, galley, fg);
+    resp
+}
+
 /// Computes horizontal widths & padding for a single-row tab bar so all German tabs
-/// (including `Beleg` and 2-digit counter badges) stay unclipped inside `max_w`.
+/// (including `Beleg` and 3-digit counter badges) stay strictly within `max_w`.
 fn fit_tab_widths(
     base_icon_w: f32,
     text_widths: &[f32],
@@ -160,7 +230,7 @@ fn fit_tab_widths(
             .collect()
     };
     let mut widths = calc(pad_l, icon_gap, pad_r);
-    let total: f32 = widths.iter().sum();
+    let mut total: f32 = widths.iter().sum();
     if total > max_w && !widths.is_empty() {
         let excess = total - max_w;
         let per_tab = (excess / widths.len() as f32).max(0.0);
@@ -172,6 +242,15 @@ fn fit_tab_widths(
         icon_gap -= shrink_ig;
         pad_r -= shrink_pr;
         widths = calc(pad_l, icon_gap, pad_r);
+        total = widths.iter().sum();
+        // Final overflow guard (e.g. 3-digit port badges > 99): proportionally scale down
+        // so tabs never collide with the right-hand Settings gear button.
+        if total > max_w && max_w > 0.0 {
+            let scale = (max_w / total).clamp(0.4, 1.0);
+            for w in &mut widths {
+                *w *= scale;
+            }
+        }
     }
     (pad_l, icon_gap, pad_r, widths)
 }
@@ -219,16 +298,7 @@ impl StromWidgetApp {
         self.render_instrument_tabbar(ui, pal);
 
         // Compute remaining scroll height above optional Claude bar + 42 px Footer
-        let mut bottom_reserve = FOOTER_H;
-        if claude_active || self.claude_bar_open {
-            bottom_reserve += 10.0;
-        }
-        if self.claude_bar_open {
-            bottom_reserve += CLAUDE_BAR_H;
-        }
-        if claude_active {
-            bottom_reserve += CLAUDE_ANSWER_H;
-        }
+        let bottom_reserve = FOOTER_H + claude_dock_reserve(claude_active, self.claude_bar_open);
         let body_h = (ui.available_height() - bottom_reserve).max(160.0);
 
         // Scrollable Tab Body
@@ -494,6 +564,10 @@ impl StromWidgetApp {
         let (pad_l, icon_gap, _pad_r, tab_ws) = fit_tab_widths(11.5, &text_ws, &badge_ws, max_tabs_w);
 
         let mut tx = tabs_left;
+        let tabs_clip = Rect::from_min_max(
+            Pos2::new(tabs_left, bar.top()),
+            Pos2::new(gear_rect.left() - 2.0, bar.bottom()),
+        );
         for (p, tab_w) in prepared.into_iter().zip(tab_ws) {
             let (tab_id, icon, title, key_hint, is_on, title_g, title_w, badge_g, _badge_w) = p;
             let tab_rect = Rect::from_min_size(Pos2::new(tx, bar.top()), Vec2::new(tab_w, h));
@@ -506,18 +580,18 @@ impl StromWidgetApp {
                 pal.ink_muted
             };
 
+            let clipped = ui.painter().with_clip_rect(tab_rect.intersect(tabs_clip));
             let ic_center = Pos2::new(tab_rect.left() + pad_l + 5.75, cy);
             match icon {
-                TabIcon::Bolt => draw_bolt_icon(ui.painter(), ic_center, 11.5, col),
-                TabIcon::Calendar => draw_calendar_icon(ui.painter(), ic_center, 11.5, col),
-                TabIcon::Pulse => draw_pulse_icon(ui.painter(), ic_center, 11.5, col),
-                TabIcon::Cpu => draw_cpu_icon(ui.painter(), ic_center, 11.5, col),
-                TabIcon::Moon => draw_moon_icon(ui.painter(), ic_center, col, pal.ground),
+                TabIcon::Bolt => draw_bolt_icon(&clipped, ic_center, 11.5, col),
+                TabIcon::Calendar => draw_calendar_icon(&clipped, ic_center, 11.5, col),
+                TabIcon::Pulse => draw_pulse_icon(&clipped, ic_center, 11.5, col),
+                TabIcon::Cpu => draw_cpu_icon(&clipped, ic_center, 11.5, col),
+                TabIcon::Moon => draw_moon_icon(&clipped, ic_center, col, pal.ground),
             }
 
             let text_x = tab_rect.left() + pad_l + 11.5 + icon_gap;
-            ui.painter()
-                .galley(Pos2::new(text_x, cy - title_g.size().y * 0.5), title_g, col);
+            clipped.galley(Pos2::new(text_x, cy - title_g.size().y * 0.5), title_g, col);
 
             if let Some(bg_g) = badge_g {
                 let bw = bg_g.size().x + 8.0;
@@ -527,18 +601,16 @@ impl StromWidgetApp {
                     Vec2::new(bw, bh),
                 );
                 // Borderless soft pill badge matching hover-card aesthetic.
-                ui.painter()
-                    .rect_filled(br, Rounding::same(RADIUS_PILL), pal.input_ground);
-                ui.painter()
-                    .galley(br.center() - bg_g.size() * 0.5, bg_g, pal.action);
+                clipped.rect_filled(br, Rounding::same(RADIUS_PILL), pal.input_ground);
+                clipped.galley(br.center() - bg_g.size() * 0.5, bg_g, pal.action);
             }
 
             if is_on {
                 let ul = Rect::from_min_max(
                     Pos2::new(tab_rect.left() + 6.0, bar.bottom() - 2.0),
-                    Pos2::new(tab_rect.right() - 6.0, bar.bottom()),
+                    Pos2::new((tab_rect.right() - 6.0).min(tabs_clip.right()), bar.bottom()),
                 );
-                ui.painter().rect_filled(ul, Rounding::same(1.0), pal.action);
+                clipped.rect_filled(ul, Rounding::same(1.0), pal.action);
             }
 
             let tip = if key_hint.is_empty() {
@@ -633,34 +705,26 @@ impl StromWidgetApp {
             self.trigger_goodnight(ctx);
         }
 
-        // 2. Flat ghost `Claude fragen` / `Ask Claude` button (reusing `ui::flat_action_button`)
+        // 2. Flat ghost `Claude fragen` / `Ask Claude` button (uniform 28 px height & `font_ui(TYPE_SM)`)
         let cl_lbl = t("Claude fragen", "Ask Claude");
-        let cl_g = ui
+        let cl_w = ui
             .painter()
-            .layout_no_wrap(cl_lbl.to_string(), font_semi(TYPE_SM), Color32::PLACEHOLDER);
-        let cl_w = cl_g.size().x + 20.0;
+            .layout_no_wrap(cl_lbl.to_string(), font_ui(TYPE_SM), Color32::PLACEHOLDER)
+            .size()
+            .x
+            + 20.0;
         let cl_rect = Rect::from_min_size(
             Pos2::new(n_rect.right() + 4.0, cy - btn_h * 0.5),
             Vec2::new(cl_w, btn_h),
         );
-        let cl_resp = if self.claude_bar_open {
-            // Active toggled state keeps soft emerald tint without box borders.
-            let resp = ui
-                .interact(cl_rect, egui::Id::new("footer_claude_on"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                cl_rect,
-                Rounding::same(RADIUS_CONTROL),
-                pal.action
-                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.15 }),
-            );
-            ui.painter()
-                .galley(cl_rect.center() - cl_g.size() * 0.5, cl_g, pal.action);
-            resp
-        } else {
-            let mut cl_ui = ui.new_child(egui::UiBuilder::new().max_rect(cl_rect));
-            super::flat_action_button(&mut cl_ui, cl_lbl, pal, false)
-        };
+        let cl_resp = flat_text_button(
+            ui,
+            cl_rect,
+            "footer_claude",
+            cl_lbl,
+            pal,
+            self.claude_bar_open,
+        );
         if cl_resp
             .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
             .clicked()
@@ -711,16 +775,7 @@ impl StromWidgetApp {
         // Calm Top Bar directly on `pal.ground`
         self.render_rail_topbar(ui, ctx, pal);
 
-        let mut bottom_reserve = RAIL_DOCK_H;
-        if claude_active || self.claude_bar_open {
-            bottom_reserve += 10.0;
-        }
-        if self.claude_bar_open {
-            bottom_reserve += CLAUDE_BAR_H;
-        }
-        if claude_active {
-            bottom_reserve += CLAUDE_ANSWER_H;
-        }
+        let bottom_reserve = RAIL_DOCK_H + claude_dock_reserve(claude_active, self.claude_bar_open);
         let body_h = (ui.available_height() - bottom_reserve).max(160.0);
 
         let mut scroll = egui::ScrollArea::vertical();
@@ -812,14 +867,14 @@ impl StromWidgetApp {
         let pin_rect = quit_rect.translate(Vec2::new(-btn - 3.0, 0.0));
         let gear_rect = pin_rect.translate(Vec2::new(-btn - 3.0, 0.0));
 
-        // Compact borderless Receipt / Beleg button left of gear
+        // Compact borderless Receipt / Beleg button left of gear (measured & drawn with `font_ui(TYPE_SM)`)
         let rec_lbl = t("Beleg", "Receipt");
         let rg_w = ui
             .painter()
-            .layout_no_wrap(rec_lbl.to_string(), font_ui(TYPE_XS), pal.ink_muted)
+            .layout_no_wrap(rec_lbl.to_string(), font_ui(TYPE_SM), pal.ink_muted)
             .size()
             .x;
-        let rec_w = rg_w + 30.0;
+        let rec_w = rg_w + 32.0;
         let rec_rect = Rect::from_min_size(
             Pos2::new(gear_rect.left() - 6.0 - rec_w, cy - 12.5),
             Vec2::new(rec_w, 25.0),
@@ -1016,16 +1071,7 @@ impl StromWidgetApp {
         // Compact 44 px Command Topbar seamlessly on `pal.ground` with inline center tabs
         self.render_cockpit_topbar(ui, ctx, pal);
 
-        let mut bottom_reserve = 0.0;
-        if claude_active || self.claude_bar_open {
-            bottom_reserve += 10.0;
-        }
-        if self.claude_bar_open {
-            bottom_reserve += CLAUDE_BAR_H;
-        }
-        if claude_active {
-            bottom_reserve += CLAUDE_ANSWER_H;
-        }
+        let bottom_reserve = claude_dock_reserve(claude_active, self.claude_bar_open);
         let body_h = (ui.available_height() - bottom_reserve).max(160.0);
 
         let mut scroll = egui::ScrollArea::vertical();
@@ -1473,19 +1519,144 @@ impl StromWidgetApp {
 }
 
 #[cfg(test)]
+pub(super) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicU8},
+        Arc, Condvar, Mutex,
+    };
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!("strom-widget-ui-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+
+    let settings = crate::selftest::demo_settings();
+    let mut session_mgr = crate::session::SessionManager::new(dir.clone());
+    crate::selftest::seed_demo_history(&mut session_mgr, settings.price_ct);
+    crate::selftest::seed_demo_session(&mut session_mgr, settings.price_ct);
+    let sessions_cache = session_mgr.list_sessions(20);
+    let active_summary = Some(session_mgr.summary_of(&session_mgr.s, "Good night"));
+    let mut sys_view = crate::sensors::SysMonView::default();
+    crate::selftest::apply_demo_system_data(&mut sys_view);
+    let reading = crate::selftest::demo_reading();
+    let session_mgr = Arc::new(Mutex::new(session_mgr));
+    let shared = Arc::new(Mutex::new(crate::SharedSensorData {
+        seq: 1,
+        sessions_gen: 0,
+        reading: reading.clone(),
+        has_real_reading: true,
+        high_watt_alert_active: false,
+        sys: sys_view.clone(),
+        settings_snap: settings.clone(),
+        expanded: true,
+        ports_wanted: false,
+        auto_probe_web_uis: false,
+        scan_web_requested: false,
+        wake_now: false,
+        active_monitors: vec!["Main Display".into(), "Side Display".into()],
+        last_strip_sig: None,
+        ws_trim_at: None,
+    }));
+
+    let app = StromWidgetApp {
+        price_input_buf: "35".into(),
+        price_input_valid: true,
+        budget_buf: "45".into(),
+        high_watt_alert_buf: "300".into(),
+        rest_w_buf: "35".into(),
+        psu_w_buf: "750".into(),
+        monitor_w_bufs: vec!["38".into(), "28".into()],
+        smartplug_host_buf: String::new(),
+        smartplug_poller: Arc::new(crate::smartplug::SmartPlugPoller::new()),
+        smartplug_test_state: Arc::new(Mutex::new(crate::SmartPlugTestState::Idle)),
+        smartplug_test_gen: Arc::new(AtomicU64::new(0)),
+        applied_theme_id: settings.theme.clone(),
+        settings,
+        session_mgr,
+        io_mu: Arc::new(Mutex::new(())),
+        reading,
+        has_real_reading: true,
+        sys_view,
+        detected_monitors: vec!["Main Display".into(), "Side Display".into()],
+        sensor_shared: shared,
+        sensor_wake: Arc::new(Condvar::new()),
+        probing_allowed: Arc::new(AtomicBool::new(false)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        last_sensor_seq: 1,
+        last_sessions_gen: 0,
+        high_watt_alert_active: false,
+        expanded: true,
+        grows_up: true,
+        active_tab: ActiveTab::Live,
+        chart_range_s: 900,
+        pinned_chart_moment: None,
+        open_spike_idx: None,
+        sys_filter: String::new(),
+        sys_port_filter: crate::PortFilter::All,
+        proc_sort: crate::ProcSort::Ram,
+        proc_grouped: true,
+        selected_proc_key: None,
+        confirm_kill_tree: None,
+        proc_action_feedback: None,
+        selected_proc_priority: None,
+        scroll_system_top: false,
+        web_scan_started_at: None,
+        copy_feedback: None,
+        hist_period: crate::HistPeriod::Month,
+        hist_cache_key: None,
+        hist_period_cache: None,
+        heatmap_cache_key: None,
+        heatmap_cache: None,
+        sessions_shown: 20,
+        net_month: true,
+        export_note: None,
+        last_export_dir: None,
+        active_summary,
+        summary_title: "Good night".into(),
+        summary_fresh: true,
+        summary_return_tab: ActiveTab::Live,
+        frozen_chart: None,
+        shutdown_armed_until: None,
+        shutdown_scheduled: false,
+        settings_dirty_since: None,
+        claude_bar_open: false,
+        claude_input: String::new(),
+        claude_status: Arc::new(Mutex::new(ClaudeStatus::Idle)),
+        claude_history: Arc::new(Mutex::new(Vec::new())),
+        strip_host: None,
+        flyout_hwnd: 0,
+        pending_show_flyout: 0,
+        fonts_loaded: true,
+        monitor_detect_in_flight: Arc::new(AtomicBool::new(false)),
+        last_monitor_detect: None,
+        autostart_check_result: Arc::new(AtomicU8::new(0)),
+        admin_status_note: None,
+        last_rect_sync: None,
+        initial_style_applied: true,
+        strip_drag: None,
+        last_applied_rect: (0, 0, 0, 0, 0),
+        z_state: Arc::new(AtomicU8::new(0)),
+        sessions_cache,
+        self_test_dir: None,
+        self_test_isolated_appdata: None,
+        self_test_step: 0,
+        self_test_timer: Instant::now(),
+        self_test_waiting: false,
+        self_test_settled_frames: 0,
+        self_test_scroll: None,
+        demo_data: true,
+    };
+    (app, dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn instrument_tabbar_fits_all_five_de_tabs_with_two_digit_badges_in_460pt() {
         let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name("semibold".into()), prop);
-        }
-        ctx.set_fonts(fonts);
+        StromWidgetApp::configure_fonts(&ctx);
 
         // 460 pt flyout - left(8) - gear(28) - right(12) - gap(4) = 408 pt budget
         let max_tabs_w = 460.0 - 8.0 - 28.0 - 12.0 - 4.0;
@@ -1521,7 +1692,76 @@ mod tests {
                     total <= max_tabs_w + 0.5,
                     "5 DE tabs + 2-digit badges exceeded 460pt budget: {total:.1} > {max_tabs_w:.1}"
                 );
+
+                // Also verify 3-digit port badges (> 99) never overflow before `gear_rect`
+                let big_badges = [Some("99"), None, None, Some("128"), None];
+                let big_badge_ws: Vec<f32> = big_badges
+                    .iter()
+                    .map(|b| {
+                        b.map(|n| {
+                            ui.painter()
+                                .layout_no_wrap(n.to_string(), font_semi(TYPE_XS), Color32::WHITE)
+                                .size()
+                                .x
+                                + 11.0
+                        })
+                        .unwrap_or(0.0)
+                    })
+                    .collect();
+                let (_, _, _, big_widths) =
+                    fit_tab_widths(11.5, &text_ws, &big_badge_ws, max_tabs_w);
+                let big_total: f32 = big_widths.iter().sum();
+                assert!(
+                    big_total <= max_tabs_w + 0.5,
+                    "5 DE tabs + 3-digit badges exceeded 460pt budget: {big_total:.1} > {max_tabs_w:.1}"
+                );
             });
         });
+    }
+
+    #[test]
+    fn claude_dock_reserve_covers_multiline_done_and_error_answers() {
+        let (mut app, dir) = make_test_app("claude-dock");
+        app.claude_bar_open = true;
+        let pal = ThemePalette::for_id("instrument");
+        let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
+
+        let long_text = "Line 1: power summary.\nLine 2: GPU peaked at 310 W.\nLine 3: CPU averaged 55 W.\nLine 4: Idle baseline looks clean.\nLine 5: Monitor dimmed at 22:15.\nLine 6: Consider Eco mode.";
+        for status in [
+            ClaudeStatus::Done {
+                label: "Summary".into(),
+                answer: long_text.into(),
+            },
+            ClaudeStatus::Error {
+                label: "Summary".into(),
+                error: long_text.into(),
+            },
+        ] {
+            *app.claude_status.lock().unwrap() = status;
+            let reserve = claude_dock_reserve(true, true);
+            let mut measured_h = 0.0_f32;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let start_y = ui.cursor().top();
+                            app.render_claude_dock(ui, ctx, &pal, true);
+                            measured_h = ui.cursor().top() - start_y;
+                        });
+                },
+            );
+            assert!(
+                measured_h <= reserve,
+                "Claude dock ({measured_h:.1}px) exceeded reserve ({reserve:.1}px)!"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

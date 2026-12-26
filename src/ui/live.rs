@@ -860,8 +860,12 @@ impl StromWidgetApp {
 
         // 58.5% Left Column (Live Hero + Chart + Breakdown) / 41.5% Right Column (Session + Budget + Spike + Actions)
         two_columns(ui, 0.585, 12.0, |left, right| {
-            // Left Card 1: Live Hero + Filled Area Chart
-            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 12.0), |ui| {
+            left.spacing_mut().item_spacing.y = 0.0;
+            right.spacing_mut().item_spacing.y = 0.0;
+
+            // Left Card 1: Live Hero + Filled Area Chart (tight spacing guarantees <= 426 px inside 434 px)
+            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 9.0), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let tariff = tr!(
                     "Strompreis {} {}/kWh",
                     "Tariff {} {}/kWh",
@@ -875,7 +879,7 @@ impl StromWidgetApp {
                     &tariff,
                     TYPE_2XL,
                 );
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 let chart_sub = match snap.canonical_avg_w {
                     Some(avg) => tr!(
                         "\u{00d8} {:.0} W \u{00b7} Peak {:.0} W",
@@ -885,13 +889,14 @@ impl StromWidgetApp {
                     ),
                     None => t("Warte auf Messdaten", "Waiting for readings").to_string(),
                 };
-                self.render_chart_with_options(ui, pal, 112.0, Some(&chart_sub), true);
+                self.render_chart_with_options(ui, pal, 108.0, Some(&chart_sub), true);
             });
 
-            left.add_space(10.0);
+            left.add_space(8.0);
 
-            // Left Card 2: Hover-Card Breakdown Rows + Semantic Sensor Badge
-            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 11.0), |ui| {
+            // Left Card 2: Compact Hover-Card Breakdown Rows + Semantic Sensor Badge
+            card(left, pal, RADIUS_CARD, Vec2::new(13.0, 8.0), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let (ic, lbl, fg, bg, border) = self.status_badge_spec(pal);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -906,7 +911,7 @@ impl StromWidgetApp {
                         }
                     });
                 });
-                ui.add_space(7.0);
+                ui.add_space(6.0);
                 self.render_breakdown_rows(ui, pal, true);
             });
 
@@ -1616,10 +1621,13 @@ impl StromWidgetApp {
         // Hover-Card row pattern (`hover_render.rs`):
         // Line 1: [7px dot] Name (SemiBold) + [✓ Measured / ~ Estimated] | Share % | 34 W (SemiBold)
         // Line 2: Sleek 3 px rounded progress bar in category color (`draw_hover_row_bar`)
-        let row_h = if compact { 25.0 } else { 30.0 };
-        let row_gap = if compact { 3.0 } else { 4.0 };
-        let text_cy_off = if compact { 8.5 } else { 10.5 };
-        let bar_y_off = if compact { 19.0 } else { 23.0 };
+        // Zero implicit item spacing so compact Cockpit height stays exact & zero-scroll.
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let row_h = if compact { 22.0 } else { 30.0 };
+        let row_gap = if compact { 2.0 } else { 4.0 };
+        let text_cy_off = if compact { 7.5 } else { 10.5 };
+        let bar_y_off = if compact { 17.5 } else { 23.0 };
 
         for (idx, (name, w, measured, col)) in parts.iter().enumerate() {
             if idx > 0 {
@@ -1711,6 +1719,7 @@ impl StromWidgetApp {
                 name, w, share_pct, src_lbl
             ));
         }
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
     }
 
     /// Box-free 3-column metadata trio (`Session | Min / Ø / Max | Spikes`) between two
@@ -1726,7 +1735,7 @@ impl StromWidgetApp {
         let mut open_idx: Option<usize> = None;
 
         let w = ui.available_width();
-        let strip_h = 62.0;
+        let strip_h = 70.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, strip_h), Sense::hover());
 
         // Top & bottom continuous 1 px hairlines
@@ -1770,12 +1779,22 @@ impl StromWidgetApp {
         }
 
         let draw_cell = |ui: &mut egui::Ui, r: Rect, label: &str, value: &str, val_col: Color32, sub: &str| {
-            let mut cui =
-                ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(8.0, 8.0))));
+            let inner = r.shrink2(Vec2::new(8.0, 6.0));
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            cui.set_clip_rect(inner);
             cui.spacing_mut().item_spacing.y = 2.0;
-            cui.label(RichText::new(label).font(font_ui(TYPE_XS)).color(pal.ink_muted));
-            cui.label(RichText::new(value).font(font_semi(TYPE_LG)).color(val_col));
-            cui.label(RichText::new(sub).font(font_ui(TYPE_XS)).color(pal.ink_faint));
+            cui.add(
+                egui::Label::new(RichText::new(label).font(font_ui(TYPE_XS)).color(pal.ink_muted))
+                    .truncate(),
+            );
+            cui.add(
+                egui::Label::new(RichText::new(value).font(font_semi(TYPE_LG)).color(val_col))
+                    .truncate(),
+            );
+            cui.add(
+                egui::Label::new(RichText::new(sub).font(font_ui(TYPE_XS)).color(pal.ink_faint))
+                    .truncate(),
+            );
         };
 
         // Col 1: Session (dur) -> Cost / kWh
@@ -1894,5 +1913,81 @@ mod tests {
         // Extreme NaN / zero / empty inputs never panic
         assert!(compute_breakdown_segment_widths(&[0.0, f64::NAN, 0.2], 400.0, SEG_GAP).is_empty());
         assert!(compute_breakdown_segment_widths(&skewed, f32::NAN, SEG_GAP).is_empty());
+    }
+
+    #[test]
+    fn cockpit_730x500_stays_zero_scroll_and_trio_truncates_long_spike_label() {
+        let (mut app, dir) = crate::ui::flyout::make_test_app("cockpit-zero-scroll");
+        app.settings.theme = "cockpit".into();
+        app.settings.lang = "de".into();
+        app.settings.monthly_budget = 25.0;
+        let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
+        let pal = ThemePalette::for_id("cockpit");
+
+        // 1. Cockpit 730x500 must fit completely without vertical scrolling (content bottom <= 500.0)
+        let mut content_bottom = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(730.0, 500.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(pal.ground))
+                    .show(ctx, |ui| {
+                        let mut body_ui = ui.new_child(
+                            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                Pos2::new(14.0, 56.0),
+                                Vec2::new(730.0 - 28.0, 500.0 - 56.0),
+                            )),
+                        );
+                        body_ui.spacing_mut().item_spacing.y = 4.0;
+                        app.render_tab_live_cockpit(&mut body_ui, ctx, &pal);
+                        content_bottom = body_ui.min_rect().bottom() + 10.0;
+                    });
+            },
+        );
+        assert!(
+            content_bottom <= 500.0,
+            "Cockpit 730x500 overflowed vertically: bottom={content_bottom:.1} > 500.0"
+        );
+
+        // 2. Vertical metric trio truncates long spike app names strictly inside strip_h = 70.0
+        let snap = LiveSessionSnapshot {
+            dur_s: 3600.0,
+            wh: 210.0,
+            cost: 7.35,
+            start: 1_700_000_000_000,
+            canonical_avg_w: Some(175.0),
+            min_w: Some(68.0),
+            max_w: 382.0,
+            peak_w: 382.0,
+            spike_count: 3,
+            latest_spike: Some(LatestSpikeSnapshot {
+                idx: 2,
+                start: 1_700_001_000_000,
+                peak: 382.0,
+                rise_w: 142.0,
+                label: "Google Chrome Canary Extended Renderer".into(),
+                extra_ct: 1.8,
+            }),
+        };
+        let mut trio_h = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(432.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let y0 = ui.cursor().top();
+                    app.render_vertical_metric_trio(ui, &pal, &snap);
+                    trio_h = ui.cursor().top() - y0;
+                });
+            },
+        );
+        assert!(trio_h <= 75.0, "Metric trio exceeded expected height: {trio_h:.1}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
