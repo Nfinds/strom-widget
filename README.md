@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/Nfinds/strom-widget/actions/workflows/ci.yml"><img src="https://github.com/Nfinds/strom-widget/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Windows-10_%C2%B7_11-0B0B0C" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/portable-4.0_MB_%C2%B7_no_admin-10936B" alt="4.0 MB portable exe, zero admin default">
+  <img src="https://img.shields.io/badge/portable-4.5_MB_%C2%B7_no_admin-10936B" alt="4.5 MB portable exe, zero admin default">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C" alt="MIT license"></a>
 </p>
 
@@ -20,7 +20,7 @@ a built-in read-only `--mcp` stdio server for AI coding agents.
 
 <p align="center">
   <a href="https://github.com/Nfinds/strom-widget/releases/latest/download/Strom-Widget.exe"><b>Download Strom-Widget.exe</b></a>
-  &nbsp;·&nbsp; single ~4.0 MB portable exe &nbsp;·&nbsp; no installer &nbsp;·&nbsp; zero-admin default
+  &nbsp;·&nbsp; single ~4.5 MB portable exe &nbsp;·&nbsp; no installer &nbsp;·&nbsp; zero-admin default
 </p>
 
 - **Real wattage, honest provenance &amp; opt-in LAN Smart Plug.** Multi-socket CPU RAPL via English
@@ -91,9 +91,9 @@ Exposed read-only tools:
 Collapsed taskbar strip on Windows 11 (AMD Ryzen 7 7700X + NVIDIA RTX 4070 Ti SUPER, dual 3440×1440
 displays, measured over 30 s with [`tools/measure.ps1`](tools/measure.ps1)):
 
-| Metric | v2.2.0 | v2.3.0+ | Change |
+| Metric | v2.2.0 | v2.8.0 | Change |
 |---|---:|---:|---:|
-| Portable release binary | 4.99 MB | **~4.0 MB** | single static exe |
+| Portable release binary | 4.99 MB | **4.5 MB** | single static exe |
 | Idle CPU (all cores, 30 s) | 0.039 % | **0.003 %** | −92.3 % |
 | Thread wakeups / sec (30 s) | 67.9 / s | **14.3 / s** | −78.9 % |
 | Working set (collapsed) | 92.7 MB | **~10.6 MB** | −88.6 % |

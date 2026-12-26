@@ -32,7 +32,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo deny --locked check licenses
 ```
 
-- **Unit tests (`cargo test --locked`):** 105+ deterministic unit tests covering atomic `.bak`
+- **Unit tests (`cargo test --locked`):** 186 deterministic unit tests (plus 1 `#[ignore]` live HKCU round-trip) covering atomic `.bak`
   storage, all 7 PSU 80 PLUS efficiency curves, GPU `Nvml`/`PdhEstimated`/`IdleOnly` paths,
   battery discharge mode, DPMS scaling, legacy `settings.json` backwards compatibility (including
   `"brand"`/`"brand_light"`/`"graphite"` migration), the 7 Nativ+ skins (`THEMES`), WCAG 2.1 AA
@@ -125,8 +125,8 @@ and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
 Raise `version` in `Cargo.toml` (through a pull request), then push a tag with the same number:
 
 ```powershell
-git tag v2.4.0
-git push origin v2.4.0
+git tag v2.8.0
+git push origin v2.8.0
 ```
 
 GitHub Actions checks that the tag matches `Cargo.toml`, runs `cargo test --locked` and `cargo deny --locked check licenses`, builds the exe with `build-release.ps1`,
