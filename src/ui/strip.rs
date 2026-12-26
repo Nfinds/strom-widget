@@ -1,7 +1,6 @@
 //! Modular Nativ+ collapsed taskbar strip (plus desktop corner fallback).
 //!
 //! Layout (left to right, zero logo clutter in the collapsed strip):
-//! - Optional 3 px semantic status edge (only in `SkinLayout::Rail`)
 //! - Live wattage all the way on the far left (`212 W`, EU-colored in `Label`, coral-red on alert)
 //! - Optional 45-second mini watt curve (`strip_sparkline`, ~24 live samples) right next to wattage
 //! - Optional stacked running cost (`7.4 ct/h`) + session total (`0.04 €`) (`strip_cost`)
