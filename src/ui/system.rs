@@ -7,16 +7,15 @@ use crate::i18n::t;
 use crate::procs::{self, ProcPriority, ProcessEntry};
 use crate::sensors::{ListeningPortEntry, RamGroup};
 use crate::theme::{
-    card, draw_chevron_icon, draw_close_icon, draw_diag_arrow_icon, draw_shield_icon,
-    draw_status_badge, pct_color, skin_layout, SkinLayout, StatusIcon, ThemePalette, TYPE_MD,
-    TYPE_SM, TYPE_XS,
+    card, draw_check_icon, draw_chevron_icon, draw_close_icon, draw_diag_arrow_icon,
+    draw_shield_icon, font_mono, font_semi, font_ui, pct_color, skin_layout, SkinLayout,
+    ThemePalette, RADIUS_CONTROL, RADIUS_PILL, TYPE_MD, TYPE_SM, TYPE_XS,
 };
-use crate::ui::bars::segmented;
-use crate::ui::{draw_meter_bar, two_columns};
+use crate::ui::{draw_hover_row_bar, flat_action_button, pill_chip, two_columns};
 use crate::{PortFilter, ProcSort, StromWidgetApp};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
-    Sense, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense,
+    Stroke, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -148,6 +147,60 @@ struct UnifiedPortItem {
     is_lan: bool,
 }
 
+fn draw_soft_pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, pal: &ThemePalette) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_semi(TYPE_XS), fg);
+    let icon_w = 10.5;
+    let gap = 4.0;
+    let pad_x = 8.0;
+    let h = (g.size().y + 6.0).max(20.0);
+    let total_w = pad_x * 2.0 + icon_w + gap + g.size().x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let bg = fg.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 });
+    ui.painter().rect_filled(rect, Rounding::same(RADIUS_PILL), bg);
+    let ic = Pos2::new(rect.left() + pad_x + icon_w * 0.5, rect.center().y);
+    draw_check_icon(ui.painter(), ic, 10.0, fg);
+    ui.painter().galley(
+        Pos2::new(rect.left() + pad_x + icon_w + gap, rect.center().y - g.size().y * 0.5),
+        g,
+        fg,
+    );
+}
+
+fn draw_hairline(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+        Stroke::new(1.0_f32, pal.rule),
+    );
+}
+
+/// Renders a disabled-aware flat action button (`flat_action_button` when enabled, muted at rest when disabled).
+fn flat_action_btn_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    pal: &ThemePalette,
+) -> egui::Response {
+    if enabled {
+        return flat_action_button(ui, label, pal, false);
+    }
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_semi(TYPE_SM), pal.ink_faint);
+    let pad_x = 10.0;
+    let h = (g.size().y + 10.0).max(26.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + pad_x * 2.0, h), Sense::hover());
+    ui.painter().galley(
+        Pos2::new(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5),
+        g,
+        pal.ink_faint,
+    );
+    resp
+}
+
 impl StromWidgetApp {
     // =========================================================================
     // TAB 4: SYSTEM & PORTS (Filter Chips, OAuth-Safe Scanner, Tool Pairs, Processes)
@@ -189,7 +242,7 @@ impl StromWidgetApp {
                     "RAM".to_string(),
                     format!("{:.0}%", self.sys_view.ram),
                     (self.sys_view.ram / 100.0) as f32,
-                    pal.cat_mon,
+                    pal.cat_ram,
                     pct_color(self.sys_view.ram, pal),
                 ),
                 (
@@ -226,28 +279,27 @@ impl StromWidgetApp {
 
             for (row_idx, figures) in [row1, row2].iter().enumerate() {
                 if row_idx > 0 {
-                    ui.add_space(6.0);
+                    ui.add_space(7.0);
                 }
                 ui.columns(3, |cols| {
                     for (i, (lbl, val, share, col, num_col)) in figures.iter().enumerate() {
                         let ui = &mut cols[i];
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new(lbl)
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_ui(TYPE_XS))
                                 .color(pal.ink_muted),
                         );
                         ui.label(
                             RichText::new(val)
-                                .font(FontId::monospace(if row_idx == 1 { TYPE_SM } else { TYPE_MD }))
-                                .strong()
+                                .font(font_semi(TYPE_MD))
                                 .color(*num_col),
                         );
                         let (bar, _) = ui.allocate_exact_size(
-                            Vec2::new((ui.available_width() - 4.0).max(12.0), 3.0),
+                            Vec2::new((ui.available_width() - 6.0).max(12.0), 3.0),
                             Sense::hover(),
                         );
-                        draw_meter_bar(ui.painter(), bar, *share, *col, pal.input_ground);
+                        draw_hover_row_bar(ui.painter(), bar, *share, *col, pal);
                     }
                 });
             }
@@ -271,25 +323,27 @@ impl StromWidgetApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            egui::Frame::none()
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(9.0, 5.0))
+            let search_frame = egui::Frame::none()
+                .fill(pal.input_ground)
+                .rounding(Rounding::same(RADIUS_CONTROL))
+                .inner_margin(Margin::symmetric(10.0, 5.0))
                 .show(ui, |ui| {
-                    ui.set_width(search_w - 18.0);
+                    ui.set_width(search_w - 20.0);
+                    let mut focused = false;
                     ui.horizontal(|ui| {
                         let has_q = !self.sys_filter.is_empty();
                         let edit_w = (ui.available_width() - if has_q { 22.0 } else { 0.0 }).max(60.0);
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.sys_filter)
                                 .frame(false)
+                                .font(font_ui(TYPE_SM))
                                 .desired_width(edit_w)
                                 .hint_text(t(
                                     "Ports, Web-UIs oder Prozesse filtern ...",
                                     "Filter ports, web UIs, or processes ...",
                                 )),
                         );
+                        focused = resp.has_focus();
                         if has_q {
                             let (xr, xresp) =
                                 ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
@@ -309,30 +363,48 @@ impl StromWidgetApp {
                             }
                         }
                     });
+                    focused
                 });
+            if search_frame.inner {
+                ui.painter().rect_stroke(
+                    search_frame.response.rect,
+                    Rounding::same(RADIUS_CONTROL),
+                    Stroke::new(1.0_f32, pal.action),
+                );
+            }
 
-            // Explicit Scan Web UIs button with crisp vector shield icon
+            // Explicit Scan Web UIs button — calm soft/ghost control with crisp vector shield icon
             let (btn_r, btn_resp) =
                 ui.allocate_exact_size(Vec2::new(scan_w, 30.0), Sense::click());
             let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
             let draw_r = if btn_resp.is_pointer_button_down_on() {
-                btn_r.shrink(0.6)
+                btn_r.shrink(0.5)
             } else {
                 btn_r
             };
-            let bg = if btn_resp.hovered() {
+            let bg = if scanning {
+                pal.action.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 })
+            } else if btn_resp.hovered() {
                 pal.hover
             } else {
                 pal.input_ground
             };
-            let border = if scanning {
+            let fg = if scanning {
                 pal.action
+            } else if btn_resp.hovered() {
+                pal.ink
             } else {
-                pal.rule_strong
+                pal.ink_muted
             };
-            let fg = if scanning { pal.action } else { pal.ink };
             ui.painter()
-                .rect(draw_r, Rounding::same(8.0), bg, Stroke::new(1.0_f32, border));
+                .rect_filled(draw_r, Rounding::same(RADIUS_CONTROL), bg);
+            if btn_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    draw_r,
+                    Rounding::same(RADIUS_CONTROL),
+                    Stroke::new(1.0_f32, pal.action),
+                );
+            }
             let lbl = if scanning {
                 t("Pr\u{00fc}ft ...", "Scanning ...")
             } else {
@@ -340,7 +412,7 @@ impl StromWidgetApp {
             };
             let g = ui
                 .painter()
-                .layout_no_wrap(lbl.to_string(), FontId::proportional(TYPE_SM), fg);
+                .layout_no_wrap(lbl.to_string(), font_semi(TYPE_SM), fg);
             let total_content = 12.0 + 5.0 + g.size().x;
             let sx = draw_r.center().x - total_content * 0.5;
             draw_shield_icon(ui.painter(), Pos2::new(sx + 6.0, draw_r.center().y), 12.0, fg);
@@ -435,34 +507,10 @@ impl StromWidgetApp {
                 (PortFilter::Dev, "Dev"),
                 (PortFilter::Db, "DBs"),
             ];
-            let soft_a = if pal.is_light { 0.11 } else { 0.16 };
-            let line_a = if pal.is_light { 0.34 } else { 0.38 };
 
             for (kind, lbl) in chips {
                 let on = self.sys_port_filter == kind;
-                let g = ui.painter().layout_no_wrap(
-                    lbl.to_string(),
-                    FontId::proportional(TYPE_XS),
-                    Color32::PLACEHOLDER,
-                );
-                let w = g.size().x + 16.0;
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                let (bg, border, fg) = if on {
-                    (
-                        pal.action.gamma_multiply(soft_a),
-                        pal.action.gamma_multiply(line_a),
-                        pal.action,
-                    )
-                } else if resp.hovered() {
-                    (pal.hover, pal.rule_strong, pal.ink)
-                } else {
-                    (pal.card, pal.rule_strong, pal.ink_muted)
-                };
-                ui.painter()
-                    .rect(r, Rounding::same(11.0), bg, Stroke::new(1.0_f32, border));
-                ui.painter().galley(r.center() - g.size() * 0.5, g, fg);
-                if resp.clicked() {
+                if pill_chip(ui, lbl, on, pal.action, pal).clicked() {
                     self.sys_port_filter = kind;
                 }
             }
@@ -473,7 +521,7 @@ impl StromWidgetApp {
                         .add(
                             egui::Label::new(
                                 RichText::new(t("Zur\u{00fc}cksetzen", "Reset"))
-                                    .font(FontId::proportional(TYPE_XS))
+                                    .font(font_ui(TYPE_XS))
                                     .underline()
                                     .color(pal.ink_muted),
                             )
@@ -484,14 +532,7 @@ impl StromWidgetApp {
                         reset_port_filters(&mut self.sys_port_filter, &mut self.sys_filter);
                     }
                 } else if !self.settings.auto_probe_web_uis {
-                    draw_status_badge(
-                        ui,
-                        StatusIcon::Check,
-                        t("OAuth-sicher", "OAuth-safe"),
-                        pal.ok,
-                        pal.ok.gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-                        pal.ok.gamma_multiply(if pal.is_light { 0.28 } else { 0.34 }),
-                    );
+                    draw_soft_pill_badge(ui, t("OAuth-sicher", "OAuth-safe"), pal.ok, pal);
                 }
             });
         });
@@ -506,7 +547,7 @@ impl StromWidgetApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(msg)
-                    .font(FontId::monospace(TYPE_XS))
+                    .font(font_mono(TYPE_XS))
                     .color(pal.ok),
             );
             ctx.request_repaint_after(Duration::from_millis(400));
@@ -673,7 +714,8 @@ impl StromWidgetApp {
     }
 }
 
-/// Renders the unified Web UI & Listening Ports rows with `Copy` + `Open ↗` tool pairs.
+/// Renders the unified Web UI & Listening Ports rows inside one calm card with 1 px hairlines,
+/// hover highlights, flat `Copy` action buttons, and accent `Open ↗` pills.
 fn render_port_list(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -682,8 +724,8 @@ fn render_port_list(
     has_active_filter: bool,
     copied_msg: &mut Option<String>,
 ) {
-    if ports.is_empty() {
-        card(ui, pal, 9.0, Vec2::new(11.0, 9.0), |ui| {
+    card(ui, pal, 10.0, Vec2::new(6.0, 6.0), |ui| {
+        if ports.is_empty() {
             let msg = if has_active_filter {
                 t(
                     "Keine passenden Ports oder Web-UIs f\u{00fc}r diesen Filter.",
@@ -695,216 +737,219 @@ fn render_port_list(
                     "No listening local ports detected. Click \"Scan Web UIs\" above to probe safe ports.",
                 )
             };
-            ui.label(
-                RichText::new(msg)
-                    .font(FontId::proportional(TYPE_SM))
-                    .color(pal.ink_muted),
-            );
-        });
-        return;
-    }
-
-    let copy_lbl = t("Kopieren", "Copy");
-    let open_lbl = t("\u{00d6}ffnen", "Open");
-    let copy_w = ui
-        .painter()
-        .layout_no_wrap(copy_lbl.to_string(), FontId::proportional(TYPE_XS), pal.ink)
-        .size()
-        .x
-        + 16.0;
-    let open_w = ui
-        .painter()
-        .layout_no_wrap(open_lbl.to_string(), FontId::proportional(TYPE_XS), pal.ink)
-        .size()
-        .x
-        + 26.0;
-
-    for (idx, item) in ports.iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(6.0);
-        }
-        let row_w = ui.available_width();
-        let row_h = 46.0;
-        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
-        let cy = card_rect.center().y;
-
-        let right_action_w = if item.web_url.is_some() {
-            open_w
-        } else if item.is_db {
-            34.0
-        } else {
-            0.0
-        };
-        let action_gap = if right_action_w > 0.0 { 5.0 } else { 0.0 };
-        let open_rect = Rect::from_min_size(
-            Pos2::new(card_rect.right() - 8.0 - right_action_w, cy - 12.0),
-            Vec2::new(right_action_w, 24.0),
-        );
-        let copy_rect = Rect::from_min_size(
-            Pos2::new(open_rect.left() - action_gap - copy_w, cy - 12.0),
-            Vec2::new(copy_w, 24.0),
-        );
-
-        let copy_resp = ui
-            .interact(
-                copy_rect,
-                ui.id().with(("sys_port_copy", idx, item.port, item.pid)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let open_resp = item.web_url.as_ref().map(|_| {
-            ui.interact(
-                open_rect,
-                ui.id().with(("sys_port_open", idx, item.port, item.pid)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-        });
-
-        let any_hover = copy_resp.hovered() || open_resp.as_ref().is_some_and(|r| r.hovered());
-        ui.painter().rect(
-            card_rect,
-            Rounding::same(8.0),
-            pal.card,
-            Stroke::new(1.0_f32, if any_hover { pal.rule_strong } else { pal.rule }),
-        );
-
-        // 7px Category Dot
-        let dot_col = if item.is_db {
-            pal.cat_rest
-        } else if item.is_lan {
-            pal.net_up
-        } else if item.is_web {
-            pal.action
-        } else {
-            pal.ink_faint
-        };
-        ui.painter()
-            .circle_filled(Pos2::new(card_rect.left() + 13.0, cy - 6.5), 3.5, dot_col);
-
-        // Title + Mono metadata (`node · 127.0.0.1:3000 · PID 4120`), clipped cleanly before tool pair
-        let text_left = card_rect.left() + 23.0;
-        let text_right = (copy_rect.left() - 8.0).max(text_left + 32.0);
-        let text_clip = Rect::from_min_max(
-            Pos2::new(card_rect.left() + 8.0, card_rect.top()),
-            Pos2::new(text_right, card_rect.bottom()),
-        );
-        let tp = ui.painter().with_clip_rect(text_clip);
-        tp.text(
-            Pos2::new(text_left, cy - 7.0),
-            egui::Align2::LEFT_CENTER,
-            &item.title,
-            FontId::proportional(TYPE_SM),
-            pal.ink,
-        );
-        let meta = format!(
-            "{} \u{00b7} {} \u{00b7} PID {}",
-            item.proc_name, item.host_port, item.pid
-        );
-        tp.text(
-            Pos2::new(card_rect.left() + 10.0, cy + 8.0),
-            egui::Align2::LEFT_CENTER,
-            meta,
-            FontId::monospace(TYPE_XS),
-            pal.ink_muted,
-        );
-
-        // Tool Pair Button 1: Copy (URL for web UIs, host:port otherwise)
-        let copy_draw = if copy_resp.is_pointer_button_down_on() {
-            copy_rect.shrink(0.5)
-        } else {
-            copy_rect
-        };
-        ui.painter().rect(
-            copy_draw,
-            Rounding::same(6.0),
-            if copy_resp.hovered() {
-                pal.hover
-            } else {
-                pal.input_ground
-            },
-            Stroke::new(1.0_f32, pal.rule_strong),
-        );
-        ui.painter().text(
-            copy_draw.center(),
-            egui::Align2::CENTER_CENTER,
-            copy_lbl,
-            FontId::proportional(TYPE_XS),
-            pal.ink,
-        );
-        let copy_target = item
-            .web_url
-            .clone()
-            .unwrap_or_else(|| item.host_port.clone());
-        if copy_resp
-            .on_hover_text(tr!("Kopieren: {}", "Copy: {}", copy_target))
-            .clicked()
-        {
-            ctx.copy_text(copy_target.clone());
-            *copied_msg = Some(tr!("Kopiert: {}", "Copied: {}", copy_target));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(msg)
+                            .font(font_ui(TYPE_SM))
+                            .color(pal.ink_muted),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(4.0);
+            return;
         }
 
-        // Tool Pair Button 2: Solid Emerald "Open ↗" (for Web UIs) OR calm "DB" tag (for DBs)
-        if let (Some(url), Some(oresp)) = (&item.web_url, open_resp) {
-            let odraw = if oresp.is_pointer_button_down_on() {
-                open_rect.shrink(0.5)
-            } else {
-                open_rect
-            };
-            let fill = if oresp.hovered() {
-                if pal.is_light {
-                    pal.action.gamma_multiply(0.86)
-                } else {
-                    Color32::from_rgb(0x45, 0xDF, 0xAA)
-                }
-            } else {
-                pal.action
-            };
-            ui.painter().rect(
-                odraw,
-                Rounding::same(6.0),
-                fill,
-                Stroke::new(1.0_f32, fill),
-            );
-            let og = ui.painter().layout_no_wrap(
-                open_lbl.to_string(),
-                FontId::proportional(TYPE_XS),
-                pal.action_ink,
-            );
-            let inner_w = og.size().x + 4.0 + 7.0;
-            let ox = odraw.center().x - inner_w * 0.5;
-            ui.painter().galley(
-                Pos2::new(ox, odraw.center().y - og.size().y * 0.5),
-                og,
-                pal.action_ink,
-            );
-            draw_diag_arrow_icon(
-                ui.painter(),
-                Pos2::new(ox + inner_w - 3.5, odraw.center().y),
-                pal.action_ink,
-            );
-            if oresp
-                .on_hover_text(tr!("\u{00d6}ffnen: {}", "Open: {}", url))
-                .clicked()
-            {
-                open_safe_url(url);
+        let copy_lbl = t("Kopieren", "Copy");
+        let open_lbl = t("\u{00d6}ffnen", "Open");
+        let copy_w = ui
+            .painter()
+            .layout_no_wrap(copy_lbl.to_string(), font_semi(TYPE_SM), pal.ink)
+            .size()
+            .x
+            + 20.0;
+        let open_w = ui
+            .painter()
+            .layout_no_wrap(open_lbl.to_string(), font_semi(TYPE_XS), pal.action_ink)
+            .size()
+            .x
+            + 28.0;
+
+        for (idx, item) in ports.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(2.0);
+                let w = ui.available_width();
+                let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hr.left() + 8.0, hr.center().y),
+                        Pos2::new(hr.right() - 8.0, hr.center().y),
+                    ],
+                    Stroke::new(1.0_f32, pal.rule),
+                );
+                ui.add_space(2.0);
             }
-        } else if item.is_db {
-            ui.painter().rect(
-                open_rect,
-                Rounding::same(6.0),
-                pal.input_ground,
-                Stroke::new(1.0_f32, pal.rule),
+
+            let row_w = ui.available_width();
+            let row_h = 46.0;
+            let (row_rect, row_resp) =
+                ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+            let cy = row_rect.center().y;
+
+            let right_action_w = if item.web_url.is_some() {
+                open_w
+            } else if item.is_db {
+                34.0
+            } else {
+                0.0
+            };
+            let action_gap = if right_action_w > 0.0 { 4.0 } else { 0.0 };
+            let open_rect = Rect::from_min_size(
+                Pos2::new(row_rect.right() - 6.0 - right_action_w, cy - 12.0),
+                Vec2::new(right_action_w, 24.0),
             );
-            ui.painter().text(
-                open_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "DB",
-                FontId::monospace(TYPE_XS),
+            let copy_rect = Rect::from_min_size(
+                Pos2::new(open_rect.left() - action_gap - copy_w, cy - 13.0),
+                Vec2::new(copy_w, 26.0),
+            );
+
+            let open_resp = item.web_url.as_ref().map(|_| {
+                ui.interact(
+                    open_rect,
+                    ui.id().with(("sys_port_open", idx, item.port, item.pid)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+            });
+
+            // Soft row hover highlight without individual box borders
+            let ptr_in_row = row_resp.hovered()
+                || open_resp.as_ref().is_some_and(|r| r.hovered())
+                || ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| row_rect.contains(p));
+            if ptr_in_row {
+                ui.painter().rect_filled(
+                    row_rect,
+                    Rounding::same(RADIUS_CONTROL),
+                    pal.hover.gamma_multiply(0.65),
+                );
+            }
+
+            // 7px Category Dot
+            let dot_col = if item.is_db {
+                pal.cat_ram
+            } else if item.is_lan {
+                pal.net_up
+            } else if item.is_web {
+                pal.action
+            } else {
+                pal.ink_faint
+            };
+            ui.painter()
+                .circle_filled(Pos2::new(row_rect.left() + 12.0, cy - 7.0), 3.5, dot_col);
+
+            // Title (SemiBold MD) + Mono metadata (`node · 127.0.0.1:3000 · PID 4120`), clipped cleanly
+            let text_left = row_rect.left() + 22.0;
+            let text_right = (copy_rect.left() - 6.0).max(text_left + 32.0);
+            let text_clip = Rect::from_min_max(
+                Pos2::new(row_rect.left() + 6.0, row_rect.top()),
+                Pos2::new(text_right, row_rect.bottom()),
+            );
+            let tp = ui.painter().with_clip_rect(text_clip);
+            tp.text(
+                Pos2::new(text_left, cy - 7.5),
+                egui::Align2::LEFT_CENTER,
+                &item.title,
+                font_semi(TYPE_MD),
+                pal.ink,
+            );
+            let meta = format!(
+                "{} \u{00b7} {} \u{00b7} PID {}",
+                item.proc_name, item.host_port, item.pid
+            );
+            tp.text(
+                Pos2::new(row_rect.left() + 8.0, cy + 8.5),
+                egui::Align2::LEFT_CENTER,
+                meta,
+                font_mono(TYPE_XS),
                 pal.ink_muted,
             );
+
+            // Tool Pair Button 1: Flat borderless `Copy` ghost button (`super::flat_action_button`)
+            let copy_target = item
+                .web_url
+                .clone()
+                .unwrap_or_else(|| item.host_port.clone());
+            let mut copy_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(copy_rect)
+                    .id_salt(("sys_port_copy_ui", idx, item.port, item.pid))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let copy_resp = flat_action_button(&mut copy_ui, copy_lbl, pal, false);
+            if copy_resp
+                .on_hover_text(tr!("Kopieren: {}", "Copy: {}", copy_target))
+                .clicked()
+            {
+                ctx.copy_text(copy_target.clone());
+                *copied_msg = Some(tr!("Kopiert: {}", "Copied: {}", copy_target));
+            }
+
+            // Tool Pair Button 2: Calm accent `Open ↗` pill OR subtle borderless `DB` pill tag
+            if let (Some(url), Some(oresp)) = (&item.web_url, open_resp) {
+                let odraw = if oresp.is_pointer_button_down_on() {
+                    open_rect.shrink(0.5)
+                } else {
+                    open_rect
+                };
+                let fill = if oresp.hovered() && !pal.is_light {
+                    pal.action
+                } else {
+                    pal.action_solid
+                };
+                ui.painter()
+                    .rect_filled(odraw, Rounding::same(RADIUS_PILL), fill);
+                if oresp.hovered() && pal.is_light {
+                    ui.painter().rect_filled(
+                        odraw,
+                        Rounding::same(RADIUS_PILL),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+                    );
+                }
+                let og = ui.painter().layout_no_wrap(
+                    open_lbl.to_string(),
+                    font_semi(TYPE_XS),
+                    pal.action_ink,
+                );
+                let inner_w = og.size().x + 4.0 + 7.0;
+                let ox = odraw.center().x - inner_w * 0.5;
+                ui.painter().galley(
+                    Pos2::new(ox, odraw.center().y - og.size().y * 0.5),
+                    og,
+                    pal.action_ink,
+                );
+                draw_diag_arrow_icon(
+                    ui.painter(),
+                    Pos2::new(ox + inner_w - 3.5, odraw.center().y),
+                    pal.action_ink,
+                );
+                if oresp
+                    .on_hover_text(tr!("\u{00d6}ffnen: {}", "Open: {}", url))
+                    .clicked()
+                {
+                    open_safe_url(url);
+                }
+            } else if item.is_db {
+                let db_rect = Rect::from_center_size(open_rect.center(), Vec2::new(32.0, 20.0));
+                ui.painter().rect_filled(
+                    db_rect,
+                    Rounding::same(RADIUS_PILL),
+                    pal.input_ground,
+                );
+                ui.painter().text(
+                    db_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "DB",
+                    font_mono(TYPE_XS),
+                    pal.ink_muted,
+                );
+            }
         }
-    }
+    });
 }
 
 enum ProcUiAction {
@@ -939,35 +984,45 @@ struct ProcRowModel {
     has_ports: bool,
 }
 
-/// Left-aligned compact segmented switch drawn inside `row`; returns clicked index and total width.
-fn segmented_left(
+/// Borderless soft-pill segmented capsule drawn on `pal.input_ground` (`RADIUS_PILL`).
+/// Returns clicked index and total width.
+fn pill_segmented(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
     row: Rect,
     id: &str,
     items: &[&str],
     selected: usize,
+    right_align: bool,
 ) -> (Option<usize>, f32) {
     let galleys: Vec<_> = items
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(i, l)| {
+            let font = if i == selected {
+                font_semi(TYPE_XS)
+            } else {
+                font_ui(TYPE_XS)
+            };
             ui.painter()
-                .layout_no_wrap(l.to_string(), FontId::proportional(TYPE_XS), Color32::PLACEHOLDER)
+                .layout_no_wrap(l.to_string(), font, Color32::PLACEHOLDER)
         })
         .collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 12.0).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 14.0).collect();
     let h = 22.0;
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let left_x = if right_align {
+        (row.right() - total).max(row.left())
+    } else {
+        row.left()
+    };
     let outer = Rect::from_min_size(
-        Pos2::new(row.left(), row.center().y - h * 0.5),
+        Pos2::new(left_x, row.center().y - h * 0.5),
         Vec2::new(total, h),
     );
-    ui.painter().rect(
-        outer,
-        Rounding::same(7.0),
-        pal.input_ground,
-        Stroke::new(1.0_f32, pal.rule),
-    );
+    ui.painter()
+        .rect_filled(outer, Rounding::same(RADIUS_PILL), pal.input_ground);
+    let soft_a = if pal.is_light { 0.12 } else { 0.16 };
     let mut x = outer.left() + 2.0;
     let mut clicked = None;
     for (i, (g, bw)) in galleys.into_iter().zip(widths).enumerate() {
@@ -975,19 +1030,26 @@ fn segmented_left(
         let resp = ui
             .interact(r, egui::Id::new((id, i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if i == selected {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        let active = i == selected;
+        if active {
+            ui.painter().rect_filled(
+                r,
+                Rounding::same(RADIUS_PILL),
+                pal.action.gamma_multiply(soft_a),
+            );
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, Rounding::same(RADIUS_PILL), pal.hover);
         }
+        let fg = if active {
+            pal.action
+        } else if resp.hovered() {
+            pal.ink
+        } else {
+            pal.ink_muted
+        };
         let gs = g.size();
-        ui.painter().galley(
-            r.center() - gs * 0.5,
-            g,
-            if i == selected || resp.hovered() {
-                pal.ink
-            } else {
-                pal.ink_muted
-            },
-        );
+        ui.painter().galley(r.center() - gs * 0.5, g, fg);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -1024,24 +1086,26 @@ fn render_processes_card(
     card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
         let avail_w = ui.available_width();
 
-        // Line 1: Title + right-aligned [Grouped | PID] toggle
+        // Line 1: Title + right-aligned borderless pill toggle [Grouped | PID]
         let (hdr1, _) = ui.allocate_exact_size(Vec2::new(avail_w, 24.0), Sense::hover());
         ui.painter().text(
             Pos2::new(hdr1.left(), hdr1.center().y),
             egui::Align2::LEFT_CENTER,
             t("Prozesse", "Processes"),
-            FontId::proportional(TYPE_MD),
+            font_semi(TYPE_MD),
             pal.ink,
         );
         let view_idx = if *state.proc_grouped { 0 } else { 1 };
-        if let Some(i) = segmented(
+        let (view_clicked, _) = pill_segmented(
             ui,
             pal,
             hdr1,
             "proc_view_mode",
             &[t("Gruppiert", "Grouped"), "PID"],
             view_idx,
-        ) {
+            true,
+        );
+        if let Some(i) = view_clicked {
             let next_grouped = i == 0;
             if *state.proc_grouped != next_grouped {
                 *state.proc_grouped = next_grouped;
@@ -1050,44 +1114,48 @@ fn render_processes_card(
             }
         }
 
-        ui.add_space(5.0);
+        ui.add_space(6.0);
 
         let has_etw = processes.iter().any(|p| p.net_bps.is_some())
             || top.iter().any(|g| g.net_bps.is_some());
         let show_net_col = !compact && has_etw && avail_w >= 436.0;
 
         // Shared column geometry aligned identically between headers and rows.
-        // `disk_w` / `net_w` / `compact_pri_w` = 64 pt accommodates high-throughput rates cleanly.
-        let chev_w: f32 = 18.0;
-        let net_w: f32 = if show_net_col { 64.0 } else { 0.0 };
-        let disk_w: f32 = 64.0;
-        let ram_w: f32 = 54.0;
-        let cpu_w: f32 = 40.0;
-        let compact_sec_w: f32 = 44.0;
-        let compact_pri_w: f32 = 64.0;
+        // `disk_w` / `net_w` / `compact_pri_w` = 68 pt accommodates `1000 MB/s` cleanly in `font_semi(TYPE_SM)`.
+        let chev_w: f32 = 16.0;
+        let net_w: f32 = if show_net_col { 68.0 } else { 0.0 };
+        let disk_w: f32 = 68.0;
+        let ram_w: f32 = 56.0;
+        let cpu_w: f32 = 42.0;
+        let compact_sec_w: f32 = 46.0;
+        let compact_pri_w: f32 = 68.0;
 
-        // Line 2: Sort segmented control [RAM | CPU | Disk | Name] + aligned column headers (vertical)
-        let (hdr2, _) = ui.allocate_exact_size(Vec2::new(avail_w, 22.0), Sense::hover());
+        // Line 2: Borderless sort pill chips [RAM | CPU | Disk | Name] + aligned column headers
         let sort_modes = [ProcSort::Ram, ProcSort::Cpu, ProcSort::Disk, ProcSort::Name];
-        let sel_sort = sort_modes
-            .iter()
-            .position(|s| *s == *state.proc_sort)
-            .unwrap_or(0);
-        let (clicked_sort, sort_w) = segmented_left(
-            ui,
-            pal,
-            hdr2,
-            "proc_sort",
-            &["RAM", "CPU", "Disk", t("Name", "Name")],
-            sel_sort,
-        );
-        if let Some(i) = clicked_sort {
-            *state.proc_sort = sort_modes[i];
-        }
+        let sort_accent = |s: ProcSort| match s {
+            ProcSort::Ram => pal.cat_ram,
+            ProcSort::Cpu => pal.cat_cpu,
+            ProcSort::Disk => pal.cat_disk,
+            ProcSort::Name => pal.action,
+        };
+        let sort_labels = ["RAM", "CPU", "Disk", t("Name", "Name")];
+        let sort_row_resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let start_x = ui.cursor().left();
+            for (i, mode) in sort_modes.iter().enumerate() {
+                let on = *state.proc_sort == *mode;
+                if pill_chip(ui, sort_labels[i], on, sort_accent(*mode), pal).clicked() {
+                    *state.proc_sort = *mode;
+                }
+            }
+            ui.cursor().left() - start_x
+        });
+        let sort_w = sort_row_resp.inner;
+        let hdr2 = sort_row_resp.response.rect;
 
         let draw_col_headers = |painter: &egui::Painter, rect: Rect| {
             let cy = rect.center().y;
-            let font = FontId::proportional(TYPE_XS);
+            let font = font_ui(TYPE_XS);
             if compact {
                 let (pri_lbl, sec_lbl) = match *state.proc_sort {
                     ProcSort::Disk => ("Disk", "CPU"),
@@ -1150,9 +1218,9 @@ fn render_processes_card(
 
         let vertical_cols_w = chev_w + 2.0 + net_w + disk_w + 4.0 + ram_w + 4.0 + cpu_w + 8.0;
         if !compact && sort_w + vertical_cols_w <= avail_w {
-            draw_col_headers(ui.painter(), hdr2);
+            draw_col_headers(ui.painter(), Rect::from_min_max(hdr2.min, Pos2::new(hdr2.left() + avail_w, hdr2.bottom())));
         } else {
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             let (sub_hdr, _) = ui.allocate_exact_size(Vec2::new(avail_w, 14.0), Sense::hover());
             draw_col_headers(ui.painter(), sub_hdr);
         }
@@ -1163,14 +1231,16 @@ fn render_processes_card(
             ui.add(
                 egui::Label::new(
                     RichText::new(msg)
-                        .font(FontId::monospace(TYPE_XS))
+                        .font(font_mono(TYPE_XS))
                         .color(if is_err { pal.danger } else { pal.ok }),
                 )
                 .wrap(),
             );
         }
 
-        ui.add_space(5.0);
+        ui.add_space(4.0);
+        draw_hairline(ui, pal);
+        ui.add_space(4.0);
 
         // Build filtered + sorted unified row models for Grouped vs Flat PID mode.
         let mut rows: Vec<ProcRowModel> = if *state.proc_grouped {
@@ -1284,7 +1354,7 @@ fn render_processes_card(
             };
             ui.label(
                 RichText::new(msg)
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
             );
             return;
@@ -1299,13 +1369,7 @@ fn render_processes_card(
             .iter()
             .map(|r| r.disk_bps)
             .fold(1024.0_f64, f64::max) as f32;
-        let cat_palette = [
-            pal.cat_cpu,
-            pal.cat_gpu,
-            pal.cat_rest,
-            pal.cat_mon,
-            pal.cat_psu,
-        ];
+        let sort_bar_col = sort_accent(*state.proc_sort);
 
         let max_list_h = if compact { 250.0 } else { 320.0 };
         egui::ScrollArea::vertical()
@@ -1315,7 +1379,7 @@ fn render_processes_card(
             .show(ui, |ui| {
                 for (rank, r) in rows.iter().enumerate() {
                     if rank > 0 {
-                        ui.add_space(3.0);
+                        ui.add_space(2.0);
                     }
                     // Stable drawer key: grouped rows key by app name `(true, name, 0)` so RAM
                     // rank swaps between instances never collapse the drawer or disarm confirmation.
@@ -1327,23 +1391,25 @@ fn render_processes_card(
                     let is_open = state.selected_proc_key.as_ref() == Some(&row_key);
                     let row_w = ui.available_width();
                     let (row_rect, row_resp) =
-                        ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
                     let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
 
                     if is_open || row_resp.hovered() {
                         ui.painter().rect_filled(
                             row_rect,
-                            Rounding::same(5.0),
+                            Rounding::same(RADIUS_CONTROL),
                             if is_open {
                                 pal.input_ground
                             } else {
-                                pal.hover
+                                pal.hover.gamma_multiply(0.65)
                             },
                         );
                     }
 
-                    let cy = row_rect.center().y - 1.0;
-                    let chev_center = Pos2::new(row_rect.right() - 9.0, cy);
+                    // Hover-card row anatomy: SemiBold name + muted ×N / #PID + right-aligned tabular figures,
+                    // with a sleek 3 px colored progress bar directly below.
+                    let cy = row_rect.top() + 12.5;
+                    let chev_center = Pos2::new(row_rect.right() - 8.0, cy);
                     draw_chevron_icon(
                         ui.painter(),
                         chev_center,
@@ -1373,17 +1439,17 @@ fn render_processes_card(
                             Pos2::new(pri_right, cy),
                             egui::Align2::RIGHT_CENTER,
                             pri_txt,
-                            FontId::monospace(TYPE_XS),
+                            font_semi(TYPE_SM),
                             pal.ink,
                         );
                         ui.painter().text(
                             Pos2::new(sec_right, cy),
                             egui::Align2::RIGHT_CENTER,
                             sec_txt,
-                            FontId::monospace(TYPE_XS),
+                            font_ui(TYPE_SM),
                             pal.ink_muted,
                         );
-                        (pri_right - compact_pri_w - 4.0).max(row_rect.left() + 60.0)
+                        (pri_right - compact_pri_w - 6.0).max(row_rect.left() + 56.0)
                     } else {
                         let net_right = row_rect.right() - chev_w - 2.0;
                         let disk_right = net_right - net_w;
@@ -1398,84 +1464,98 @@ fn render_processes_card(
                                 Pos2::new(net_right, cy),
                                 egui::Align2::RIGHT_CENTER,
                                 net_txt,
-                                FontId::monospace(TYPE_XS),
+                                font_ui(TYPE_SM),
                                 pal.ink_muted,
                             );
                         }
+                        let disk_active = *state.proc_sort == ProcSort::Disk;
                         ui.painter().text(
                             Pos2::new(disk_right, cy),
                             egui::Align2::RIGHT_CENTER,
                             fmt_disk_col(r.disk_bps),
-                            FontId::monospace(TYPE_XS),
-                            if *state.proc_sort == ProcSort::Disk {
-                                pal.ink
+                            if disk_active {
+                                font_semi(TYPE_SM)
                             } else {
-                                pal.ink_muted
+                                font_ui(TYPE_SM)
                             },
+                            if disk_active { pal.ink } else { pal.ink_muted },
                         );
+                        let ram_active =
+                            *state.proc_sort == ProcSort::Ram || *state.proc_sort == ProcSort::Name;
                         ui.painter().text(
                             Pos2::new(ram_right, cy),
                             egui::Align2::RIGHT_CENTER,
                             fmt_bytes(r.mem),
-                            FontId::monospace(TYPE_XS),
-                            if *state.proc_sort == ProcSort::Ram || *state.proc_sort == ProcSort::Name
-                            {
-                                pal.ink
+                            if ram_active {
+                                font_semi(TYPE_SM)
                             } else {
-                                pal.ink_muted
+                                font_ui(TYPE_SM)
                             },
+                            if ram_active { pal.ink } else { pal.ink_muted },
                         );
+                        let cpu_active = *state.proc_sort == ProcSort::Cpu;
                         ui.painter().text(
                             Pos2::new(cpu_right, cy),
                             egui::Align2::RIGHT_CENTER,
                             format!("{}%", fmt_dec(r.cpu, 1)),
-                            FontId::monospace(TYPE_XS),
-                            if *state.proc_sort == ProcSort::Cpu {
-                                pal.ink
+                            if cpu_active {
+                                font_semi(TYPE_SM)
                             } else {
-                                pal.ink_muted
+                                font_ui(TYPE_SM)
                             },
+                            if cpu_active { pal.ink } else { pal.ink_muted },
                         );
-                        (cpu_right - cpu_w - 6.0).max(row_rect.left() + 60.0)
+                        (cpu_right - cpu_w - 6.0).max(row_rect.left() + 56.0)
                     };
 
-                    let name_label = if r.is_grouped {
-                        if r.count > 1 {
-                            format!("{} ({})", r.title, r.count)
-                        } else {
-                            r.title.clone()
-                        }
-                    } else {
-                        format!("{}  #{}", r.title, r.pid)
-                    };
                     let name_clip = Rect::from_min_max(
-                        Pos2::new(row_rect.left() + 4.0, row_rect.top()),
+                        Pos2::new(row_rect.left() + 6.0, row_rect.top()),
                         Pos2::new(name_right, row_rect.bottom()),
                     );
-                    ui.painter().with_clip_rect(name_clip).text(
-                        Pos2::new(row_rect.left() + 5.0, cy),
-                        egui::Align2::LEFT_CENTER,
-                        name_label,
-                        FontId::proportional(TYPE_SM),
+                    let np = ui.painter().with_clip_rect(name_clip);
+                    let title_g = np.layout_no_wrap(
+                        r.title.clone(),
+                        font_semi(TYPE_MD),
                         pal.ink,
                     );
+                    let title_w = title_g.size().x;
+                    np.galley(
+                        Pos2::new(row_rect.left() + 6.0, cy - title_g.size().y * 0.5),
+                        title_g,
+                        pal.ink,
+                    );
+                    if r.is_grouped && r.count > 1 {
+                        np.text(
+                            Pos2::new(row_rect.left() + 6.0 + title_w + 5.0, cy + 0.5),
+                            egui::Align2::LEFT_CENTER,
+                            format!("\u{00d7}{}", r.count),
+                            font_ui(TYPE_XS),
+                            pal.ink_muted,
+                        );
+                    } else if !r.is_grouped {
+                        np.text(
+                            Pos2::new(row_rect.left() + 6.0 + title_w + 6.0, cy + 0.5),
+                            egui::Align2::LEFT_CENTER,
+                            format!("#{}", r.pid),
+                            font_mono(TYPE_XS),
+                            pal.ink_muted,
+                        );
+                    }
 
-                    // Subtle 2 px meter line along the bottom of the row
+                    // Sleek 3 px hover-card progress bar directly beneath the row
                     let share = match *state.proc_sort {
                         ProcSort::Cpu => ((r.cpu as f32) / max_cpu).clamp(0.0, 1.0),
                         ProcSort::Disk => ((r.disk_bps as f32) / max_disk).clamp(0.0, 1.0),
                         _ => ((r.mem as f32) / max_mem).clamp(0.0, 1.0),
                     };
-                    let bar_col = if *state.proc_sort == ProcSort::Disk {
-                        pal.cat_disk
-                    } else {
-                        cat_palette[rank % cat_palette.len()]
-                    };
                     let bar_rect = Rect::from_min_max(
-                        Pos2::new(row_rect.left() + 5.0, row_rect.bottom() - 2.5),
-                        Pos2::new((row_rect.right() - 5.0).max(row_rect.left() + 12.0), row_rect.bottom() - 0.5),
+                        Pos2::new(row_rect.left() + 6.0, row_rect.bottom() - 6.0),
+                        Pos2::new(
+                            (row_rect.right() - 6.0).max(row_rect.left() + 14.0),
+                            row_rect.bottom() - 3.0,
+                        ),
                     );
-                    draw_meter_bar(ui.painter(), bar_rect, share, bar_col, pal.rule);
+                    draw_hover_row_bar(ui.painter(), bar_rect, share, sort_bar_col, pal);
 
                     if row_resp.clicked() {
                         if is_open {
@@ -1541,9 +1621,8 @@ fn render_proc_action_drawer(
 
     egui::Frame::none()
         .fill(pal.input_ground)
-        .stroke(Stroke::new(1.0_f32, pal.rule))
-        .rounding(Rounding::same(7.0))
-        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .rounding(Rounding::same(RADIUS_CONTROL))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.set_width((ui.available_width()).max(120.0));
 
@@ -1575,7 +1654,7 @@ fn render_proc_action_drawer(
             ui.add(
                 egui::Label::new(
                     RichText::new(meta)
-                        .font(FontId::monospace(TYPE_XS))
+                        .font(font_mono(TYPE_XS))
                         .color(pal.ink),
                 )
                 .wrap(),
@@ -1587,7 +1666,7 @@ fn render_proc_action_drawer(
                 ui.add(
                     egui::Label::new(
                         RichText::new(path)
-                            .font(FontId::monospace(TYPE_XS))
+                            .font(font_mono(TYPE_XS))
                             .color(pal.ink_muted),
                     )
                     .truncate(),
@@ -1596,10 +1675,12 @@ fn render_proc_action_drawer(
             }
 
             ui.add_space(6.0);
+            draw_hairline(ui, pal);
+            ui.add_space(6.0);
 
             // Wrapped action bar (zero horizontal overflow across all 4 layouts)
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
                 // 1. End Task (explicit single-PID scope on grouped rows; disabled if protected)
                 let end_lbl = if group_multi {
@@ -1611,29 +1692,33 @@ fn render_proc_action_drawer(
                     .add_enabled_ui(!protected, |ui| {
                         let btn = egui::Button::new(
                             RichText::new(&end_lbl)
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(if protected { pal.ink_muted } else { pal.danger }),
+                                .font(font_semi(TYPE_XS))
+                                .color(if protected { pal.ink_faint } else { pal.danger }),
                         )
-                        .fill(pal.card)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if protected { pal.rule } else { pal.danger.gamma_multiply(0.55) },
-                        ))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(0.0, 22.0));
+                        .fill(if protected {
+                            pal.card
+                        } else {
+                            pal.danger.gamma_multiply(if pal.is_light { 0.10 } else { 0.14 })
+                        })
+                        .stroke(if protected {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, pal.danger.gamma_multiply(0.45))
+                        })
+                        .rounding(Rounding::same(RADIUS_CONTROL))
+                        .min_size(Vec2::new(0.0, 24.0));
                         let resp = ui.add(btn);
                         if resp.hovered() && !protected {
-                            ui.painter().rect(
+                            ui.painter().rect_filled(
                                 resp.rect,
-                                Rounding::same(5.0),
+                                Rounding::same(RADIUS_CONTROL),
                                 pal.danger_solid,
-                                Stroke::new(1.0_f32, pal.danger_solid),
                             );
                             ui.painter().text(
                                 resp.rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 &end_lbl,
-                                FontId::proportional(TYPE_XS),
+                                font_semi(TYPE_XS),
                                 pal.danger_ink,
                             );
                         }
@@ -1696,22 +1781,19 @@ fn render_proc_action_drawer(
                     .add_enabled_ui(!protected, |ui| {
                         let btn = egui::Button::new(
                             RichText::new(&tree_lbl)
-                                .font(FontId::proportional(TYPE_XS))
+                                .font(font_semi(TYPE_XS))
                                 .color(if armed {
                                     pal.danger_ink
                                 } else if protected {
-                                    pal.ink_muted
+                                    pal.ink_faint
                                 } else {
                                     pal.ink
                                 }),
                         )
                         .fill(if armed { pal.danger_solid } else { pal.card })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if armed { pal.danger_solid } else { pal.rule_strong },
-                        ))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(0.0, 22.0));
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(RADIUS_CONTROL))
+                        .min_size(Vec2::new(0.0, 24.0));
                         ui.add(btn)
                     })
                     .inner;
@@ -1761,9 +1843,7 @@ fn render_proc_action_drawer(
                     .add_enabled_ui(!protected, |ui| {
                         egui::ComboBox::from_id_salt(("proc_prio", row.pid))
                             .width(96.0)
-                            .selected_text(
-                                RichText::new(prio_text).font(FontId::proportional(TYPE_XS)),
-                            )
+                            .selected_text(RichText::new(prio_text).font(font_ui(TYPE_XS)))
                             .show_ui(ui, |ui| {
                                 for p in ProcPriority::ALL {
                                     let is_cur = cur_prio == Some(p);
@@ -1798,23 +1878,11 @@ fn render_proc_action_drawer(
                     }
                 }
 
-                // 4. Open File Location (unelevated Explorer /select)
+                // 4. Open File Location (unelevated Explorer /select) — flat ghost button
                 let has_path = row.exe_path.is_some();
-                let loc_btn = ui
-                    .add_enabled(
-                        has_path,
-                        egui::Button::new(
-                            RichText::new(t("Ordner", "Location"))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(if has_path { pal.ink } else { pal.ink_muted }),
-                        )
-                        .fill(pal.card)
-                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(0.0, 22.0)),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if loc_btn.clicked() {
+                let loc_btn =
+                    flat_action_btn_enabled(ui, has_path, t("Ordner", "Location"), pal);
+                if has_path && loc_btn.clicked() {
                     if let Some(ref path) = row.exe_path {
                         if crate::elevation::open_file_location_unelevated(path) {
                             *state.proc_action_feedback = Some((
@@ -1836,21 +1904,8 @@ fn render_proc_action_drawer(
                     }
                 }
 
-                // 5. Copy PID & Copy path
-                let pid_btn = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(t("PID", "Copy PID"))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(pal.ink),
-                        )
-                        .fill(pal.card)
-                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(0.0, 22.0)),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if pid_btn.clicked() {
+                // 5. Copy PID & Copy path — flat ghost buttons
+                if flat_action_button(ui, t("PID", "Copy PID"), pal, false).clicked() {
                     let pid_s = row.pid.to_string();
                     ctx.copy_text(pid_s.clone());
                     *state.proc_action_feedback = Some((
@@ -1860,21 +1915,9 @@ fn render_proc_action_drawer(
                     ));
                 }
 
-                let path_btn = ui
-                    .add_enabled(
-                        has_path,
-                        egui::Button::new(
-                            RichText::new(t("Pfad", "Copy path"))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(if has_path { pal.ink } else { pal.ink_muted }),
-                        )
-                        .fill(pal.card)
-                        .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(0.0, 22.0)),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if path_btn.clicked() {
+                let path_btn =
+                    flat_action_btn_enabled(ui, has_path, t("Pfad", "Copy path"), pal);
+                if has_path && path_btn.clicked() {
                     if let Some(ref path) = row.exe_path {
                         ctx.copy_text(path.clone());
                         *state.proc_action_feedback = Some((
@@ -1886,28 +1929,15 @@ fn render_proc_action_drawer(
                 }
 
                 // 6. Ports jump button (visible only when PID/group owns >= 1 listening port)
-                if row.has_ports {
-                    let ports_btn = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(t("Ports", "Ports"))
-                                    .font(FontId::proportional(TYPE_XS))
-                                    .color(pal.action),
-                            )
-                            .fill(pal.card)
-                            .stroke(Stroke::new(1.0_f32, pal.action.gamma_multiply(0.5)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(0.0, 22.0)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if ports_btn.clicked() {
-                        let filter_text = if row.is_grouped {
-                            row.name.clone()
-                        } else {
-                            row.pid.to_string()
-                        };
-                        *action_out = ProcUiAction::FilterPorts(filter_text);
-                    }
+                if row.has_ports
+                    && pill_chip(ui, t("Ports", "Ports"), true, pal.action, pal).clicked()
+                {
+                    let filter_text = if row.is_grouped {
+                        row.name.clone()
+                    } else {
+                        row.pid.to_string()
+                    };
+                    *action_out = ProcUiAction::FilterPorts(filter_text);
                 }
             });
         });
@@ -1927,12 +1957,12 @@ fn render_ask_ram_button(ui: &mut egui::Ui, pal: &ThemePalette) -> bool {
             "Was kann ich schlie\u{00df}en? Claude fragen",
             "What can I close? Ask Claude",
         ))
-        .font(FontId::proportional(TYPE_SM))
+        .font(font_semi(TYPE_SM))
         .color(pal.ink),
     )
     .fill(pal.input_ground)
-    .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-    .rounding(Rounding::same(7.0))
+    .stroke(Stroke::NONE)
+    .rounding(Rounding::same(RADIUS_CONTROL))
     .min_size(Vec2::new(0.0, 28.0));
     ui.add(ask_ram)
         .on_hover_cursor(CursorIcon::PointingHand)
