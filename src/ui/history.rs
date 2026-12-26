@@ -285,8 +285,8 @@ impl StromWidgetApp {
         let today = now.date_naive();
         let now_h = now.hour();
         let layout = skin_layout(&self.settings.theme);
-        let wide = layout == SkinLayout::Cockpit;
-        let rail = layout == SkinLayout::Rail;
+        let wide = layout == SkinLayout::Horizon;
+        let rail = false;
 
         // Ensure cached PeriodView is up-to-date before rendering either layout.
         self.ensure_period_cache(today, now_h, pal);

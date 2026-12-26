@@ -349,7 +349,7 @@ mod tests {
                 .insert(egui::FontFamily::Name("semibold".into()), prop);
         }
         ctx.set_fonts(fonts);
-        let pal = ThemePalette::for_id("instrument");
+        let pal = ThemePalette::for_id("pulse");
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

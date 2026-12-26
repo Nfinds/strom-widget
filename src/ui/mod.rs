@@ -5,10 +5,13 @@
 pub(crate) mod bars;
 mod chart;
 mod claude_bar;
-mod flyout;
+pub(crate) mod flyout;
 pub(crate) mod history;
-mod live;
+mod horizon;
+pub(crate) mod live;
 mod net;
+pub(crate) mod overview;
+mod pulse;
 mod settings;
 mod spikes;
 mod strip;
@@ -247,7 +250,7 @@ mod tests {
         }
         ctx.set_fonts(fonts);
 
-        for skin in ["instrument", "instrument_light"] {
+        for skin in ["pulse", "pulse_light"] {
             let pal = ThemePalette::for_id(skin);
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

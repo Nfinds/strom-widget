@@ -209,7 +209,7 @@ impl Default for Settings {
             placement: "taskbar".to_string(),
             autostart: false,
             opacity: 100,
-            theme: "instrument".to_string(),
+            theme: "pulse".to_string(),
             design_v: DESIGN_V,
             sys_addon: true,
             strip_sys: true,
@@ -1142,7 +1142,7 @@ mod tests {
         let loaded = Settings::load_from(&dir);
         assert!((loaded.price_ct - 32.5).abs() < 1e-6);
         assert_eq!(loaded.taskbar_display, "secondary");
-        assert_eq!(loaded.theme, "instrument");
+        assert_eq!(loaded.theme, "pulse");
         assert!(!loaded.auto_probe_web_uis);
         // Swapped cpuIdleW/cpuMaxW sanitized cleanly
         assert_eq!(loaded.cpu_idle_w, 30.0);
@@ -1504,28 +1504,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
-        assert_eq!(Settings::default().theme, "instrument");
+        assert_eq!(Settings::default().theme, "pulse");
 
         let cases = [
-            ("brand", "instrument"),
-            ("brand_light", "instrument_light"),
+            ("pulse", "pulse"),
+            ("pulse_light", "pulse_light"),
+            ("horizon", "horizon"),
+            ("horizon_light", "horizon_light"),
+            ("brand", "pulse"),
+            ("brand_light", "pulse_light"),
             ("label", "label"),
-            ("instrument", "instrument"),
-            ("instrument_light", "instrument_light"),
-            ("rail", "rail"),
-            ("rail_light", "rail_light"),
-            ("cockpit", "cockpit"),
-            ("cockpit_light", "cockpit_light"),
-            ("graphite", "instrument"),
-            ("mica", "instrument"),
-            ("pump", "instrument"),
-            ("taxi", "instrument"),
-            ("ferraris", "instrument"),
-            ("datamatics", "instrument"),
-            ("nord", "instrument"),
-            ("paper", "instrument"),
-            ("receipt", "instrument"),
-            ("unknown_legacy", "instrument"),
+            ("instrument", "pulse"),
+            ("instrument_light", "pulse_light"),
+            ("rail", "pulse"),
+            ("rail_light", "pulse_light"),
+            ("cockpit", "horizon"),
+            ("cockpit_light", "horizon_light"),
+            ("graphite", "pulse"),
+            ("mica", "pulse"),
+            ("pump", "pulse"),
+            ("taxi", "pulse"),
+            ("ferraris", "pulse"),
+            ("datamatics", "pulse"),
+            ("nord", "pulse"),
+            ("paper", "pulse"),
+            ("receipt", "pulse"),
+            ("unknown_legacy", "pulse"),
         ];
 
         for (raw_theme, expected) in cases {
@@ -1562,11 +1566,11 @@ mod tests {
         assert_eq!(s.taskbar_strip_width(), 390);
         s.size = "m".to_string();
         assert_eq!(s.taskbar_strip_width(), 442);
-        s.theme = "rail".to_string();
-        assert_eq!(s.taskbar_strip_width(), 452);
+        s.theme = "pulse".to_string();
+        assert_eq!(s.taskbar_strip_width(), 442);
         s.size = "xs".to_string();
-        assert_eq!(s.taskbar_strip_width(), 400);
-        s.theme = "cockpit".to_string();
+        assert_eq!(s.taskbar_strip_width(), 390);
+        s.theme = "horizon".to_string();
         s.strip_sparkline = true;
         assert_eq!(s.taskbar_strip_width(), 440);
         s.size = "m".to_string();
@@ -1617,10 +1621,12 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
 
         for (legacy_theme, want_theme) in [
-            ("brand", "instrument"),
-            ("brand_light", "instrument_light"),
+            ("brand", "pulse"),
+            ("brand_light", "pulse_light"),
             ("label", "label"),
-            ("graphite", "instrument"),
+            ("graphite", "pulse"),
+            ("cockpit", "horizon"),
+            ("cockpit_light", "horizon_light"),
         ] {
             let full_json = format!(
                 r#"{{

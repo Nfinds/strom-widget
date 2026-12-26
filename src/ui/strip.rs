@@ -12,8 +12,8 @@
 use crate::format::{fmt_euro, fmt_money_ct, fmt_rate};
 use crate::theme::{
     draw_battery_icon, draw_chevron_icon, draw_net_arrow, draw_top_sheen, font_semi, font_ui,
-    number_color, skin_layout, SkinLayout, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-    TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
+    number_color, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL,
+    TYPE_XS,
 };
 use crate::{taskbar, StromWidgetApp};
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
@@ -109,7 +109,6 @@ impl StromWidgetApp {
     ) {
         let avail = ui.available_rect_before_wrap();
         let in_taskbar = self.settings.placement == "taskbar";
-        let layout = skin_layout(&self.settings.theme);
         let mods = self.settings.strip_modules();
         let size_m = self.settings.size == "m";
 
@@ -160,7 +159,7 @@ impl StromWidgetApp {
         };
         let ct_per_h = (watts / 1000.0) * self.settings.price_ct;
 
-        let (sess_cost, unseen_spikes, spark_samples) = {
+        let (sess_cost, _unseen_spikes, spark_samples) = {
             let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
             let samples = if mods.sparkline {
                 let skip = mgr.live.len().saturating_sub(24);
@@ -174,20 +173,6 @@ impl StromWidgetApp {
         let gap = if size_m { 8.0 } else { 6.5 };
         let stack_font = if size_m { TYPE_SM } else { TYPE_XS };
         let mut x = avail.left() + if size_m || !in_taskbar { 11.0 } else { 9.5 };
-
-        // Optional 3px semantic status edge strictly for the Silent Rail skin.
-        if layout == SkinLayout::Rail {
-            let edge_col = if alert || low_battery {
-                pal.danger
-            } else if on_battery || unseen_spikes > 0 {
-                pal.warn
-            } else {
-                pal.ok
-            };
-            let edge_rect = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(3.0, 20.0));
-            painter.rect_filled(edge_rect, Rounding::same(RADIUS_PILL), edge_col);
-            x += 3.0 + 7.5;
-        }
 
         // 1. LIVE WATTS — ALWAYS ALL THE WAY ON THE LEFT (no logo in collapsed strip).
         let w_font = if size_m || !in_taskbar {
@@ -459,7 +444,7 @@ mod tests {
     #[test]
     fn mini_sparkline_renders_safely_on_empty_single_and_rich_samples() {
         let ctx = egui::Context::default();
-        let pal = ThemePalette::for_id("cockpit");
+        let pal = ThemePalette::for_id("horizon");
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(54.0, 22.0));

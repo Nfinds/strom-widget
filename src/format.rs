@@ -41,7 +41,12 @@ pub(crate) fn fmt_euro(ct: f64) -> String {
 }
 
 pub(crate) fn fmt_dur(secs: f64) -> String {
-    let m = (secs / 60.0).floor() as u64;
+    let s = if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
+    };
+    let m = (s / 60.0).floor() as u64;
     if m < 60 {
         format!("{} min", m)
     } else {
@@ -110,6 +115,7 @@ pub(crate) fn fmt_volume(b: f64) -> String {
 }
 
 pub(crate) fn fmt_rate(b: f64) -> String {
+    let b = if b.is_finite() && b >= 0.0 { b } else { 0.0 };
     if b >= 1_048_576.0 {
         format!("{:.1} MB/s", b / 1_048_576.0).replace('.', crate::i18n::dec())
     } else {
@@ -175,6 +181,7 @@ pub(crate) fn fmt_short_date(d: chrono::NaiveDate) -> String {
 
 /// Formats a floating-point number with `places` decimals using the active locale separator.
 pub(crate) fn fmt_dec(v: f64, places: usize) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
     format!("{:.*}", places, v).replace('.', crate::i18n::dec())
 }
 
@@ -307,5 +314,26 @@ mod tests {
 
         i18n::set_en(prev_en);
         i18n::set_usd(prev_usd);
+    }
+
+    #[test]
+    fn non_finite_inputs_never_emit_nan_or_inf() {
+        let _lock = i18n::test_locale_lock();
+        let prev_en = i18n::is_en();
+        i18n::set_en(true);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -12.0] {
+            let d = fmt_dur(bad);
+            assert_eq!(d, "0 min", "fmt_dur({bad}) = {d}");
+            let r = fmt_rate(bad);
+            assert_eq!(r, "0 KB/s", "fmt_rate({bad}) = {r}");
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let v = fmt_dec(bad, 1);
+            assert_eq!(v, "0.0", "fmt_dec({bad}) = {v}");
+            assert!(!v.contains("NaN") && !v.contains("inf"));
+        }
+
+        i18n::set_en(prev_en);
     }
 }

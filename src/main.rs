@@ -806,10 +806,9 @@ pub(crate) fn compute_strip_sig(
 ) -> StripRepaintSig {
     let layout = theme::skin_layout(&settings.theme);
     let layout_id = match layout {
-        theme::SkinLayout::Instrument => 0,
-        theme::SkinLayout::Rail => 1,
-        theme::SkinLayout::Cockpit => 2,
-        theme::SkinLayout::Label => 3,
+        theme::SkinLayout::Pulse => 0,
+        theme::SkinLayout::Horizon => 1,
+        theme::SkinLayout::Label => 2,
     };
     let mods = settings.strip_modules();
     let watts_round = if reading.watts.is_finite() {
@@ -938,8 +937,11 @@ struct SharedSensorData {
     sys: SysMonView,
     settings_snap: Settings,
     expanded: bool,
-    /// True ONLY when expanded AND on the System tab (never while collapsed).
+    /// True while expanded AND on Live or System (passive `GetExtendedTcpTable` + `sys_view.top`).
+    /// Never true while collapsed.
     ports_wanted: bool,
+    /// True ONLY when expanded AND on the System tab (active HTTP probing gate).
+    probing_wanted: bool,
     /// Opt-in automatic safe HTTP probing while System tab is open (default false).
     auto_probe_web_uis: bool,
     /// One-shot manual trigger from the System tab "Scan Web UIs" button.
@@ -1004,6 +1006,9 @@ struct StromWidgetApp {
     active_tab: ActiveTab,
     chart_range_s: u64, // 900 (15m), 3600 (1h), 0 (Session)
     pinned_chart_moment: Option<PinnedChartMoment>,
+    pub(crate) selected_energy_part: Option<ui::overview::EnergyPart>,
+    #[allow(dead_code)] // Consumed in Wave 2 (STROM-103 horizon.rs)
+    pub(crate) horizon_right_tab: ui::overview::HorizonRightTab,
     open_spike_idx: Option<usize>,
 
     // System tab filter, sort, actionable process manager state, scan & copy feedback
@@ -1082,6 +1087,7 @@ struct StromWidgetApp {
     // Strip drag inside the taskbar: (cursor x at start in physical px, offset at start)
     strip_drag: Option<(i32, i32)>,
     last_applied_rect: (i32, i32, i32, i32, i32),
+    last_expanded_size: (i32, i32),
     z_state: Arc<AtomicU8>,
     sessions_cache: Vec<SessionSummary>,
 
@@ -1268,6 +1274,7 @@ impl StromWidgetApp {
             settings_snap: settings.clone(),
             expanded: false,
             ports_wanted: false,
+            probing_wanted: false,
             auto_probe_web_uis: settings.auto_probe_web_uis,
             scan_web_requested: false,
             wake_now: false,
@@ -1349,11 +1356,14 @@ impl StromWidgetApp {
                             let scan_web_requested = std::mem::take(&mut guard.scan_web_requested);
                             let expanded = guard.expanded;
                             let ports_wanted = guard.ports_wanted && expanded;
+                            let probing_wanted = guard.probing_wanted && expanded;
+                            let auto_probe_web_uis = guard.auto_probe_web_uis && probing_wanted;
                             (
                                 guard.settings_snap.clone(),
                                 PortScanOpts {
                                     ports_wanted,
-                                    auto_probe_web_uis: guard.auto_probe_web_uis,
+                                    probing_wanted,
+                                    auto_probe_web_uis,
                                     scan_web_requested,
                                     expanded,
                                     strip_shows_sys: guard.settings_snap.strip_shows_sys(),
@@ -1519,7 +1529,7 @@ impl StromWidgetApp {
                             last_sample_wall_ms = mgr.last_sample();
                             let spark = if settings_snap.strip_sparkline
                                 || theme::skin_layout(&settings_snap.theme)
-                                    == theme::SkinLayout::Cockpit
+                                    == theme::SkinLayout::Horizon
                             {
                                 sparkline_sig_from_deque(&mgr.live)
                             } else {
@@ -1751,6 +1761,8 @@ impl StromWidgetApp {
             .collect();
         let smartplug_host_buf = settings.smart_plug.host.clone();
 
+        let init_expanded_size = theme::expanded_window_size(&settings.theme);
+
         Self {
             settings,
             session_mgr,
@@ -1772,6 +1784,8 @@ impl StromWidgetApp {
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
             pinned_chart_moment: None,
+            selected_energy_part: None,
+            horizon_right_tab: ui::overview::HorizonRightTab::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -1828,6 +1842,7 @@ impl StromWidgetApp {
             initial_style_applied: init_flyout_hwnd != 0,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0, 0),
+            last_expanded_size: init_expanded_size,
             z_state,
             sessions_cache,
             self_test_dir,
@@ -1981,7 +1996,8 @@ impl StromWidgetApp {
         }
         let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.settings_snap = self.settings.clone();
-        guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+        guard.auto_probe_web_uis =
+            self.settings.auto_probe_web_uis && self.expanded && self.active_tab == ActiveTab::System;
         // Invalidate cached strip signature so the next tick reflects changed price/PSU/monitors.
         guard.last_strip_sig = None;
         if let Some(ref handle) = self.strip_host {
@@ -2248,23 +2264,28 @@ impl StromWidgetApp {
     }
 
     pub(crate) fn sync_sensor_flags(&mut self, request_web_scan: bool) {
-        let want_ports = self.expanded && self.active_tab == ActiveTab::System;
+        let want_ports = self.expanded
+            && self.settings.sys_addon
+            && matches!(self.active_tab, ActiveTab::Live | ActiveTab::System);
+        let want_probing = self.expanded && self.active_tab == ActiveTab::System;
         // Immediately gate ProbePool workers before even waking the sampler thread so collapsing
         // or leaving the System tab aborts all queued probes with zero packets sent.
         self.probing_allowed
-            .store(want_ports || (self.expanded && request_web_scan), Ordering::Release);
+            .store(want_probing || (self.expanded && request_web_scan), Ordering::Release);
         let wake_needed = {
             let mut guard = self.sensor_shared.lock().unwrap_or_else(|e| e.into_inner());
             let opened_panel = self.expanded && !guard.expanded;
-            let opened_sys = want_ports && !guard.ports_wanted;
+            let opened_ports = want_ports && !guard.ports_wanted;
+            let opened_probing = want_probing && !guard.probing_wanted;
             guard.expanded = self.expanded;
             guard.settings_snap = self.settings.clone();
             guard.ports_wanted = want_ports;
-            guard.auto_probe_web_uis = self.settings.auto_probe_web_uis;
+            guard.probing_wanted = want_probing;
+            guard.auto_probe_web_uis = self.settings.auto_probe_web_uis && want_probing;
             if request_web_scan {
                 guard.scan_web_requested = true;
             }
-            let wake = opened_panel || opened_sys || request_web_scan;
+            let wake = opened_panel || opened_ports || opened_probing || request_web_scan;
             if wake {
                 guard.wake_now = true;
                 guard.last_strip_sig = None;
@@ -2355,16 +2376,29 @@ impl StromWidgetApp {
     }
 
     fn expanded_dimensions(&self) -> (i32, i32) {
-        theme::expanded_window_size(&self.settings.theme)
+        let claude_active = !matches!(
+            *self.claude_status.lock().unwrap_or_else(|e| e.into_inner()),
+            ClaudeStatus::Idle
+        );
+        let claude_extra_h =
+            ui::flyout::claude_dock_reserve(claude_active, self.claude_bar_open).ceil() as i32;
+        theme::expanded_window_size_for_state(
+            &self.settings.theme,
+            self.active_tab == ActiveTab::Live,
+            claude_extra_h,
+        )
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, force: bool) {
+        let (ew, eh) = self.expanded_dimensions();
+        let size_changed = self.expanded && (ew, eh) != self.last_expanded_size;
         let throttle = if self.expanded {
             Duration::from_millis(450)
         } else {
             Duration::from_secs(5)
         };
         if !force
+            && !size_changed
             && self
                 .last_rect_sync
                 .is_some_and(|t| t.elapsed() < throttle)
@@ -2375,7 +2409,6 @@ impl StromWidgetApp {
 
         let scale = ctx.pixels_per_point().max(1.0);
         let (cw, ch) = self.compact_dimensions();
-        let (ew, eh) = self.expanded_dimensions();
 
         let in_taskbar = self.settings.placement == "taskbar";
         let on_secondary = self.settings.taskbar_display == "secondary";
@@ -2417,10 +2450,48 @@ impl StromWidgetApp {
             (h * 10.0) as i32,
             (scale * 100.0) as i32,
         );
-        if force || target_i != self.last_applied_rect {
+        if force || size_changed || target_i != self.last_applied_rect {
             self.last_applied_rect = target_i;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            if self.expanded {
+                self.last_expanded_size = (ew, eh);
+            }
+            if self.flyout_hwnd != 0
+                && self.self_test_dir.is_none()
+                && self.expanded
+                && self.pending_show_flyout == 0
+            {
+                // Single atomic Win32 move+resize in target-monitor physical pixels (no 2-step taskbar jump).
+                let (phys_x, phys_y, phys_w, phys_h, _) = taskbar::compute_window_rect_physical(
+                    &self.settings.placement,
+                    true,
+                    cw,
+                    ch,
+                    ew,
+                    eh,
+                    self.settings.taskbar_offset_x,
+                    self.settings.strip_auto_pos,
+                    scale,
+                    on_secondary,
+                );
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+                };
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(self.flyout_hwnd as *mut _),
+                        HWND::default(),
+                        phys_x,
+                        phys_y,
+                        phys_w,
+                        phys_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            }
         }
 
         // F-10: pass cached `flyout_hwnd` directly (no `FindWindowW`) and skip the 40-window
@@ -2486,6 +2557,7 @@ impl StromWidgetApp {
         let next = want.unwrap_or(!self.expanded);
         if !next {
             self.pinned_chart_moment = None;
+            self.selected_energy_part = None;
             if self.active_tab == ActiveTab::Settings {
                 self.commit_smartplug_host_buf(true);
             }
@@ -2562,25 +2634,58 @@ impl StromWidgetApp {
             return;
         }
 
+        if self.expanded
+            && !text_focused
+            && self.active_tab != ActiveTab::Live
+            && ctx.input(|i| i.key_pressed(Key::Backspace))
+        {
+            self.switch_tab(ActiveTab::Live);
+            return;
+        }
+
         if !text_focused && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            let mut closed_claude = false;
+            let mut handled = false;
             {
                 let mut st = self.claude_status.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(*st, ClaudeStatus::Idle) {
                     claude::cancel_active();
                     *st = ClaudeStatus::Idle;
-                    closed_claude = true;
+                    handled = true;
                 }
             }
-            if !closed_claude && self.claude_bar_open {
+            if !handled && self.claude_bar_open {
                 self.claude_bar_open = false;
-                closed_claude = true;
+                handled = true;
             }
-            if !closed_claude && self.pinned_chart_moment.is_some() {
+            if !handled && (self.pinned_chart_moment.is_some() || self.selected_energy_part.is_some())
+            {
                 self.pinned_chart_moment = None;
-                closed_claude = true;
+                self.selected_energy_part = None;
+                handled = true;
             }
-            if !closed_claude && self.expanded {
+            if !handled && self.confirm_kill_tree.is_some() {
+                self.confirm_kill_tree = None;
+                handled = true;
+            }
+            if !handled
+                && self.expanded
+                && matches!(
+                    theme::skin_layout(&self.settings.theme),
+                    theme::SkinLayout::Pulse | theme::SkinLayout::Horizon
+                )
+                && self.active_tab != ActiveTab::Live
+            {
+                let target = if self.active_tab == ActiveTab::Summary
+                    && self.summary_return_tab != ActiveTab::Summary
+                {
+                    self.summary_return_tab
+                } else {
+                    ActiveTab::Live
+                };
+                self.switch_tab(target);
+                handled = true;
+            }
+            if !handled && self.expanded {
                 self.toggle_expand(ctx, Some(false));
             }
             return;
@@ -2778,6 +2883,12 @@ impl eframe::App for StromWidgetApp {
                     self.render_expanded_flyout(ui, ctx, &pal);
                 }
             });
+
+        // Atomic immediate geometry sync when a tab switch, layout toggle, or Claude dock changed
+        // the expanded window dimensions inside this frame (e.g. Horizon 316 <-> 520).
+        if self.expanded && self.expanded_dimensions() != self.last_expanded_size {
+            self.sync_window_geometry(ctx, true);
+        }
 
         // F-08: Uncloak & reveal flyout right after the expanded frame has swapped into DWM!
         if self.pending_show_flyout > 1 {
@@ -3122,12 +3233,12 @@ mod tests {
         assert!(should_repaint_collapsed(Some((a, t0)), spike, t0 + Duration::from_secs(1)));
 
         // Sparkline module tracks sparkline bucket hash regardless of skin when enabled
-        settings.theme = "cockpit".to_string();
+        settings.theme = "horizon".to_string();
         settings.strip_sparkline = true;
         let cp1 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 111);
         let cp2 = compute_strip_sig(&r1, &sys_active, &settings, 15.2, 125.0, 0, false, 222);
         assert_ne!(cp1, cp2);
-        assert_eq!(cp1.layout_id, 2);
+        assert_eq!(cp1.layout_id, 1);
         assert!(should_repaint_collapsed(Some((a, t0)), cp1, t0 + Duration::from_secs(1)));
         assert!(!should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(4)));
         assert!(should_repaint_collapsed(Some((cp1, t0)), cp2, t0 + Duration::from_secs(21)));
@@ -3151,7 +3262,7 @@ mod tests {
         ));
 
         // Minimal mode (all optional strip modules off) ignores cost/sys/sparkline churn and stays ultra-calm
-        settings.theme = "rail".to_string();
+        settings.theme = "pulse".to_string();
         settings.strip_cost = false;
         settings.strip_cpu_ram = false;
         settings.strip_net = false;
@@ -3159,7 +3270,7 @@ mod tests {
         let rl1 = compute_strip_sig(&r1, &sys_idle, &settings, 15.2, 125.0, 0, false, 111);
         let rl2 = compute_strip_sig(&r1, &sys_active, &settings, 42.0, 999.0, 0, false, 222);
         assert_eq!(rl1, rl2);
-        assert_eq!(rl1.layout_id, 1);
+        assert_eq!(rl1.layout_id, 0);
     }
 
     #[test]
@@ -3282,6 +3393,7 @@ mod tests {
             settings_snap: settings.clone(),
             expanded: false,
             ports_wanted: false,
+            probing_wanted: false,
             auto_probe_web_uis: false,
             scan_web_requested: false,
             wake_now: false,
@@ -3322,6 +3434,8 @@ mod tests {
             active_tab: ActiveTab::Live,
             chart_range_s: 900,
             pinned_chart_moment: None,
+            selected_energy_part: None,
+            horizon_right_tab: ui::overview::HorizonRightTab::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3367,6 +3481,7 @@ mod tests {
             initial_style_applied: true,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0, 0),
+            last_expanded_size: (596, 536),
             z_state: Arc::new(AtomicU8::new(0)),
             sessions_cache,
             self_test_dir: None,
@@ -3512,6 +3627,7 @@ mod tests {
             settings_snap: settings.clone(),
             expanded: true,
             ports_wanted: false,
+            probing_wanted: false,
             auto_probe_web_uis: false,
             scan_web_requested: false,
             wake_now: false,
@@ -3552,6 +3668,8 @@ mod tests {
             active_tab: ActiveTab::Settings,
             chart_range_s: 900,
             pinned_chart_moment: None,
+            selected_energy_part: None,
+            horizon_right_tab: ui::overview::HorizonRightTab::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3597,6 +3715,7 @@ mod tests {
             initial_style_applied: true,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0, 0),
+            last_expanded_size: (596, 536),
             z_state: Arc::new(AtomicU8::new(0)),
             sessions_cache,
             self_test_dir: None,
@@ -3615,7 +3734,7 @@ mod tests {
             i18n::set_en(en);
             for sys_addon in [true, false] {
                 app.settings.sys_addon = sys_addon;
-                for skin in ["instrument", "rail", "cockpit"] {
+                for skin in ["pulse", "horizon"] {
                     app.settings.theme = skin.to_string();
                     let pal = ThemePalette::for_id(skin);
                     theme::set_brand(theme::is_brand_theme(skin));
@@ -3852,6 +3971,7 @@ mod tests {
             settings_snap: settings.clone(),
             expanded: true,
             ports_wanted: true,
+            probing_wanted: true,
             auto_probe_web_uis: false,
             scan_web_requested: false,
             wake_now: false,
@@ -3892,6 +4012,8 @@ mod tests {
             active_tab: ActiveTab::System,
             chart_range_s: 900,
             pinned_chart_moment: None,
+            selected_energy_part: None,
+            horizon_right_tab: ui::overview::HorizonRightTab::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3937,6 +4059,7 @@ mod tests {
             initial_style_applied: true,
             strip_drag: None,
             last_applied_rect: (0, 0, 0, 0, 0),
+            last_expanded_size: (596, 536),
             z_state: Arc::new(AtomicU8::new(0)),
             sessions_cache,
             self_test_dir: None,
@@ -3953,7 +4076,7 @@ mod tests {
         StromWidgetApp::configure_fonts(&ctx);
         for en in [false, true] {
             i18n::set_en(en);
-            for skin in ["instrument", "rail", "cockpit", "label"] {
+            for skin in ["pulse", "horizon", "label"] {
                 app.settings.theme = skin.to_string();
                 let pal = ThemePalette::for_id(skin);
                 theme::set_brand(theme::is_brand_theme(skin));
@@ -4090,7 +4213,7 @@ mod tests {
     fn lazy_font_load_after_semibold_alias_does_not_panic_on_frame_1() {
         let ctx = egui::Context::default();
         StromWidgetApp::register_semibold_alias(&ctx);
-        let pal = ThemePalette::for_id("instrument");
+        let pal = ThemePalette::for_id("pulse");
         theme::set_brand(true);
         theme::apply_visuals(&ctx, &pal);
 
@@ -4118,5 +4241,142 @@ mod tests {
             });
             assert!(!out.shapes.is_empty(), "frame {frame} should emit shapes");
         }
+    }
+
+    #[test]
+    fn sync_sensor_flags_keeps_live_oauth_safe_and_collapsed_idle() {
+        let (mut app, dir) = ui::flyout::make_test_app("oauth-flags");
+        app.settings.sys_addon = true;
+        app.settings.auto_probe_web_uis = true;
+
+        // 1. Collapsed: neither passive port scans nor active HTTP probing allowed.
+        app.expanded = false;
+        app.active_tab = ActiveTab::System;
+        app.sync_sensor_flags(false);
+        assert!(!app.probing_allowed.load(Ordering::Acquire));
+        {
+            let g = app.sensor_shared.lock().unwrap();
+            assert!(!g.ports_wanted);
+            assert!(!g.probing_wanted);
+            assert!(!g.auto_probe_web_uis);
+        }
+
+        // 2. Expanded on Live: passive ports_wanted == true, probing_allowed == false!
+        app.expanded = true;
+        app.active_tab = ActiveTab::Live;
+        app.sync_sensor_flags(false);
+        assert!(!app.probing_allowed.load(Ordering::Acquire));
+        {
+            let g = app.sensor_shared.lock().unwrap();
+            assert!(g.ports_wanted);
+            assert!(!g.probing_wanted);
+            assert!(!g.auto_probe_web_uis);
+            assert!(g.wake_now, "expand onto Live must trigger immediate Tick-0 wake");
+        }
+
+        // 3. Expanded on System: both passive ports and active probing allowed (opt-in auto_probe active).
+        app.active_tab = ActiveTab::System;
+        app.sync_sensor_flags(false);
+        assert!(app.probing_allowed.load(Ordering::Acquire));
+        {
+            let g = app.sensor_shared.lock().unwrap();
+            assert!(g.ports_wanted);
+            assert!(g.probing_wanted);
+            assert!(g.auto_probe_web_uis);
+        }
+
+        // 4. Disabling sys_addon stops passive ports even on Live.
+        app.settings.sys_addon = false;
+        app.active_tab = ActiveTab::Live;
+        app.sync_sensor_flags(false);
+        assert!(!app.probing_allowed.load(Ordering::Acquire));
+        assert!(!app.sensor_shared.lock().unwrap().ports_wanted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esc_and_backspace_drilldown_cascade_unwinds_in_exact_order() {
+        let (mut app, dir) = ui::flyout::make_test_app("esc-cascade");
+        app.settings.theme = "horizon".to_string();
+        app.expanded = true;
+        app.active_tab = ActiveTab::System;
+        app.summary_return_tab = ActiveTab::Sessions;
+        app.selected_energy_part = Some(ui::overview::EnergyPart::Gpu);
+        app.pinned_chart_moment = Some(PinnedChartMoment {
+            t: 1_700_000_000_000,
+            w: 220.0,
+            cpu: Some(50.0),
+            gpu: Some(120.0),
+            ct_h: 7.7,
+            top: Vec::new(),
+        });
+        app.confirm_kill_tree = Some(((false, "node".into(), 1234), Instant::now()));
+        app.claude_bar_open = true;
+        *app.claude_status.lock().unwrap() = ClaudeStatus::Done {
+            label: "Test".into(),
+            answer: "Answer".into(),
+        };
+
+        let ctx = egui::Context::default();
+        let press = |app: &mut StromWidgetApp, ctx: &egui::Context, key: Key| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.handle_keyboard_shortcuts(ctx);
+            });
+        };
+
+        // 1. Esc clears Claude answer first.
+        press(&mut app, &ctx, Key::Escape);
+        assert!(matches!(*app.claude_status.lock().unwrap(), ClaudeStatus::Idle));
+        assert!(app.claude_bar_open);
+
+        // 2. Esc closes Claude bar.
+        press(&mut app, &ctx, Key::Escape);
+        assert!(!app.claude_bar_open);
+        assert!(app.pinned_chart_moment.is_some());
+        assert!(app.selected_energy_part.is_some());
+
+        // 3. Esc clears pinned_chart_moment and selected_energy_part.
+        press(&mut app, &ctx, Key::Escape);
+        assert!(app.pinned_chart_moment.is_none());
+        assert!(app.selected_energy_part.is_none());
+        assert!(app.confirm_kill_tree.is_some());
+
+        // 4. Esc clears confirm_kill_tree.
+        press(&mut app, &ctx, Key::Escape);
+        assert!(app.confirm_kill_tree.is_none());
+        assert_eq!(app.active_tab, ActiveTab::System);
+
+        // 5. Esc returns from drill-down tab to Live on Pulse/Horizon.
+        press(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.active_tab, ActiveTab::Live);
+        assert!(app.expanded);
+
+        // 6. Esc on Summary returns to summary_return_tab, then Live, then collapses.
+        app.active_tab = ActiveTab::Summary;
+        press(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.active_tab, ActiveTab::Sessions);
+        assert!(app.expanded);
+
+        // 7. Backspace returns directly from non-Live tab to Live.
+        press(&mut app, &ctx, Key::Backspace);
+        assert_eq!(app.active_tab, ActiveTab::Live);
+        assert!(app.expanded);
+
+        // 8. Final Esc on Live collapses the flyout.
+        press(&mut app, &ctx, Key::Escape);
+        assert!(!app.expanded);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

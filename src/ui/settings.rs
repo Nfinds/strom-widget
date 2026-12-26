@@ -64,7 +64,7 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        if skin_layout(&self.settings.theme) == SkinLayout::Cockpit {
+        if skin_layout(&self.settings.theme) == SkinLayout::Horizon {
             // Cockpit 2-column form layout: Left = Appearance + System, Right = Tariff, Alerts & Hardware.
             two_columns(ui, 0.50, 12.0, |left, right| {
                 self.render_settings_appearance(left, ctx, pal, true);

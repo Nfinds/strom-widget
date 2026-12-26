@@ -1,8 +1,8 @@
-// Design System & Theme Tokens for Strom-Widget v2.4.0 (Nativ+ 7-Skin Architecture)
-// Implements Nativ+ 3-layer Obsidian Dark & Polished Light palettes across 4 distinct layouts
-// (Instrument, Silent Telemetry Rail, Ultrawide Cockpit, and EU Energy Label A-G), legacy theme
+// Design System & Theme Tokens for Strom-Widget (Pulse x Horizon 5-Skin Architecture)
+// Implements Nativ+ 3-layer Obsidian Dark & Polished Light palettes across 3 distinct layouts
+// (Pulse Bento Control Center, Horizon Flat Panorama Dock, and EU Energy Label A-G), legacy theme
 // migration, dynamic expanded/strip window geometry, WCAG 2.1 AA contrast verification,
-// disciplined 6-step typography scale, native egui visuals sync, and crisp vector micro-icons.
+// disciplined 7-step typography scale, native egui visuals sync, and crisp vector micro-icons.
 
 use crate::power::class_of;
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2, Visuals};
@@ -23,13 +23,15 @@ pub const RADIUS_CARD: f32 = 10.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
-/// Disciplined 6-step typographic scale (limits egui font-atlas glyph rasterization & RAM).
+/// Disciplined typographic scale (limits egui font-atlas glyph rasterization & RAM).
 pub const TYPE_XS: f32 = 10.0;
 pub const TYPE_SM: f32 = 11.0;
 pub const TYPE_MD: f32 = 12.0;
 pub const TYPE_LG: f32 = 15.0;
 pub const TYPE_XL: f32 = 20.0;
 pub const TYPE_2XL: f32 = 28.0;
+#[allow(dead_code)] // Consumed in Wave 2 (STROM-102/103 pulse.rs & horizon.rs)
+pub const TYPE_HERO: f32 = 36.0;
 
 /// Primary UI font (`Segoe UI` with tabular figures, falling back to `SegUIVar`/`Arial`).
 pub fn font_ui(size: f32) -> FontId {
@@ -51,59 +53,90 @@ static BRAND: AtomicBool = AtomicBool::new(true);
 /// High-level layout family selected by the active skin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkinLayout {
-    Instrument,
-    Rail,
-    Cockpit,
+    Pulse,
+    Horizon,
     Label,
 }
 
-/// All 7 Nativ+ skin IDs in Settings selector order.
+/// All 5 canonical skin IDs in Settings selector order.
 pub const THEMES: &[&str] = &[
-    "instrument",
-    "instrument_light",
-    "rail",
-    "rail_light",
-    "cockpit",
-    "cockpit_light",
+    "pulse",
+    "pulse_light",
+    "horizon",
+    "horizon_light",
     "label",
 ];
 
-/// Normalizes persisted or legacy `settings.json` theme IDs into one of the 7 canonical skins:
-/// - `"brand"` -> `"instrument"` (Obsidian Instrument Dark default)
-/// - `"brand_light"` -> `"instrument_light"`
+/// Normalizes persisted or legacy `settings.json` theme IDs into one of the 5 canonical skins:
+/// - `"pulse" | "instrument" | "rail" | "brand"` (+ removed/unknown) -> `"pulse"`
+/// - `"pulse_light" | "instrument_light" | "rail_light" | "brand_light"` -> `"pulse_light"`
+/// - `"horizon" | "cockpit"` -> `"horizon"`
+/// - `"horizon_light" | "cockpit_light"` -> `"horizon_light"`
 /// - `"label"` -> `"label"` (EU Energy Label A-G, kept)
-/// - Removed legacy novelty skins (`graphite`, `mica`, `pump`, `taxi`, `ferraris`, `datamatics`,
-///   `nord`, `paper`, `receipt`, or unknown) fall back cleanly to `"instrument"`.
 pub fn normalize_theme_id(id: &str) -> &'static str {
     match id {
-        "instrument" | "brand" => "instrument",
-        "instrument_light" | "brand_light" => "instrument_light",
-        "rail" => "rail",
-        "rail_light" => "rail_light",
-        "cockpit" => "cockpit",
-        "cockpit_light" => "cockpit_light",
+        "pulse" | "instrument" | "rail" | "brand" => "pulse",
+        "pulse_light" | "instrument_light" | "rail_light" | "brand_light" => "pulse_light",
+        "horizon" | "cockpit" => "horizon",
+        "horizon_light" | "cockpit_light" => "horizon_light",
         "label" => "label",
-        _ => "instrument",
+        _ => "pulse",
     }
 }
 
-/// Resolves the structural layout family (`Instrument`, `Rail`, `Cockpit`, or `Label`) for a skin ID.
+/// Resolves the structural layout family (`Pulse`, `Horizon`, or `Label`) for a skin ID.
 pub fn skin_layout(id: &str) -> SkinLayout {
     match normalize_theme_id(id) {
-        "rail" | "rail_light" => SkinLayout::Rail,
-        "cockpit" | "cockpit_light" => SkinLayout::Cockpit,
+        "horizon" | "horizon_light" => SkinLayout::Horizon,
         "label" => SkinLayout::Label,
-        _ => SkinLayout::Instrument,
+        _ => SkinLayout::Pulse,
     }
 }
 
-/// Logical `(width, height)` in points for the expanded flyout of the given skin.
+/// Returns true for wide panoramic layouts (`Horizon`).
+pub fn is_wide_layout(id: &str) -> bool {
+    skin_layout(id) == SkinLayout::Horizon
+}
+
+/// Toggles between `Pulse` and `Horizon` while preserving Dark/Light mode (`label` -> `pulse`).
+pub fn toggle_pulse_horizon(id: &str) -> &'static str {
+    match normalize_theme_id(id) {
+        "pulse" => "horizon",
+        "horizon" => "pulse",
+        "pulse_light" => "horizon_light",
+        "horizon_light" => "pulse_light",
+        _ => "pulse",
+    }
+}
+
+/// Logical `(width, height)` in points for the expanded flyout overview of the given skin.
 pub fn expanded_window_size(id: &str) -> (i32, i32) {
     match skin_layout(id) {
-        SkinLayout::Instrument => (460, 720),
-        SkinLayout::Rail => (490, 650),
-        SkinLayout::Cockpit => (730, 500),
+        SkinLayout::Pulse => (596, 536),
+        SkinLayout::Horizon => (804, 316),
         SkinLayout::Label => (460, 740),
+    }
+}
+
+/// Logical `(width, height)` in points adjusted for current view state (Horizon expands `316 -> 520`
+/// on drill-down tabs or dynamically when the Claude dock opens on the overview).
+pub fn expanded_window_size_for_state(
+    id: &str,
+    on_overview: bool,
+    claude_extra_h: i32,
+) -> (i32, i32) {
+    match skin_layout(id) {
+        SkinLayout::Pulse => (596, 536),
+        SkinLayout::Label => (460, 740),
+        SkinLayout::Horizon => {
+            if !on_overview {
+                (804, 520)
+            } else if claude_extra_h > 0 {
+                (804, (316 + claude_extra_h).min(520))
+            } else {
+                (804, 316)
+            }
+        }
     }
 }
 
@@ -150,11 +183,10 @@ impl StripModules {
     }
 }
 
-/// Logical taskbar strip width in points, computed dynamically from active modular elements,
-/// skin layout (e.g. `Rail` 3 px status edge), and size preset (`m` vs `xs`).
-pub fn strip_window_width(id: &str, size_m: bool, mods: StripModules) -> i32 {
-    let rail_edge = if skin_layout(id) == SkinLayout::Rail { 10 } else { 0 };
-    let mut w = (if size_m { 90 } else { 78 }) + rail_edge;
+/// Logical taskbar strip width in points, computed dynamically from active modular elements
+/// and size preset (`m` vs `xs`).
+pub fn strip_window_width(_id: &str, size_m: bool, mods: StripModules) -> i32 {
+    let mut w = if size_m { 90 } else { 78 };
     if mods.sparkline {
         w += if size_m { 60 } else { 50 };
     }
@@ -176,7 +208,7 @@ pub fn strip_window_width(id: &str, size_m: bool, mods: StripModules) -> i32 {
     w
 }
 
-/// Returns true for the 6 Nativ+ emerald-accent skins (`instrument*`, `rail*`, `cockpit*`),
+/// Returns true for the 4 Nativ+ emerald-accent skins (`pulse*`, `horizon*`),
 /// and false for the classic EU Energy Label (`label`) skin.
 pub fn is_brand_theme(id: &str) -> bool {
     skin_layout(id) != SkinLayout::Label
@@ -328,7 +360,7 @@ impl ThemePalette {
 
     pub fn for_id(theme: &str) -> Self {
         match normalize_theme_id(theme) {
-            "instrument_light" | "rail_light" | "cockpit_light" => Self::polished_light(),
+            "pulse_light" | "horizon_light" => Self::polished_light(),
             _ => Self::obsidian_dark(),
         }
     }
@@ -777,6 +809,66 @@ pub fn draw_power_icon(painter: &egui::Painter, center: Pos2, size: f32, color: 
     );
 }
 
+/// Crisp monochrome left arrow (`<-`) icon for drill-down back navigation.
+pub fn draw_arrow_left_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.13).clamp(1.2, 1.9), color);
+    painter.line_segment(
+        [
+            icon_pt(center, size, -0.34, 0.0),
+            icon_pt(center, size, 0.36, 0.0),
+        ],
+        stroke,
+    );
+    let head = vec![
+        icon_pt(center, size, -0.04, -0.30),
+        icon_pt(center, size, -0.34, 0.0),
+        icon_pt(center, size, -0.04, 0.30),
+    ];
+    painter.add(Shape::line(head, stroke));
+}
+
+/// Crisp monochrome 2x2 Bento layout icon representing the `Pulse` layout.
+pub fn draw_layout_bento_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.11).clamp(1.0, 1.6), color);
+    let r = Rounding::same((size * 0.10).clamp(0.8, 2.0));
+    let tile = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let rect = Rect::from_min_max(icon_pt(center, size, x0, y0), icon_pt(center, size, x1, y1));
+        painter.rect_stroke(rect, r, stroke);
+    };
+    tile(-0.38, -0.38, -0.06, -0.06);
+    tile(0.06, -0.38, 0.38, -0.06);
+    tile(-0.38, 0.06, -0.06, 0.38);
+    tile(0.06, 0.06, 0.38, 0.38);
+}
+
+/// Crisp monochrome 3-column panorama icon representing the `Horizon` layout.
+pub fn draw_layout_horizon_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new((size * 0.11).clamp(1.0, 1.6), color);
+    let outer = Rect::from_min_max(
+        icon_pt(center, size, -0.44, -0.26),
+        icon_pt(center, size, 0.44, 0.26),
+    );
+    painter.rect_stroke(outer, Rounding::same((size * 0.10).clamp(0.8, 2.0)), stroke);
+    for nx in [-0.15_f32, 0.15_f32] {
+        painter.line_segment(
+            [
+                icon_pt(center, size, nx, -0.26),
+                icon_pt(center, size, nx, 0.26),
+            ],
+            stroke,
+        );
+    }
+}
+
 /// Renders a crisp Nativ+ status pill with a vector micro-icon and short label.
 pub fn draw_status_badge(
     ui: &mut egui::Ui,
@@ -1193,21 +1285,25 @@ mod tests {
     }
 
     #[test]
-    fn themes_registry_contains_exact_7_nativ_plus_skins_and_zero_legacy_ids() {
-        assert_eq!(THEMES.len(), 7);
+    fn themes_registry_contains_exact_5_canonical_skins_and_zero_legacy_ids() {
+        assert_eq!(THEMES.len(), 5);
         assert_eq!(
             THEMES,
             &[
-                "instrument",
-                "instrument_light",
-                "rail",
-                "rail_light",
-                "cockpit",
-                "cockpit_light",
+                "pulse",
+                "pulse_light",
+                "horizon",
+                "horizon_light",
                 "label",
             ]
         );
         for legacy in [
+            "instrument",
+            "instrument_light",
+            "rail",
+            "rail_light",
+            "cockpit",
+            "cockpit_light",
             "brand",
             "brand_light",
             "graphite",
@@ -1228,8 +1324,8 @@ mod tests {
     }
 
     #[test]
-    fn all_7_skins_pass_wcag_aa_contrast_across_all_text_semantic_and_danger_tokens() {
-        assert_eq!(THEMES.len(), 7);
+    fn all_5_skins_pass_wcag_aa_contrast_across_all_text_semantic_and_danger_tokens() {
+        assert_eq!(THEMES.len(), 5);
         for &id in THEMES {
             let pal = ThemePalette::for_id(id);
             let brand = is_brand_theme(id);
@@ -1327,8 +1423,14 @@ mod tests {
 
     #[test]
     fn legacy_theme_normalization_maps_all_old_and_unknown_ids_cleanly() {
-        assert_eq!(normalize_theme_id("brand"), "instrument");
-        assert_eq!(normalize_theme_id("brand_light"), "instrument_light");
+        assert_eq!(normalize_theme_id("brand"), "pulse");
+        assert_eq!(normalize_theme_id("instrument"), "pulse");
+        assert_eq!(normalize_theme_id("rail"), "pulse");
+        assert_eq!(normalize_theme_id("brand_light"), "pulse_light");
+        assert_eq!(normalize_theme_id("instrument_light"), "pulse_light");
+        assert_eq!(normalize_theme_id("rail_light"), "pulse_light");
+        assert_eq!(normalize_theme_id("cockpit"), "horizon");
+        assert_eq!(normalize_theme_id("cockpit_light"), "horizon_light");
         assert_eq!(normalize_theme_id("label"), "label");
 
         for &canonical in THEMES {
@@ -1350,31 +1452,51 @@ mod tests {
         ] {
             assert_eq!(
                 normalize_theme_id(removed),
-                "instrument",
-                "removed legacy skin '{removed}' should fall back to 'instrument'"
+                "pulse",
+                "removed legacy skin '{removed}' should fall back to 'pulse'"
             );
         }
     }
 
     #[test]
-    fn skin_layouts_expanded_sizes_and_strip_widths_match_nativ_plus_spec() {
-        assert_eq!(skin_layout("instrument"), SkinLayout::Instrument);
-        assert_eq!(skin_layout("instrument_light"), SkinLayout::Instrument);
-        assert_eq!(skin_layout("rail"), SkinLayout::Rail);
-        assert_eq!(skin_layout("rail_light"), SkinLayout::Rail);
-        assert_eq!(skin_layout("cockpit"), SkinLayout::Cockpit);
-        assert_eq!(skin_layout("cockpit_light"), SkinLayout::Cockpit);
+    fn skin_layouts_expanded_sizes_and_strip_widths_match_pulse_horizon_spec() {
+        assert_eq!(skin_layout("pulse"), SkinLayout::Pulse);
+        assert_eq!(skin_layout("pulse_light"), SkinLayout::Pulse);
+        assert_eq!(skin_layout("horizon"), SkinLayout::Horizon);
+        assert_eq!(skin_layout("horizon_light"), SkinLayout::Horizon);
         assert_eq!(skin_layout("label"), SkinLayout::Label);
-        assert_eq!(skin_layout("brand"), SkinLayout::Instrument);
-        assert_eq!(skin_layout("graphite"), SkinLayout::Instrument);
+        assert_eq!(skin_layout("instrument"), SkinLayout::Pulse);
+        assert_eq!(skin_layout("rail"), SkinLayout::Pulse);
+        assert_eq!(skin_layout("cockpit"), SkinLayout::Horizon);
+        assert_eq!(skin_layout("brand"), SkinLayout::Pulse);
+        assert_eq!(skin_layout("graphite"), SkinLayout::Pulse);
 
-        assert_eq!(expanded_window_size("instrument"), (460, 720));
-        assert_eq!(expanded_window_size("instrument_light"), (460, 720));
-        assert_eq!(expanded_window_size("rail"), (490, 650));
-        assert_eq!(expanded_window_size("rail_light"), (490, 650));
-        assert_eq!(expanded_window_size("cockpit"), (730, 500));
-        assert_eq!(expanded_window_size("cockpit_light"), (730, 500));
+        assert!(!is_wide_layout("pulse"));
+        assert!(!is_wide_layout("pulse_light"));
+        assert!(is_wide_layout("horizon"));
+        assert!(is_wide_layout("horizon_light"));
+        assert!(!is_wide_layout("label"));
+
+        assert_eq!(toggle_pulse_horizon("pulse"), "horizon");
+        assert_eq!(toggle_pulse_horizon("horizon"), "pulse");
+        assert_eq!(toggle_pulse_horizon("pulse_light"), "horizon_light");
+        assert_eq!(toggle_pulse_horizon("horizon_light"), "pulse_light");
+        assert_eq!(toggle_pulse_horizon("label"), "pulse");
+        assert_eq!(toggle_pulse_horizon("cockpit_light"), "pulse_light");
+
+        assert_eq!(expanded_window_size("pulse"), (596, 536));
+        assert_eq!(expanded_window_size("pulse_light"), (596, 536));
+        assert_eq!(expanded_window_size("horizon"), (804, 316));
+        assert_eq!(expanded_window_size("horizon_light"), (804, 316));
         assert_eq!(expanded_window_size("label"), (460, 740));
+
+        assert_eq!(expanded_window_size_for_state("pulse", true, 0), (596, 536));
+        assert_eq!(expanded_window_size_for_state("pulse", false, 84), (596, 536));
+        assert_eq!(expanded_window_size_for_state("label", false, 84), (460, 740));
+        assert_eq!(expanded_window_size_for_state("horizon", true, 0), (804, 316));
+        assert_eq!(expanded_window_size_for_state("horizon", false, 0), (804, 520));
+        assert_eq!(expanded_window_size_for_state("horizon", true, 84), (804, 400));
+        assert_eq!(expanded_window_size_for_state("horizon", true, 400), (804, 520));
 
         let minimal = StripModules {
             sparkline: false,
@@ -1393,31 +1515,27 @@ mod tests {
             disk: true,
             net: true,
         };
-        assert_eq!(strip_window_width("instrument", false, minimal), 78);
-        assert_eq!(strip_window_width("rail", false, minimal), 88);
-        assert_eq!(strip_window_width("instrument", false, default_mods), 390);
-        assert_eq!(strip_window_width("cockpit", false, default_mods), 390);
+        assert_eq!(strip_window_width("pulse", false, minimal), 78);
+        assert_eq!(strip_window_width("horizon", false, minimal), 78);
+        assert_eq!(strip_window_width("pulse", false, default_mods), 390);
+        assert_eq!(strip_window_width("horizon", false, default_mods), 390);
         assert_eq!(strip_window_width("label", false, default_mods), 390);
-        assert_eq!(strip_window_width("rail", false, default_mods), 400);
-        assert_eq!(strip_window_width("instrument", true, default_mods), 442);
-        assert_eq!(strip_window_width("cockpit", false, all_mods), 440);
-        assert_eq!(strip_window_width("cockpit", true, all_mods), 502);
-        assert_eq!(strip_window_width("rail", true, all_mods), 512);
+        assert_eq!(strip_window_width("pulse", true, default_mods), 442);
+        assert_eq!(strip_window_width("horizon", false, all_mods), 440);
+        assert_eq!(strip_window_width("horizon", true, all_mods), 502);
 
         // Light vs dark palette flags
-        assert!(!ThemePalette::for_id("instrument").is_light);
-        assert!(ThemePalette::for_id("instrument_light").is_light);
-        assert!(!ThemePalette::for_id("rail").is_light);
-        assert!(ThemePalette::for_id("rail_light").is_light);
-        assert!(!ThemePalette::for_id("cockpit").is_light);
-        assert!(ThemePalette::for_id("cockpit_light").is_light);
+        assert!(!ThemePalette::for_id("pulse").is_light);
+        assert!(ThemePalette::for_id("pulse_light").is_light);
+        assert!(!ThemePalette::for_id("horizon").is_light);
+        assert!(ThemePalette::for_id("horizon_light").is_light);
         assert!(!ThemePalette::for_id("label").is_light);
 
         // Brand vs EU Label classification
-        assert!(is_brand_theme("instrument"));
-        assert!(is_brand_theme("instrument_light"));
-        assert!(is_brand_theme("rail"));
-        assert!(is_brand_theme("cockpit_light"));
+        assert!(is_brand_theme("pulse"));
+        assert!(is_brand_theme("pulse_light"));
+        assert!(is_brand_theme("horizon"));
+        assert!(is_brand_theme("horizon_light"));
         assert!(!is_brand_theme("label"));
     }
 
@@ -1431,7 +1549,7 @@ mod tests {
                 .insert(egui::FontFamily::Name("semibold".into()), prop);
         }
         ctx.set_fonts(fonts);
-        let pal = ThemePalette::for_id("instrument");
+        let pal = ThemePalette::for_id("pulse");
         apply_visuals(&ctx, &pal);
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1461,6 +1579,14 @@ mod tests {
                     draw_pulse_icon(ui.painter(), Pos2::new(44.0, 12.0), 12.0, pal.ink);
                     draw_cpu_icon(ui.painter(), Pos2::new(60.0, 12.0), 12.0, pal.ink);
                     draw_power_icon(ui.painter(), Pos2::new(76.0, 12.0), 12.0, pal.danger);
+                    draw_arrow_left_icon(ui.painter(), Pos2::new(92.0, 12.0), 12.0, pal.ink);
+                    draw_layout_bento_icon(ui.painter(), Pos2::new(108.0, 12.0), 12.0, pal.ink);
+                    draw_layout_horizon_icon(ui.painter(), Pos2::new(124.0, 12.0), 12.0, pal.ink);
+                    // Zero/NaN guards on new icons
+                    draw_arrow_left_icon(ui.painter(), Pos2::ZERO, 0.0, pal.ink);
+                    draw_layout_bento_icon(ui.painter(), Pos2::ZERO, f32::NAN, pal.ink);
+                    draw_layout_horizon_icon(ui.painter(), Pos2::ZERO, -1.0, pal.ink);
+                    assert_eq!(TYPE_HERO, 36.0);
                     set_brand(true);
                     draw_class_arrow(
                         ui.painter(),

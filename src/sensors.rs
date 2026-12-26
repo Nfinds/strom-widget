@@ -632,8 +632,11 @@ mod arc_vec {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PortScanOpts {
-    /// True ONLY while expanded and viewing the System tab. Never true while collapsed.
+    /// True while expanded and viewing Live or System (passive `GetExtendedTcpTable` + `sys_view.top`).
+    /// Never true while collapsed.
     pub ports_wanted: bool,
+    /// True ONLY while expanded and viewing the System tab. Gates all active HTTP Web-UI probing.
+    pub probing_wanted: bool,
     /// Opt-in automatic safe HTTP probing while System tab is open (default false).
     pub auto_probe_web_uis: bool,
     /// One-shot manual trigger from the System tab "Scan Web UIs" button.
@@ -1413,13 +1416,14 @@ impl HardwareSampler {
         }
     }
 
-    /// One measurement. Port enumeration runs ONLY while expanded and viewing the System tab
+    /// One measurement. Passive port enumeration runs while expanded on Live or System
     /// (zero port scans while collapsed); active HTTP probing runs ONLY on explicit manual
-    /// trigger or opt-in `auto_probe_web_uis` while the System tab is open.
+    /// trigger or opt-in `auto_probe_web_uis` while the System tab is open (`probing_wanted`).
     pub fn sample(&mut self, sys_addon: bool, port_opts: PortScanOpts) -> RawSensorSample {
-        // Keep ProbePool worker gate synchronized with current visibility.
+        // Keep ProbePool worker gate synchronized with current visibility and tab.
+        // Passive Live-tab port reads (`ports_wanted && !probing_wanted`) MUST NEVER enable probing.
         let allow_probe =
-            port_opts.expanded && (port_opts.ports_wanted || port_opts.scan_web_requested);
+            port_opts.expanded && (port_opts.probing_wanted || port_opts.scan_web_requested);
         self.probing_allowed.store(allow_probe, Ordering::Release);
 
         // 1. Query PDH (multi-socket EMI RAPL, Power Meter fallback, Processor Utility %)
@@ -1854,12 +1858,12 @@ impl HardwareSampler {
             self.tick_count > 0 && (approx_hw_w - self.last_hw_w).abs() > POWER_JUMP_PROC_W;
         self.last_hw_w = approx_hw_w;
 
-        let system_tab_open = port_opts.expanded && port_opts.ports_wanted;
-        let opened_system_now = system_tab_open && !self.ports_were_wanted;
+        let passive_ports_open = port_opts.expanded && port_opts.ports_wanted;
+        let opened_system_now = passive_ports_open && !self.ports_were_wanted;
         let ram_groups_due = self
             .last_ram_groups_at
             .is_none_or(|t| now_sample.duration_since(t) >= Duration::from_secs(3));
-        let rebuild_system_procs = sys_addon && system_tab_open && (opened_system_now || ram_groups_due);
+        let rebuild_system_procs = sys_addon && passive_ports_open && (opened_system_now || ram_groups_due);
 
         let proc_due = self
             .last_proc_sample_at
@@ -2232,14 +2236,14 @@ impl HardwareSampler {
                 self.last_seen_probe_gen = cur_gen;
                 self.last_port_scan_at = Some(now_sample);
                 self.refresh_ports_and_web(
-                    port_opts.auto_probe_web_uis && port_opts.ports_wanted,
+                    port_opts.auto_probe_web_uis && port_opts.probing_wanted,
                     port_opts.scan_web_requested,
                 );
             }
         }
 
         self.tick_count += 1;
-        self.ports_were_wanted = system_tab_open;
+        self.ports_were_wanted = passive_ports_open;
 
         RawSensorSample {
             cpu_w,
@@ -4648,13 +4652,15 @@ mod tests {
 
     #[test]
     fn collapsed_sampler_never_scans_ports_or_builds_ram_groups() {
-        let mut sampler = HardwareSampler::new(None, Arc::new(AtomicBool::new(false)));
-        // Even if caller mistakenly passes ports_wanted=true while expanded=false,
-        // collapsed mode MUST keep all_ports, web, and top empty (zero port scans).
+        let probing = Arc::new(AtomicBool::new(true));
+        let mut sampler = HardwareSampler::new(None, Arc::clone(&probing));
+        // Even if caller mistakenly passes ports_wanted=true / probing_wanted=true while expanded=false,
+        // collapsed mode MUST keep probing_allowed false and all_ports, web, and top empty.
         let raw = sampler.sample(
             true,
             PortScanOpts {
                 ports_wanted: true,
+                probing_wanted: true,
                 auto_probe_web_uis: true,
                 scan_web_requested: true,
                 expanded: false,
@@ -4665,11 +4671,51 @@ mod tests {
                 hover_kind: 0,
             },
         );
+        assert!(!probing.load(Ordering::Acquire), "collapsed must disable probing_allowed");
         assert!(raw.util.is_finite() && (0.0..=100.0).contains(&raw.util));
         assert!(sampler.last_sys_view.all_ports.is_empty());
         assert!(sampler.last_sys_view.web.is_empty());
         assert!(sampler.last_sys_view.top.is_empty());
         assert!(sampler.last_sys_view.processes.is_empty());
+    }
+
+    #[test]
+    fn live_tab_allows_passive_ports_without_enabling_http_probing() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().unwrap().port();
+
+        let probing = Arc::new(AtomicBool::new(true));
+        let mut sampler = HardwareSampler::new(None, Arc::clone(&probing));
+        let _ = sampler.sample(
+            true,
+            PortScanOpts {
+                ports_wanted: true,
+                probing_wanted: false,
+                auto_probe_web_uis: true,
+                scan_web_requested: false,
+                expanded: true,
+                strip_shows_sys: false,
+                strip_shows_gpu: false,
+                strip_shows_disk: false,
+                mode_estimated: false,
+                hover_kind: 0,
+            },
+        );
+        assert!(
+            !probing.load(Ordering::Acquire),
+            "ActiveTab::Live passive port scan MUST keep probing_allowed == false"
+        );
+        assert!(
+            sampler.ports_were_wanted,
+            "Tick-0 passive port refresh must engage when expanded with ports_wanted == true"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok((_, peer)) => panic!("unexpected probe connection from {peer} on Live tab :{port}"),
+            Err(e) => panic!("unexpected accept error on :{port}: {e}"),
+        }
     }
 
     #[test]
@@ -4694,6 +4740,7 @@ mod tests {
             true,
             PortScanOpts {
                 ports_wanted: true,
+                probing_wanted: true,
                 auto_probe_web_uis: false,
                 scan_web_requested: false,
                 expanded: true,
@@ -4708,6 +4755,7 @@ mod tests {
             true,
             PortScanOpts {
                 ports_wanted: true,
+                probing_wanted: true,
                 auto_probe_web_uis: true,
                 scan_web_requested: false,
                 expanded: true,
