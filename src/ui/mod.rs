@@ -45,7 +45,6 @@ pub(crate) fn draw_meter_bar(
 
 /// Sleek 3 px rounded progress bar over a soft 10% alpha pill track,
 /// matching the native Direct2D hover-card row pattern (`hover_render.rs`).
-#[allow(dead_code)] // Wave 2 UI primitive (covered by unit tests below).
 pub(crate) fn draw_hover_row_bar(
     painter: &egui::Painter,
     rect: Rect,
@@ -81,7 +80,6 @@ pub(crate) fn draw_hover_row_bar(
 
 /// Flat borderless ghost button in the hover-card footer style:
 /// transparent at rest, `pal.hover` with `RADIUS_CONTROL` on hover (red-tinted when `danger_hover`).
-#[allow(dead_code)] // Wave 2 UI primitive (covered by unit tests below).
 pub(crate) fn flat_action_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -132,7 +130,6 @@ pub(crate) fn flat_action_button(
 
 /// Borderless round pill chip (`RADIUS_PILL`) for filter and segment controls:
 /// `pal.input_ground` when inactive, soft accent tint when active.
-#[allow(dead_code)] // Wave 2 UI primitive (covered by unit tests below).
 pub(crate) fn pill_chip(
     ui: &mut egui::Ui,
     label: &str,

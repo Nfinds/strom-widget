@@ -5,8 +5,8 @@
 Strom-Widget is written in Rust (edition 2021) with [egui](https://github.com/emilk/egui) /
 `eframe` (`default-features = false`, `glow` + `accesskit`). **Zero fonts are bundled**:
 `epaint_default_fonts` is excluded at build time, and the interface loads Windows system fonts
-(`SegUIVar.ttf` / `segoeui.ttf`, `CascadiaMono.ttf` / `consola.ttf`, `seguisym.ttf`) directly from
-`%WINDIR%\Fonts`.
+(`segoeui.ttf` / `seguisb.ttf` with `SegUIVar.ttf` / `segoeuib.ttf` fallback, `CascadiaMono.ttf` /
+`consola.ttf`, `seguisym.ttf`) directly from `%WINDIR%\Fonts`.
 
 ## Build it yourself
 
@@ -32,7 +32,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo deny --locked check licenses
 ```
 
-- **Unit tests (`cargo test --locked`):** 186 deterministic unit tests (plus 1 `#[ignore]` live HKCU round-trip) covering atomic `.bak`
+- **Unit tests (`cargo test --locked`):** 192 deterministic unit tests (plus 1 `#[ignore]` live HKCU round-trip) covering atomic `.bak`
   storage, all 7 PSU 80 PLUS efficiency curves, GPU `Nvml`/`PdhEstimated`/`IdleOnly` paths,
   battery discharge mode, DPMS scaling, legacy `settings.json` backwards compatibility (including
   `"brand"`/`"brand_light"`/`"graphite"` migration), the 7 Nativ+ skins (`THEMES`), WCAG 2.1 AA

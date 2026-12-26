@@ -21,7 +21,6 @@ pub const BRAND_INK: Color32 = Color32::from_rgb(0xF3, 0xF5, 0xF8);
 pub const RADIUS_WINDOW: f32 = 12.0;
 pub const RADIUS_CARD: f32 = 10.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
-#[allow(dead_code)] // Consumed by `ui::pill_chip` in Wave 2 tabs.
 pub const RADIUS_PILL: f32 = 999.0;
 
 /// Disciplined 6-step typographic scale (limits egui font-atlas glyph rasterization & RAM).
@@ -244,7 +243,6 @@ pub struct ThemePalette {
     pub danger_ink: Color32,
     pub ok: Color32,
     pub cat_cpu: Color32,
-    #[allow(dead_code)] // Consumed by Wave 2 System/Live RAM bars.
     pub cat_ram: Color32,
     pub cat_gpu: Color32,
     pub cat_rest: Color32,
