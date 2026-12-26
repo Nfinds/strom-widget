@@ -14,8 +14,15 @@ pub const EMERALD: Color32 = Color32::from_rgb(0x10, 0x93, 0x6B);
 pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(0x2B, 0xD2, 0x9A);
 /// Deep brand emerald verified >= 4.69:1 across all light surfaces (incl. hover) and 5.93:1 with white ink.
 pub const EMERALD_LIGHT_ACCENT: Color32 = Color32::from_rgb(0x09, 0x72, 0x52);
-/// Primary ink on dark obsidian surfaces.
-pub const BRAND_INK: Color32 = Color32::from_rgb(0xF1, 0xF4, 0xF9);
+/// Primary ink on dark obsidian surfaces (aligned with Win11 Direct2D `HoverCardColors`).
+pub const BRAND_INK: Color32 = Color32::from_rgb(0xF3, 0xF5, 0xF8);
+
+/// Shared Nativ+ Win11 Direct2D corner radius constants.
+pub const RADIUS_WINDOW: f32 = 12.0;
+pub const RADIUS_CARD: f32 = 10.0;
+pub const RADIUS_CONTROL: f32 = 8.0;
+#[allow(dead_code)] // Consumed by `ui::pill_chip` in Wave 2 tabs.
+pub const RADIUS_PILL: f32 = 999.0;
 
 /// Disciplined 6-step typographic scale (limits egui font-atlas glyph rasterization & RAM).
 pub const TYPE_XS: f32 = 10.0;
@@ -23,7 +30,22 @@ pub const TYPE_SM: f32 = 11.0;
 pub const TYPE_MD: f32 = 12.0;
 pub const TYPE_LG: f32 = 15.0;
 pub const TYPE_XL: f32 = 20.0;
-pub const TYPE_2XL: f32 = 30.0;
+pub const TYPE_2XL: f32 = 28.0;
+
+/// Primary UI font (`Segoe UI` with tabular figures, falling back to `SegUIVar`/`Arial`).
+pub fn font_ui(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+/// SemiBold UI font (`Segoe UI SemiBold`, falling back to `Segoe UI Bold`/`Segoe UI`).
+pub fn font_semi(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("semibold".into()))
+}
+
+/// Monospace font (`Cascadia Mono`, falling back to `Consolas`) reserved for ports/PIDs/IPs/keycaps.
+pub fn font_mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
 
 static BRAND: AtomicBool = AtomicBool::new(true);
 
@@ -222,6 +244,8 @@ pub struct ThemePalette {
     pub danger_ink: Color32,
     pub ok: Color32,
     pub cat_cpu: Color32,
+    #[allow(dead_code)] // Consumed by Wave 2 System/Live RAM bars.
+    pub cat_ram: Color32,
     pub cat_gpu: Color32,
     pub cat_rest: Color32,
     pub cat_mon: Color32,
@@ -232,73 +256,75 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Deep cool Obsidian palette shared by dark Nativ+ skins (`instrument`, `rail`, `cockpit`) and `label`.
+    /// Win11 Direct2D Slate Dark palette aligned 1:1 with `HoverCardColors` & `PillColors`.
     fn obsidian_dark() -> Self {
         Self {
             is_light: false,
-            ground: Color32::from_rgb(0x09, 0x0B, 0x10),
-            card: Color32::from_rgb(0x10, 0x13, 0x1A),
-            input_ground: Color32::from_rgb(0x17, 0x1B, 0x24),
-            hover: Color32::from_rgb(0x20, 0x26, 0x34),
-            rule: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            ground: Color32::from_rgb(0x1A, 0x1D, 0x24),
+            card: Color32::from_rgb(0x20, 0x24, 0x2C),
+            input_ground: Color32::from_rgb(0x25, 0x2A, 0x34),
+            hover: Color32::from_rgb(0x2B, 0x30, 0x3B),
+            rule: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
             rule_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-            frame: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-            top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            frame: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+            top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 8),
             ink: BRAND_INK,
-            ink_muted: Color32::from_rgb(0x9A, 0xA3, 0xB2),
-            ink_faint: Color32::from_rgb(0x84, 0x8E, 0x9F),
+            ink_muted: Color32::from_rgb(0xA6, 0xAF, 0xBD),
+            ink_faint: Color32::from_rgb(0x90, 0x99, 0xA8),
             action: EMERALD_BRIGHT,
             action_ink: Color32::from_rgb(0x04, 0x15, 0x0F),
             action_solid: EMERALD,
-            ok: Color32::from_rgb(0x34, 0xD3, 0x99),
+            ok: EMERALD_BRIGHT,
             warn: Color32::from_rgb(0xF5, 0xB9, 0x42),
             danger: Color32::from_rgb(0xF8, 0x71, 0x71),
             danger_solid: Color32::from_rgb(0xDC, 0x26, 0x26),
             danger_ink: Color32::WHITE,
-            cat_cpu: EMERALD_BRIGHT,
-            cat_gpu: Color32::from_rgb(0x38, 0xBD, 0xF8),
-            cat_rest: Color32::from_rgb(0x81, 0x8C, 0xF8),
+            cat_cpu: Color32::from_rgb(0x38, 0xBD, 0xF8),
+            cat_ram: Color32::from_rgb(0xA7, 0x8B, 0xFA),
+            cat_gpu: Color32::from_rgb(0xF4, 0x72, 0xB6),
+            cat_rest: Color32::from_rgb(0xA7, 0x8B, 0xFA),
             cat_mon: Color32::from_rgb(0xC0, 0x84, 0xFC),
-            cat_psu: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            cat_psu: Color32::from_rgb(0xF5, 0xB9, 0x42),
             cat_disk: Color32::from_rgb(0xFB, 0x92, 0x3C),
             net_down: EMERALD_BRIGHT,
             net_up: Color32::from_rgb(0xA5, 0xB4, 0xFC),
         }
     }
 
-    /// Polished Light palette shared by `instrument_light`, `rail_light`, and `cockpit_light`.
+    /// Win11 Direct2D Paper Light palette aligned 1:1 with `HoverCardColors` & `PillColors`.
     /// Every foreground & semantic token is WCAG 2.1 AA >= 4.5:1 across `ground`, `card`,
     /// `input_ground`, and `hover`.
     fn polished_light() -> Self {
         Self {
             is_light: true,
-            ground: Color32::from_rgb(0xF4, 0xF6, 0xF9),
+            ground: Color32::from_rgb(0xF8, 0xF9, 0xFB),
             card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            input_ground: Color32::from_rgb(0xEE, 0xF1, 0xF6),
-            hover: Color32::from_rgb(0xDF, 0xE5, 0xEF),
-            rule: Color32::from_rgba_unmultiplied(14, 17, 23, 23),
-            rule_strong: Color32::from_rgba_unmultiplied(14, 17, 23, 41),
-            frame: Color32::from_rgba_unmultiplied(14, 17, 23, 36),
-            top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-            ink: Color32::from_rgb(0x0E, 0x11, 0x17),
-            ink_muted: Color32::from_rgb(0x4B, 0x55, 0x65),
-            ink_faint: Color32::from_rgb(0x55, 0x60, 0x70),
+            input_ground: Color32::from_rgb(0xF0, 0xF2, 0xF6),
+            hover: Color32::from_rgb(0xE6, 0xE9, 0xF0),
+            rule: Color32::from_rgba_unmultiplied(20, 23, 29, 26),
+            rule_strong: Color32::from_rgba_unmultiplied(20, 23, 29, 41),
+            frame: Color32::from_rgba_unmultiplied(20, 23, 29, 36),
+            top_sheen: Color32::TRANSPARENT,
+            ink: Color32::from_rgb(0x14, 0x17, 0x1D),
+            ink_muted: Color32::from_rgb(0x4E, 0x56, 0x66),
+            ink_faint: Color32::from_rgb(0x5F, 0x67, 0x77),
             action: EMERALD_LIGHT_ACCENT,
             action_ink: Color32::WHITE,
             action_solid: EMERALD_LIGHT_ACCENT,
-            ok: Color32::from_rgb(0x0D, 0x6E, 0x4D),
-            warn: Color32::from_rgb(0x8F, 0x52, 0x00),
-            danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
-            danger_solid: Color32::from_rgb(0xC8, 0x1E, 0x1E),
+            ok: EMERALD_LIGHT_ACCENT,
+            warn: Color32::from_rgb(0x9A, 0x58, 0x00),
+            danger: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+            danger_solid: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             danger_ink: Color32::WHITE,
-            cat_cpu: EMERALD_LIGHT_ACCENT,
-            cat_gpu: Color32::from_rgb(0x03, 0x69, 0xA1),
-            cat_rest: Color32::from_rgb(0x4F, 0x46, 0xE5),
-            cat_mon: Color32::from_rgb(0x84, 0x2A, 0xD8),
-            cat_psu: Color32::from_rgb(0xA4, 0x4B, 0x07),
+            cat_cpu: Color32::from_rgb(0x03, 0x69, 0xA1),
+            cat_ram: Color32::from_rgb(0x6D, 0x28, 0xD9),
+            cat_gpu: Color32::from_rgb(0xBE, 0x18, 0x5D),
+            cat_rest: Color32::from_rgb(0x6D, 0x28, 0xD9),
+            cat_mon: Color32::from_rgb(0x7E, 0x22, 0xCE),
+            cat_psu: Color32::from_rgb(0x9A, 0x58, 0x00),
             cat_disk: Color32::from_rgb(0xB0, 0x3A, 0x0A),
             net_down: EMERALD_LIGHT_ACCENT,
-            net_up: Color32::from_rgb(0x4F, 0x46, 0xE5),
+            net_up: Color32::from_rgb(0x43, 0x38, 0xCA),
         }
     }
 
@@ -322,7 +348,7 @@ pub fn apply_visuals(ctx: &egui::Context, pal: &ThemePalette) {
     v.panel_fill = pal.ground;
     v.window_fill = pal.card;
     v.window_stroke = Stroke::new(1.0_f32, pal.frame);
-    v.window_rounding = Rounding::same(10.0);
+    v.window_rounding = Rounding::same(RADIUS_WINDOW);
     v.extreme_bg_color = pal.input_ground;
     v.faint_bg_color = pal.card;
     v.selection.bg_fill = pal
@@ -333,32 +359,32 @@ pub fn apply_visuals(ctx: &egui::Context, pal: &ThemePalette) {
 
     v.widgets.noninteractive.bg_fill = pal.card;
     v.widgets.noninteractive.weak_bg_fill = pal.card;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.rule);
+    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
 
     v.widgets.inactive.bg_fill = pal.input_ground;
     v.widgets.inactive.weak_bg_fill = pal.input_ground;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.rule);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
-    v.widgets.inactive.rounding = Rounding::same(6.0);
+    v.widgets.inactive.rounding = Rounding::same(RADIUS_CONTROL);
 
     v.widgets.hovered.bg_fill = pal.hover;
     v.widgets.hovered.weak_bg_fill = pal.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.rule_strong);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.ink);
-    v.widgets.hovered.rounding = Rounding::same(6.0);
+    v.widgets.hovered.rounding = Rounding::same(RADIUS_CONTROL);
 
     v.widgets.active.bg_fill = pal.hover;
     v.widgets.active.weak_bg_fill = pal.hover;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.action);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.ink);
-    v.widgets.active.rounding = Rounding::same(6.0);
+    v.widgets.active.rounding = Rounding::same(RADIUS_CONTROL);
 
     v.widgets.open.bg_fill = pal.card;
     v.widgets.open.weak_bg_fill = pal.card;
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.action);
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.ink);
-    v.widgets.open.rounding = Rounding::same(6.0);
+    v.widgets.open.rounding = Rounding::same(RADIUS_CONTROL);
 
     ctx.set_visuals(v);
 }
@@ -479,7 +505,7 @@ pub fn draw_class_arrow_outlined(
             badge.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            FontId::monospace(font_size),
+            font_semi(font_size),
             semantic,
         );
         let _ = (tip_width, fill, outline);
@@ -518,7 +544,7 @@ pub fn draw_class_arrow_outlined(
         text_center,
         egui::Align2::CENTER_CENTER,
         text,
-        FontId::monospace(font_size),
+        font_mono(font_size),
         txt_col,
     );
 }
@@ -539,7 +565,8 @@ pub fn draw_gradient_bar(painter: &egui::Painter, rect: Rect, top_col: Color32) 
 
 /// Draws a subtle 1 px top light sheen along the upper inner edge of an elevated card.
 pub fn draw_top_sheen(painter: &egui::Painter, rect: Rect, rounding: f32, color: Color32) {
-    if !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 4.0 {
+    if color.a() == 0 || !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 4.0
+    {
         return;
     }
     let inset = if rounding.is_finite() {
@@ -949,18 +976,24 @@ pub fn draw_net_arrow(painter: &egui::Painter, center: Pos2, down: bool, color: 
     }
 }
 
-/// Elevated Nativ+ card: cool surface fill, crisp 1px neutral hairline (`pal.rule`), and subtle 1px top light sheen.
+/// Calm Win11 Direct2D card surface: `RADIUS_CARD` corners, borderless in dark mode,
+/// and an ultra-subtle hairline (`a=16`) in light mode (no heavy box cages).
 pub fn card<R>(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
-    rounding: f32,
+    _rounding: f32,
     inner_padding: Vec2,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let r = rounding.min(11.0);
+    let r = RADIUS_CARD;
+    let stroke = if pal.is_light {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 23, 29, 16))
+    } else {
+        Stroke::NONE
+    };
     let resp = egui::Frame::none()
         .fill(pal.card)
-        .stroke(Stroke::new(1.0_f32, pal.rule))
+        .stroke(stroke)
         .rounding(Rounding::same(r))
         .inner_margin(egui::Margin::symmetric(inner_padding.x, inner_padding.y))
         .show(ui, |ui| {
@@ -1013,7 +1046,7 @@ pub fn section_title(
     )
 }
 
-/// A label / tabular-mono value / sub-line figure (used three across). Sub-line may be empty.
+/// A label / tabular SemiBold value / sub-line figure (used three across). Sub-line may be empty.
 pub fn kpi(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
@@ -1026,19 +1059,18 @@ pub fn kpi(
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.label(
             egui::RichText::new(label)
-                .font(FontId::proportional(TYPE_SM))
+                .font(font_ui(TYPE_SM))
                 .color(pal.ink_muted),
         );
         ui.label(
             egui::RichText::new(value)
-                .font(FontId::monospace(TYPE_LG))
-                .strong()
+                .font(font_semi(TYPE_LG))
                 .color(pal.ink),
         );
         if !sub.is_empty() {
             ui.label(
                 egui::RichText::new(sub)
-                    .font(FontId::proportional(TYPE_XS))
+                    .font(font_ui(TYPE_XS))
                     .color(sub_col.unwrap_or(pal.ink_faint)),
             );
         }
@@ -1222,10 +1254,12 @@ mod tests {
                     ("net_down", pal.net_down),
                     ("net_up", pal.net_up),
                     ("cat_cpu", pal.cat_cpu),
+                    ("cat_ram", pal.cat_ram),
                     ("cat_gpu", pal.cat_gpu),
                     ("cat_rest", pal.cat_rest),
                     ("cat_mon", pal.cat_mon),
                     ("cat_psu", pal.cat_psu),
+                    ("cat_disk", pal.cat_disk),
                 ];
                 for (tname, fg) in pairs {
                     let cr = contrast_ratio(fg, bg);
@@ -1252,6 +1286,8 @@ mod tests {
                 ("warn", pal.warn),
                 ("danger", pal.danger),
                 ("action", pal.action),
+                ("cat_ram", pal.cat_ram),
+                ("cat_disk", pal.cat_disk),
             ] {
                 let badge_bg = alpha_blend(col, pal.card, soft_a);
                 let cr = contrast_ratio(col, badge_bg);
@@ -1390,12 +1426,20 @@ mod tests {
     #[test]
     fn micro_icons_and_status_badges_render_cleanly_in_headless_egui() {
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("semibold".into()), prop);
+        }
+        ctx.set_fonts(fonts);
         let pal = ThemePalette::for_id("instrument");
         apply_visuals(&ctx, &pal);
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                card(ui, &pal, 11.0, Vec2::new(10.0, 8.0), |ui| {
+                card(ui, &pal, RADIUS_CARD, Vec2::new(10.0, 8.0), |ui| {
+                    kpi(ui, &pal, "Today", "1,42 €", "5,1 kWh", None);
                     let icons = [
                         StatusIcon::Check,
                         StatusIcon::Wave,
@@ -1413,16 +1457,26 @@ mod tests {
                             pal.ok.gamma_multiply(0.32),
                         );
                     }
-                    // Also exercise standalone tab/toolbar icons and outlined EU chevron polygon
+                    // Also exercise standalone tab/toolbar icons, brand badge, and outlined EU chevron polygon
                     draw_bolt_icon(ui.painter(), Pos2::new(12.0, 12.0), 12.0, pal.ink);
                     draw_calendar_icon(ui.painter(), Pos2::new(28.0, 12.0), 12.0, pal.ink);
                     draw_pulse_icon(ui.painter(), Pos2::new(44.0, 12.0), 12.0, pal.ink);
                     draw_cpu_icon(ui.painter(), Pos2::new(60.0, 12.0), 12.0, pal.ink);
                     draw_power_icon(ui.painter(), Pos2::new(76.0, 12.0), 12.0, pal.danger);
+                    set_brand(true);
+                    draw_class_arrow(
+                        ui.painter(),
+                        Rect::from_min_size(Pos2::new(90.0, 4.0), Vec2::new(40.0, 18.0)),
+                        5.0,
+                        class_bg_color("A"),
+                        "A",
+                        &pal,
+                        TYPE_XS,
+                    );
                     set_brand(false);
                     draw_class_arrow_outlined(
                         ui.painter(),
-                        Rect::from_min_size(Pos2::new(90.0, 4.0), Vec2::new(40.0, 18.0)),
+                        Rect::from_min_size(Pos2::new(90.0, 26.0), Vec2::new(40.0, 18.0)),
                         5.0,
                         class_bg_color("B"),
                         "B",
@@ -1432,10 +1486,24 @@ mod tests {
                     );
                     set_brand(true);
                 });
+                // Guard font helpers & geometry constants
+                assert_eq!(font_ui(TYPE_MD), FontId::proportional(TYPE_MD));
+                assert_eq!(font_mono(TYPE_SM), FontId::monospace(TYPE_SM));
+                assert_eq!(
+                    font_semi(TYPE_LG),
+                    FontId::new(TYPE_LG, egui::FontFamily::Name("semibold".into()))
+                );
+                assert_eq!(TYPE_2XL, 28.0);
                 // Guard edge-case inputs: zero/NaN sizes never panic
                 draw_check_icon(ui.painter(), Pos2::ZERO, 0.0, pal.ok);
                 draw_wave_icon(ui.painter(), Pos2::ZERO, f32::NAN, pal.ink_muted);
                 draw_top_sheen(ui.painter(), Rect::NOTHING, 8.0, pal.top_sheen);
+                draw_top_sheen(
+                    ui.painter(),
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0)),
+                    RADIUS_CARD,
+                    Color32::TRANSPARENT,
+                );
             });
         });
     }

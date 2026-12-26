@@ -1838,7 +1838,7 @@ impl StromWidgetApp {
         }
     }
 
-    fn configure_fonts(ctx: &egui::Context) {
+    pub(crate) fn configure_fonts(ctx: &egui::Context) {
         let mut fonts = FontDefinitions::empty();
         let windir = std::env::var_os("WINDIR").unwrap_or_else(|| OsString::from(r"C:\Windows"));
         let fonts_dir = PathBuf::from(windir).join("Fonts");
@@ -1855,10 +1855,8 @@ impl StromWidgetApp {
             false
         };
 
-        let has_prop = load_first(
-            "ui_prop",
-            &["SegUIVar.ttf", "segoeui.ttf", "seguisb.ttf", "arial.ttf"],
-        );
+        let has_prop = load_first("ui_prop", &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"]);
+        let has_semi = load_first("ui_semi", &["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf"]);
         let has_mono = load_first(
             "ui_mono",
             &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"],
@@ -1876,6 +1874,21 @@ impl StromWidgetApp {
         }
         if has_sym {
             prop.push("ui_sym".to_string());
+        }
+
+        let semi = fonts
+            .families
+            .entry(FontFamily::Name("semibold".into()))
+            .or_default();
+        if has_semi {
+            semi.push("ui_semi".to_string());
+        } else if has_prop {
+            semi.push("ui_prop".to_string());
+        } else if has_mono {
+            semi.push("ui_mono".to_string());
+        }
+        if has_sym {
+            semi.push("ui_sym".to_string());
         }
 
         let mono = fonts.families.entry(FontFamily::Monospace).or_default();
@@ -2730,7 +2743,7 @@ impl eframe::App for StromWidgetApp {
             .rounding(Rounding::same(if self.settings.placement == "taskbar" && !self.expanded {
                 8.0
             } else {
-                10.0
+                theme::RADIUS_WINDOW
             }))
             .inner_margin(Margin::same(0.0));
 
@@ -3345,6 +3358,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
         let all_tabs = [
             ActiveTab::Live,
             ActiveTab::Sessions,
@@ -3574,6 +3588,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
         for en in [false, true] {
             i18n::set_en(en);
             for sys_addon in [true, false] {
@@ -3913,6 +3928,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
         for en in [false, true] {
             i18n::set_en(en);
             for skin in ["instrument", "rail", "cockpit", "label"] {
