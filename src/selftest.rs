@@ -627,23 +627,23 @@ impl StromWidgetApp {
             ];
             for (name, is_light, modules, backdrop) in pill_specs {
                 let snap = crate::strip_layout::StripSnapshot {
-                    watts: 257.0,
+                    watts: 201.0,
                     has_real_reading: true,
-                    ct_per_h: 9.0,
-                    eu_class: crate::power::class_of(257.0),
+                    ct_per_h: 7.0,
+                    eu_class: crate::power::class_of(201.0),
                     alert: false,
                     on_battery: false,
                     battery_pct: None,
-                    cpu_pct: 29.0,
-                    ram_pct: 62.0,
-                    gpu_pct: Some(28.0),
+                    cpu_pct: 18.0,
+                    ram_pct: 46.0,
+                    gpu_pct: Some(19.0),
                     disk_bps: 12.0 * 1_048_576.0,
-                    disk_active_pct: 14.0,
-                    down_bps: 185.0 * 1024.0,
-                    up_bps: 5.2 * 1_048_576.0,
+                    disk_active_pct: 12.0,
+                    down_bps: 31.2 * 1_048_576.0,
+                    up_bps: 283.0 * 1024.0,
                     spark_samples: vec![
-                        145.0, 152.0, 160.0, 178.0, 195.0, 212.0, 240.0, 257.0, 236.0, 224.0,
-                        238.0, 252.0,
+                        148.0, 155.0, 162.0, 178.0, 210.0, 232.0, 205.0, 192.0, 188.0, 201.0,
+                        215.0, 201.0,
                     ],
                     modules,
                     light_taskbar: is_light,
@@ -664,7 +664,7 @@ impl StromWidgetApp {
                     std::process::exit(1);
                 }
             }
-            // Generate and validate all 7 native Direct2D hover popover card previews.
+            // Generate and validate native Direct2D hover popover card previews (dark & light).
             let hover_specs = [
                 ("hover-power-dark", crate::hover_layout::HoverKind::Power, false),
                 ("hover-cpu-dark", crate::hover_layout::HoverKind::Cpu, false),
@@ -672,7 +672,9 @@ impl StromWidgetApp {
                 ("hover-gpu-dark", crate::hover_layout::HoverKind::Gpu, false),
                 ("hover-disk-dark", crate::hover_layout::HoverKind::Disk, false),
                 ("hover-net-dark", crate::hover_layout::HoverKind::Net, false),
+                ("hover-power-light", crate::hover_layout::HoverKind::Power, true),
                 ("hover-cpu-light", crate::hover_layout::HoverKind::Cpu, true),
+                ("hover-gpu-light", crate::hover_layout::HoverKind::Gpu, true),
             ];
             for (name, kind, is_light) in hover_specs {
                 let hsnap = demo_hover_snapshot(kind, is_light, crate::i18n::is_en());

@@ -2,7 +2,21 @@
 
 [Back to the README](../README.md) · [How it measures](how-it-measures.md) · [Development](development.md)
 
-<p align="center"><img src="img/compact-strip.png" width="496" alt="The collapsed strip in the taskbar: watts, session cost and time, CPU, RAM, Disk and network"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="img/strip-pills-light.png">
+    <img src="img/strip-pills-dark.png" width="613" alt="The native 6-pill taskbar strip: Power, CPU, RAM, GPU, Disk, and Network">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="img/hover-power-dark.png" width="260" alt="Power hover card">
+  <img src="img/hover-cpu-dark.png" width="260" alt="CPU hover card">
+  <img src="img/hover-gpu-dark.png" width="260" alt="GPU hover card">
+  <br>
+  <img src="img/hover-disk-dark.png" width="260" alt="Disk hover card">
+  <img src="img/hover-net-dark.png" width="260" alt="Network hover card">
+</p>
 
 The collapsed strip docks into the Windows taskbar (primary or secondary screen) as a native
 Win32 Software-Direct2D / DirectWrite 6-pill strip (`0` GPU wakeups while collapsed, live Windows

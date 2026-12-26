@@ -4,40 +4,45 @@
 <meta charset="utf-8">
 <title>Strom-Widget tabs</title>
 <style>
-  /* Source of docs/img/tabs.png (1600 x 950): the Now, History and System tabs side by side.
-     Screenshot this page at that viewport size. The panels are the self-test screenshots in docs/img. */
+  /* Source of docs/img/tabs.png (1600 x 850): the Now, History and System tabs side by side. */
   * { box-sizing: border-box; margin: 0; }
-  html, body { width: 1600px; height: 870px; background: #000000; overflow: hidden; }
+  html, body {
+    width: 1600px;
+    height: 850px;
+    background: linear-gradient(160deg, #0b0e14 0%, #111621 100%);
+    overflow: hidden;
+  }
   body {
-    color: #ffffff;
+    color: #f4f7fb;
     font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
     display: grid;
     grid-template-columns: repeat(3, 440px);
     justify-content: center;
     column-gap: 64px;
-    padding: 52px 0 0;
+    padding: 46px 0 0;
   }
-  figure { display: flex; flex-direction: column; gap: 20px; }
+  figure { display: flex; flex-direction: column; gap: 18px; }
   img {
     width: 440px;
     height: 689px;
-    border-radius: 18px;
-    outline: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 16px;
+    outline: 1px solid rgba(255, 255, 255, 0.11);
     outline-offset: -1px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
   }
-  figcaption { font-size: 25px; font-weight: 600; letter-spacing: -0.015em; }
+  figcaption { font-size: 24px; font-weight: 600; letter-spacing: -0.015em; }
   figcaption span {
     display: block;
     margin-top: 4px;
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 400;
-    color: #a4a7ae;
+    color: #9aa3b2;
   }
 </style>
 </head>
 <body>
-  <figure><img src="../img/expanded-live.png" alt="Now tab"><figcaption>Now<span>Watts, cost per hour, chart &amp; breakdown</span></figcaption></figure>
-  <figure><img src="../img/history.png" alt="History tab"><figcaption>History<span>Daily cost, forecast, budget &amp; CSV/JSON</span></figcaption></figure>
-  <figure><img src="../img/system-ports.png" alt="System tab"><figcaption>System<span>CPU, RAM, OAuth-safe ports &amp; search</span></figcaption></figure>
+  <figure><img src="../img/expanded-live.png" alt="Now tab"><figcaption>Now<span>Live watts, chart, breakdown &amp; spikes</span></figcaption></figure>
+  <figure><img src="../img/history.png" alt="History tab"><figcaption>History<span>Daily cost, forecast, budget &amp; heatmap</span></figcaption></figure>
+  <figure><img src="../img/system-ports.png" alt="System tab"><figcaption>System<span>Process manager &amp; OAuth-safe ports</span></figcaption></figure>
 </body>
 </html>

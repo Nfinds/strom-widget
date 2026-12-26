@@ -63,15 +63,16 @@ cargo deny --locked check licenses
 - **Frozen deterministic demo data:** `--demo-data` disables live hardware polling completely and
   seeds a 72-minute session with a Blender spike, 28 days of history/network data, two archived
   sessions, and IPv4 + IPv6 demo ports.
-- **Shot matrix & validation:** Captures 15 PNGs covering all 3 strip variants (`compact-strip.png`,
-  `strip-rail.png`, `strip-cockpit.png`), all 4 skin families + light modes (`expanded-live.png`,
-  `brand-light-live.png`, `skin-rail.png`, `skin-cockpit.png`, `skin-cockpit-light.png`,
-  `skin-label.png`), and key tabs (`history.png`, `network.png`, `system-ports.png`,
-  `settings.png`, `summary.png`, `claude-open.png`). Verifies dynamic window resizing between
-  `Instrument` (`460×720`), `Rail` (`490×650`), `Cockpit` (`730×520`), and `Label` (`460×740`),
-  suppresses stray desktop cursor hover tooltips during capture, enforces a 60-second watchdog
-  timeout, and validates every saved PNG on disk (`> 2 KB`, valid PNG decoding, expected minimum
-  dimensions and orientation, and non-solid color content) before exiting `0`.
+- **Shot matrix & validation:** Captures 28 PNGs: 15 panel/skin shots (`expanded-live.png`,
+  `history.png`, `network.png`, `system-ports.png`, `settings.png`, `summary.png`,
+  `claude-open.png`, plus all 4 skin families and light modes), 4 native Direct2D 6-pill strip
+  previews (`strip-pills-dark.png`, `strip-pills-light.png`, `strip-pills-minimal.png`,
+  `strip-pills-sparkline.png`), and 9 native Direct2D hover card previews (dark & light). Verifies
+  dynamic window resizing between `Instrument` (`460×720`), `Rail` (`490×650`), `Cockpit`
+  (`730×520`), and `Label` (`460×740`), suppresses stray desktop cursor hover tooltips during
+  capture, enforces a 60-second watchdog timeout, and validates every saved PNG on disk (`> 2 KB`,
+  valid PNG decoding, expected minimum dimensions and orientation, and non-solid color content)
+  before exiting `0`.
 
 ## Background footprint benchmarking
 
@@ -87,9 +88,9 @@ The composite images in [`docs/img`](img) built from HTML are screenshots of the
 
 | Image | Source | Size |
 |---|---|---|
-| `hero-dark.png` | [`docs/hero/hero.html`](hero/hero.html) | 1600 × 860 |
-| `hero-light.png` | [`docs/hero/hero.html?light`](hero/hero.html) | 1600 × 860 |
-| `tabs.png` | [`docs/hero/tabs.html`](hero/tabs.html) | 1600 × 950 |
+| `hero-dark.png` | [`docs/hero/hero.html`](hero/hero.html) | 1600 × 680 |
+| `hero-light.png` | [`docs/hero/hero.html?light`](hero/hero.html) | 1600 × 680 |
+| `tabs.png` | [`docs/hero/tabs.html`](hero/tabs.html) | 1600 × 850 |
 
 The sculptural lightning-monolith icon is [`assets/icon.svg`](../assets/icon.svg); sizes of 32 px
 and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
@@ -115,7 +116,7 @@ and below in `icon.ico` use [`assets/icon-small.svg`](../assets/icon-small.svg).
 | `src/ui/spikes.rs`, `settings.rs`, `summary.rs`, `claude_bar.rs` | Spike details, Settings (7-skin selector), Good Night receipt (red shutdown danger semantics), and Claude prompt bar |
 | `src/claude.rs` | Safe local `claude.exe` resolution, 90 s timeout, cancelable background runner |
 | `src/i18n.rs`, `autostart.rs`, `format.rs` | German/English localization (incl. skin labels & subtitles), per-user HKCU autostart, and locale-aware formatting |
-| `src/selftest.rs` | Auto-isolated 15-shot multi-skin visual self-test harness, resize-settle guard, 60 s watchdog, PNG validator, and frozen demo data |
+| `src/selftest.rs` | Auto-isolated 28-shot multi-skin + Direct2D strip/hover self-test harness, 60 s watchdog, PNG validator, and frozen demo data |
 | `deny.toml`, `THIRD_PARTY_NOTICES.md` | Strict permissive SPDX license policy and compiled dependency notices |
 | `tools/` | Live CPU, memory, and thread-wakeup measurement scripts (`measure.ps1`, `threads.ps1`) |
 | `assets/`, `docs/` | App icon sources, documentation, and screenshot assets |
