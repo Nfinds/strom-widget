@@ -6,6 +6,7 @@ use crate::i18n;
 // GERMAN NUMBER & TIME FORMATTERS (Pure Unicode Escapes)
 // =============================================================================
 pub(crate) fn format_de_price(v: f64) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
     if (v - v.round()).abs() < 0.01 {
         format!("{:.0}", v)
     } else {
@@ -100,6 +101,7 @@ pub(crate) fn fmt_bytes(b: u64) -> String {
 
 /// A data volume: "18,4 GB" / "640 MB" / "3,2 MB" / "420 KB".
 pub(crate) fn fmt_volume(b: f64) -> String {
+    let b = if b.is_finite() && b >= 0.0 { b } else { 0.0 };
     let dec = crate::i18n::dec();
     if b >= 1_073_741_824.0 {
         format!("{:.1} GB", b / 1_073_741_824.0).replace('.', dec)
@@ -327,8 +329,12 @@ mod tests {
             assert_eq!(d, "0 min", "fmt_dur({bad}) = {d}");
             let r = fmt_rate(bad);
             assert_eq!(r, "0 KB/s", "fmt_rate({bad}) = {r}");
+            let vol = fmt_volume(bad);
+            assert_eq!(vol, "0 MB", "fmt_volume({bad}) = {vol}");
         }
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = format_de_price(bad);
+            assert_eq!(p, "0", "format_de_price({bad}) = {p}");
             let v = fmt_dec(bad, 1);
             assert_eq!(v, "0.0", "fmt_dec({bad}) = {v}");
             assert!(!v.contains("NaN") && !v.contains("inf"));

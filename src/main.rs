@@ -2284,6 +2284,8 @@ impl StromWidgetApp {
             guard.auto_probe_web_uis = self.settings.auto_probe_web_uis && want_probing;
             if request_web_scan {
                 guard.scan_web_requested = true;
+            } else if !want_probing {
+                guard.scan_web_requested = false;
             }
             let wake = opened_panel || opened_ports || opened_probing || request_web_scan;
             if wake {

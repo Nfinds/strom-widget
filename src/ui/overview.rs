@@ -8,10 +8,10 @@ use crate::i18n::t;
 use crate::power::ComputedReading;
 use crate::theme::{
     draw_arrow_left_icon, draw_battery_icon, draw_calendar_icon, draw_close_icon, draw_cpu_icon,
-    draw_gear_icon, draw_layout_bento_icon, draw_layout_horizon_icon, draw_pin_icon,
-    draw_pulse_icon, draw_warn_triangle_icon, draw_wave_icon, font_semi, font_ui, is_brand_theme,
-    is_wide_layout, set_brand, skin_layout, toggle_pulse_horizon, SkinLayout, ThemePalette,
-    RADIUS_CONTROL, RADIUS_PILL, TYPE_SM, TYPE_XS,
+    draw_gear_icon, draw_layout_bento_icon, draw_layout_horizon_icon, draw_moon_icon,
+    draw_pin_icon, draw_pulse_icon, draw_warn_triangle_icon, draw_wave_icon, font_semi, font_ui,
+    is_brand_theme, is_wide_layout, set_brand, skin_layout, toggle_pulse_horizon, SkinLayout,
+    ThemePalette, RADIUS_CONTROL, RADIUS_PILL, TYPE_SM, TYPE_XS,
 };
 use crate::ui::live::compute_breakdown_segment_widths;
 use crate::{ActiveTab, StromWidgetApp};
@@ -148,17 +148,14 @@ pub(crate) fn collect_top_consumers(
     }
 
     if !app.sys_view.top.is_empty() {
+        let norm_f64 = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         let mut ranked: Vec<_> = app.sys_view.top.iter().collect();
         ranked.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            norm_f64(b.cpu)
+                .total_cmp(&norm_f64(a.cpu))
                 .then_with(|| b.mem.cmp(&a.mem))
         });
-        let peak_cpu = ranked
-            .first()
-            .map(|g| if g.cpu.is_finite() { g.cpu.max(0.0) } else { 0.0 })
-            .unwrap_or(0.0);
+        let peak_cpu = ranked.first().map(|g| norm_f64(g.cpu)).unwrap_or(0.0);
         let peak_mem = ranked.iter().map(|g| g.mem).max().unwrap_or(0);
         let use_cpu = peak_cpu >= 0.5;
 
@@ -166,7 +163,7 @@ pub(crate) fn collect_top_consumers(
             .into_iter()
             .take(max_items)
             .map(|g| {
-                let cpu = if g.cpu.is_finite() { g.cpu.max(0.0) } else { 0.0 };
+                let cpu = norm_f64(g.cpu);
                 let share = if use_cpu && peak_cpu > 0.0 {
                     (cpu / peak_cpu).clamp(0.0, 1.0) as f32
                 } else if peak_mem > 0 {
@@ -200,16 +197,14 @@ pub(crate) fn collect_top_consumers(
     if app.reading.top_moment.is_empty() {
         return Vec::new();
     }
+    let norm_f32 = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let mut ranked: Vec<_> = app.reading.top_moment.iter().collect();
     ranked.sort_by(|a, b| {
-        b.c.partial_cmp(&a.c)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        norm_f32(b.c)
+            .total_cmp(&norm_f32(a.c))
             .then_with(|| b.m.cmp(&a.m))
     });
-    let peak_cpu = ranked
-        .first()
-        .map(|m| if m.c.is_finite() { m.c.max(0.0) } else { 0.0 })
-        .unwrap_or(0.0);
+    let peak_cpu = ranked.first().map(|m| norm_f32(m.c)).unwrap_or(0.0);
     let peak_mem = ranked.iter().map(|m| m.m).max().unwrap_or(0);
     let use_cpu = peak_cpu >= 0.5;
 
@@ -217,7 +212,7 @@ pub(crate) fn collect_top_consumers(
         .into_iter()
         .take(max_items)
         .map(|m| {
-            let cpu = if m.c.is_finite() { m.c.max(0.0) } else { 0.0 };
+            let cpu = norm_f32(m.c);
             let share = if use_cpu && peak_cpu > 0.0 {
                 (cpu / peak_cpu).clamp(0.0, 1.0)
             } else if peak_mem > 0 {
@@ -381,7 +376,7 @@ pub(crate) fn render_compact_sparkline_15m(
 
     // Quiet avg label top-right
     painter.text(
-        Pos2::new(plot.right(), (avg_y - 2.0).max(rect.top() + 8.0)),
+        Pos2::new(plot.right(), (avg_y - 2.0).max(rect.top() + 14.0)),
         Align2::RIGHT_BOTTOM,
         format!("\u{00d8} {:.0} W", avg_w),
         font_ui(TYPE_XS),
@@ -808,13 +803,18 @@ pub(crate) fn render_drilldown_topbar(
     }
     tabs.push((ActiveTab::Summary, t("Beleg", "Receipt"), None, 3));
 
-    let max_center_w = (sw_rect.left() - 8.0 - left_end).max(80.0);
+    let max_center_w = (sw_rect.left() - 8.0 - left_end).max(0.0);
     let gear_w = 24.0_f32;
     let gap = 4.0_f32;
-    let mut total_w = gear_w;
+    let show_gear = max_center_w >= gear_w;
+    let gear_reserve = if show_gear { gear_w + gap } else { 0.0 };
+    let avail_tabs_w = (max_center_w - gear_reserve).max(0.0);
+
+    let mut tabs_w = 0.0_f32;
+    let tab_count = tabs.len();
     let mut measured: Vec<(ActiveTab, &'static str, Option<String>, u8, f32)> =
-        Vec::with_capacity(tabs.len());
-    for (tab, label, badge, icon_id) in tabs {
+        Vec::with_capacity(tab_count);
+    for (i, (tab, label, badge, icon_id)) in tabs.into_iter().enumerate() {
         let g = ui
             .painter()
             .layout_no_wrap(label.to_string(), font_semi(TYPE_XS), pal.ink);
@@ -829,121 +829,138 @@ pub(crate) fn render_drilldown_topbar(
             })
             .unwrap_or(0.0);
         let tw = (if wide { 14.0 } else { 0.0 }) + g.size().x + bw + 14.0;
-        total_w += tw + gap;
+        tabs_w += tw + if i + 1 < tab_count { gap } else { 0.0 };
         measured.push((tab, label, badge, icon_id, tw));
     }
-    let scale = if total_w > max_center_w {
-        (max_center_w / total_w).clamp(0.55, 1.0)
+    let scale = if avail_tabs_w <= 0.0 || tabs_w <= 0.0 {
+        0.0
+    } else if tabs_w > avail_tabs_w {
+        (avail_tabs_w / tabs_w).min(1.0)
     } else {
         1.0
     };
-    let draw_total = total_w * scale;
+    let draw_tabs_w = tabs_w * scale;
+    let draw_total = draw_tabs_w + if show_gear { gear_reserve } else { 0.0 };
     let mut tx = left_end + ((max_center_w - draw_total) * 0.5).max(0.0);
+    let right_limit = (sw_rect.left() - 8.0 - gear_reserve).max(left_end);
 
-    for (tab, label, badge, icon_id, raw_w) in measured {
-        let tw = raw_w * scale;
-        let t_rect = Rect::from_min_size(Pos2::new(tx, cy - 12.0), Vec2::new(tw, 24.0));
-        let active = app.active_tab == tab;
-        let resp = ui
-            .interact(t_rect, egui::Id::new(("dd_tab", icon_id)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let fg = if active {
-            pal.action
-        } else if resp.hovered() {
-            pal.ink
-        } else {
-            pal.ink_muted
-        };
-        if active {
-            ui.painter().rect_filled(
-                t_rect,
-                Rounding::same(RADIUS_PILL),
+    if scale > 0.0 {
+        for (i, (tab, label, badge, icon_id, raw_w)) in measured.into_iter().enumerate() {
+            let tw = (raw_w * scale).min((right_limit - tx).max(0.0));
+            if tw <= 2.0 {
+                break;
+            }
+            let t_rect = Rect::from_min_size(Pos2::new(tx, cy - 12.0), Vec2::new(tw, 24.0));
+            let active = app.active_tab == tab;
+            let resp = ui
+                .interact(t_rect, egui::Id::new(("dd_tab", icon_id)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let fg = if active {
                 pal.action
-                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-            );
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(t_rect, Rounding::same(RADIUS_PILL), pal.hover);
-        }
-
-        let mut cx_off = t_rect.left() + 7.0 * scale;
-        if wide {
-            let ic = Pos2::new(cx_off + 5.0, cy);
-            match icon_id {
-                0 => draw_calendar_icon(ui.painter(), ic, 10.5, fg),
-                1 => draw_pulse_icon(ui.painter(), ic, 10.5, fg),
-                2 => draw_cpu_icon(ui.painter(), ic, 10.5, fg),
-                _ => draw_warn_triangle_icon(ui.painter(), ic, 10.0, fg),
-            }
-            cx_off += 14.0;
-        }
-        let g = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), font_semi(TYPE_XS), fg);
-        let text_clip = Rect::from_min_max(
-            Pos2::new(cx_off, t_rect.top()),
-            Pos2::new((t_rect.right() - 4.0).max(cx_off + 8.0), t_rect.bottom()),
-        );
-        let gw = g.size().x;
-        ui.painter().with_clip_rect(text_clip).galley(
-            Pos2::new(cx_off, cy - g.size().y * 0.5),
-            g,
-            fg,
-        );
-        if let Some(b_txt) = badge {
-            let bx = cx_off + gw + 4.0;
-            if bx + 12.0 <= t_rect.right() - 2.0 {
-                let bg = ui
-                    .painter()
-                    .layout_no_wrap(b_txt, font_semi(TYPE_XS), fg);
-                let br = Rect::from_center_size(
-                    Pos2::new(bx + bg.size().x * 0.5 + 3.0, cy),
-                    Vec2::new(bg.size().x + 6.0, 14.0),
-                );
-                ui.painter().rect_filled(
-                    br,
-                    Rounding::same(RADIUS_PILL),
-                    pal.input_ground,
-                );
+            } else if resp.hovered() {
+                pal.ink
+            } else {
+                pal.ink_muted
+            };
+            let bg_col = if active {
+                let c = pal
+                    .action
+                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 });
                 ui.painter()
-                    .galley(br.center() - bg.size() * 0.5, bg, fg);
+                    .rect_filled(t_rect, Rounding::same(RADIUS_PILL), c);
+                c
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(t_rect, Rounding::same(RADIUS_PILL), pal.hover);
+                pal.hover
+            } else {
+                pal.ground
+            };
+
+            let mut cx_off = t_rect.left() + 7.0 * scale;
+            if wide && tw >= 22.0 {
+                let ic = Pos2::new(cx_off + 5.0, cy);
+                match icon_id {
+                    0 => draw_calendar_icon(ui.painter(), ic, 10.5, fg),
+                    1 => draw_pulse_icon(ui.painter(), ic, 10.5, fg),
+                    2 => draw_cpu_icon(ui.painter(), ic, 10.5, fg),
+                    _ => draw_moon_icon(ui.painter(), ic, fg, bg_col),
+                }
+                cx_off += 14.0;
             }
+            let g = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font_semi(TYPE_XS), fg);
+            let text_clip = Rect::from_min_max(
+                Pos2::new(cx_off, t_rect.top()),
+                Pos2::new((t_rect.right() - 4.0).max(cx_off), t_rect.bottom()),
+            );
+            let gw = g.size().x;
+            ui.painter().with_clip_rect(text_clip).galley(
+                Pos2::new(cx_off, cy - g.size().y * 0.5),
+                g,
+                fg,
+            );
+            if let Some(b_txt) = badge {
+                let bx = cx_off + gw + 4.0;
+                if bx + 12.0 <= t_rect.right() - 2.0 {
+                    let bg = ui
+                        .painter()
+                        .layout_no_wrap(b_txt, font_semi(TYPE_XS), fg);
+                    let br = Rect::from_center_size(
+                        Pos2::new(bx + bg.size().x * 0.5 + 3.0, cy),
+                        Vec2::new(bg.size().x + 6.0, 14.0),
+                    );
+                    ui.painter().rect_filled(
+                        br,
+                        Rounding::same(RADIUS_PILL),
+                        pal.input_ground,
+                    );
+                    ui.painter()
+                        .galley(br.center() - bg.size() * 0.5, bg, fg);
+                }
+            }
+            if resp.clicked() {
+                app.switch_tab(tab);
+            }
+            tx += tw + if i + 1 < tab_count { gap * scale } else { 0.0 };
         }
-        if resp.clicked() {
-            app.switch_tab(tab);
-        }
-        tx += tw + gap * scale;
     }
 
-    let gear_rect = Rect::from_min_size(Pos2::new(tx, cy - 12.0), Vec2::new(gear_w, 24.0));
-    let gear_on = app.active_tab == ActiveTab::Settings;
-    let gear_resp = ui
-        .interact(gear_rect, egui::Id::new("dd_tab_settings"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(t("Einstellungen", "Settings"));
-    if gear_on || gear_resp.hovered() {
-        let bg = if gear_on {
-            pal.action
-                .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 })
-        } else {
-            pal.hover
-        };
-        ui.painter()
-            .rect_filled(gear_rect, Rounding::same(RADIUS_CONTROL), bg);
-    }
-    draw_gear_icon(
-        ui.painter(),
-        gear_rect.center(),
-        if gear_on {
-            pal.action
-        } else if gear_resp.hovered() {
-            pal.ink
-        } else {
-            pal.ink_muted
-        },
-    );
-    if gear_resp.clicked() {
-        app.switch_tab(ActiveTab::Settings);
+    if show_gear {
+        let gear_x = (tx + if scale > 0.0 { gap } else { 0.0 })
+            .min(sw_rect.left() - 8.0 - gear_w)
+            .max(left_end);
+        let gear_rect = Rect::from_min_size(Pos2::new(gear_x, cy - 12.0), Vec2::new(gear_w, 24.0));
+        let gear_on = app.active_tab == ActiveTab::Settings;
+        let gear_resp = ui
+            .interact(gear_rect, egui::Id::new("dd_tab_settings"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(t("Einstellungen", "Settings"));
+        if gear_on || gear_resp.hovered() {
+            let bg = if gear_on {
+                pal.action
+                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 })
+            } else {
+                pal.hover
+            };
+            ui.painter()
+                .rect_filled(gear_rect, Rounding::same(RADIUS_CONTROL), bg);
+        }
+        draw_gear_icon(
+            ui.painter(),
+            gear_rect.center(),
+            if gear_on {
+                pal.action
+            } else if gear_resp.hovered() {
+                pal.ink
+            } else {
+                pal.ink_muted
+            },
+        );
+        if gear_resp.clicked() {
+            app.switch_tab(ActiveTab::Settings);
+        }
     }
 }
 
@@ -987,6 +1004,57 @@ mod tests {
         let fb = collect_top_consumers(&app, 4);
         assert_eq!(fb.len(), 1);
         assert_eq!(fb[0].name, "blender");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_top_consumers_sorts_total_order_with_nans_in_24_groups_without_panicking() {
+        let (mut app, dir) = crate::ui::flyout::make_test_app("overview-nan-sort");
+
+        // 1. >= 20 RamGroups mixing NaN, 30.0, 10.0, negative, and varying mem values (triggers driftsort!).
+        let cpus = [
+            f64::NAN, 30.0, 10.0, f64::NAN, 0.0, 30.0, f64::INFINITY, 10.0,
+            f64::NAN, 22.0, -5.0, 30.0, f64::NEG_INFINITY, 10.0, f64::NAN, 15.0,
+            10.0, f64::NAN, 30.0, 5.0, f64::NAN, 10.0, 28.0, 30.0,
+        ];
+        let groups: Vec<crate::sensors::RamGroup> = cpus
+            .iter()
+            .enumerate()
+            .map(|(i, &cpu)| crate::sensors::RamGroup {
+                n: format!("app-{i}"),
+                title: format!("App {i}"),
+                count: 1,
+                mem: ((i as u64 + 1) * 100) * 1_048_576,
+                cpu,
+                disk_bps: 0.0,
+                net_bps: None,
+                rep_pid: 1000 + i as u32,
+                pids: vec![1000 + i as u32],
+            })
+            .collect();
+        app.sys_view.top = std::sync::Arc::new(groups);
+        let top = collect_top_consumers(&app, 5);
+        assert_eq!(top.len(), 5);
+        // All 5 top entries must be the 30.0% CPU groups ordered by descending mem.
+        assert_eq!(top[0].name, "app-23");
+        assert!(top.iter().all(|c| c.share.is_finite() && (c.share - 1.0).abs() < 1e-4));
+
+        // 2. Fallback top_moment path with >= 20 MomentApp entries mixing NaN / finite / varying m.
+        app.sys_view.top = std::sync::Arc::new(Vec::new());
+        app.reading.top_moment = cpus
+            .iter()
+            .enumerate()
+            .map(|(i, &cpu)| crate::session::MomentApp {
+                n: format!("m-{i}"),
+                c: cpu as f32,
+                m: ((i as u32 + 1) * 50),
+            })
+            .collect();
+        let top_m = collect_top_consumers(&app, 5);
+        assert_eq!(top_m.len(), 5);
+        assert_eq!(top_m[0].name, "m-23");
+        assert!(top_m.iter().all(|c| c.share.is_finite() && (c.share - 1.0).abs() < 1e-4));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
