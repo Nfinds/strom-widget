@@ -8,14 +8,14 @@ use crate::i18n::t;
 use crate::power::class_of;
 use crate::session::{localize_reason, SessionSummary};
 use crate::theme::{
-    card, class_bg_color, draw_class_arrow, draw_power_icon, draw_warn_triangle_icon, is_brand,
-    skin_layout, SkinLayout, ThemePalette, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XS,
+    card, class_bg_color, draw_class_arrow, draw_power_icon, draw_warn_triangle_icon, font_mono,
+    font_semi, font_ui, is_brand, kpi, skin_layout, SkinLayout, ThemePalette, RADIUS_CARD,
+    RADIUS_CONTROL, RADIUS_PILL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XS,
 };
-use crate::ui::{draw_meter_bar, two_columns};
+use crate::ui::{draw_hover_row_bar, flat_action_button, two_columns};
 use crate::{ActiveTab, ChartPoint, FrozenChart, StromWidgetApp, CREATE_NO_WINDOW};
 use eframe::egui::{
-    self, Align, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
-    Vec2,
+    self, Align, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
@@ -83,11 +83,10 @@ impl StromWidgetApp {
     // =========================================================================
     pub(crate) fn render_tab_summary(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         if self.active_summary.is_none() {
-            card(ui, pal, 10.0, Vec2::new(12.0, 12.0), |ui| {
+            card(ui, pal, RADIUS_CARD, Vec2::new(12.0, 12.0), |ui| {
                 ui.label(
                     RichText::new(t("Session zu kurz", "Session too short"))
-                        .font(FontId::proportional(TYPE_LG))
-                        .strong()
+                        .font(font_semi(TYPE_LG))
                         .color(pal.ink),
                 );
                 ui.add_space(4.0);
@@ -96,13 +95,11 @@ impl StromWidgetApp {
                         "Unter 5 Sekunden, daher keine Zusammenfassung gespeichert. Eine neue Session l\u{00e4}uft bereits.",
                         "Under 5 seconds, so no summary was saved. A new session is already running.",
                     ))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
                 );
                 ui.add_space(8.0);
-                if ui
-                    .button(t("Weiter zu Live", "Continue to Live"))
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                if flat_action_button(ui, t("Weiter zu Live", "Continue to Live"), pal, false)
                     .clicked()
                 {
                     self.switch_tab(ActiveTab::Live);
@@ -111,14 +108,16 @@ impl StromWidgetApp {
             return;
         }
 
-        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
+        let layout = skin_layout(&self.settings.theme);
+        let wide = layout == SkinLayout::Cockpit;
+        let rail = layout == SkinLayout::Rail;
         let has_chart = self.frozen_chart.is_some();
         let mut action = SummaryAction::None;
 
         if wide && has_chart {
             // Cockpit 2-column Summary: Left = Frozen Chart, Right = Totals + CPU bars + Red Shutdown section
             two_columns(ui, 0.46, 12.0, |left, right| {
-                card(left, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+                card(left, pal, RADIUS_CARD, Vec2::new(12.0, 10.0), |ui| {
                     self.render_chart_with_options(ui, pal, 152.0, None, false);
                 });
                 if let Some(ref sum) = self.active_summary {
@@ -129,6 +128,7 @@ impl StromWidgetApp {
                     action = render_summary_receipt_card(
                         right,
                         pal,
+                        false,
                         sum,
                         &self.summary_title,
                         self.summary_fresh,
@@ -141,15 +141,27 @@ impl StromWidgetApp {
         } else {
             // Vertical layout (Instrument, Rail, Label) or Cockpit without frozen chart
             if has_chart {
-                card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+                if rail {
                     self.render_chart_with_options(ui, pal, 106.0, None, false);
-                });
+                    ui.add_space(10.0);
+                    let (hr, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [hr.left_center(), hr.right_center()],
+                        Stroke::new(1.0_f32, pal.rule),
+                    );
+                } else {
+                    card(ui, pal, RADIUS_CARD, Vec2::new(12.0, 10.0), |ui| {
+                        self.render_chart_with_options(ui, pal, 106.0, None, false);
+                    });
+                }
                 ui.add_space(10.0);
             }
             if let Some(ref sum) = self.active_summary {
                 action = render_summary_receipt_card(
                     ui,
                     pal,
+                    rail,
                     sum,
                     &self.summary_title,
                     self.summary_fresh,
@@ -252,6 +264,7 @@ impl StromWidgetApp {
 fn render_summary_receipt_card(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
+    rail: bool,
     sum: &SessionSummary,
     summary_title: &str,
     summary_fresh: bool,
@@ -261,7 +274,7 @@ fn render_summary_receipt_card(
 ) -> SummaryAction {
     let mut action = SummaryAction::None;
 
-    card(ui, pal, 10.0, Vec2::new(12.0, 11.0), |ui| {
+    let mut body = |ui: &mut egui::Ui| {
         let cls = class_of(sum.avg_w);
         ui.horizontal(|ui| {
             let hdr = if summary_fresh {
@@ -282,8 +295,7 @@ fn render_summary_receipt_card(
             };
             ui.label(
                 RichText::new(hdr)
-                    .font(FontId::proportional(TYPE_MD))
-                    .strong()
+                    .font(font_semi(TYPE_MD))
                     .color(pal.ink),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -295,17 +307,15 @@ fn render_summary_receipt_card(
                         _ => pal.ok,
                     };
                     let soft = if pal.is_light { 0.11 } else { 0.14 };
-                    let line = if pal.is_light { 0.30 } else { 0.34 };
                     egui::Frame::none()
                         .fill(cls_col.gamma_multiply(soft))
-                        .stroke(Stroke::new(1.0_f32, cls_col.gamma_multiply(line)))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(Margin::symmetric(7.0, 2.0))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(RADIUS_PILL))
+                        .inner_margin(Margin::symmetric(8.0, 2.5))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(cls_lbl)
-                                    .font(FontId::monospace(TYPE_XS))
-                                    .strong()
+                                    .font(font_semi(TYPE_XS))
                                     .color(cls_col),
                             );
                         });
@@ -328,14 +338,22 @@ fn render_summary_receipt_card(
         if !reason.is_empty() && !summary_fresh {
             ui.label(
                 RichText::new(reason.as_ref())
-                    .font(FontId::proportional(TYPE_XS))
+                    .font(font_ui(TYPE_XS))
                     .color(pal.ink_muted),
             );
         }
 
-        ui.add_space(9.0);
+        ui.add_space(10.0);
 
-        // 3 Metric Tiles: Session | Avg / Peak | Projection
+        // Boxless 3-column metadata trio between crisp 1 px hairlines.
+        let (top_hr, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [top_hr.left_center(), top_hr.right_center()],
+            Stroke::new(1.0_f32, pal.rule),
+        );
+        ui.add_space(8.0);
+
         let monthly_ct = (sum.cost / sum.dur_s.max(1.0)) * 3600.0 * 4.0 * 30.0;
         ui.columns(3, |cols| {
             let cells = [
@@ -356,33 +374,17 @@ fn render_summary_receipt_card(
                 ),
             ];
             for (i, (k, v, s)) in cells.into_iter().enumerate() {
-                egui::Frame::none()
-                    .fill(pal.input_ground)
-                    .stroke(Stroke::new(1.0_f32, pal.rule))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(9.0, 7.0))
-                    .show(&mut cols[i], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new(k)
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(pal.ink_muted),
-                        );
-                        ui.label(
-                            RichText::new(v)
-                                .font(FontId::monospace(TYPE_LG))
-                                .strong()
-                                .color(pal.ink),
-                        );
-                        ui.label(
-                            RichText::new(s)
-                                .font(FontId::monospace(TYPE_XS))
-                                .color(pal.ink_faint),
-                        );
-                    });
+                kpi(&mut cols[i], pal, k, &v, &s, None);
             }
         });
+
+        ui.add_space(8.0);
+        let (bot_hr, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [bot_hr.left_center(), bot_hr.right_center()],
+            Stroke::new(1.0_f32, pal.rule),
+        );
 
         // Optional inline CPU load bars (vertical layout)
         if include_cpu_bars && !sum.top.is_empty() {
@@ -402,7 +404,7 @@ fn render_summary_receipt_card(
             egui::Frame::none()
                 .fill(warn_bg)
                 .stroke(Stroke::new(1.0_f32, warn_border))
-                .rounding(Rounding::same(8.0))
+                .rounding(Rounding::same(RADIUS_CONTROL))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -417,8 +419,7 @@ fn render_summary_receipt_card(
                                     "Achtung (Einweg-Aktion): F\u{00e4}hrt diesen Windows-PC in 60 s herunter.",
                                     "One-way action: shuts down Windows in 60 s.",
                                 ))
-                                .font(FontId::proportional(TYPE_SM))
-                                .strong()
+                                .font(font_semi(TYPE_SM))
                                 .color(pal.danger),
                             );
                             ui.label(
@@ -426,7 +427,7 @@ fn render_summary_receipt_card(
                                     "Direkter Aufruf von System32\\shutdown.exe (jederzeit abbrechbar).",
                                     "Calls System32\\shutdown.exe directly (can be cancelled anytime).",
                                 ))
-                                .font(FontId::monospace(TYPE_XS))
+                                .font(font_mono(TYPE_XS))
                                 .color(pal.danger),
                             );
                         });
@@ -436,10 +437,9 @@ fn render_summary_receipt_card(
 
         ui.add_space(10.0);
 
-        // Action Row: Coral/Red Solid Danger Shutdown button + Neutral Claude + Neutral Close
+        // Action Row: Coral/Red Solid Danger Shutdown button + Flat Hover Claude + Flat Hover Close
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
             if summary_fresh {
                 if !shutdown_scheduled {
@@ -457,7 +457,7 @@ fn render_summary_receipt_card(
                     };
                     let tg = ui.painter().layout_no_wrap(
                         btn_txt.to_string(),
-                        FontId::proportional(TYPE_SM),
+                        font_semi(TYPE_SM),
                         pal.danger_ink,
                     );
                     let btn_w = tg.size().x + 36.0;
@@ -478,7 +478,8 @@ fn render_summary_receipt_card(
                     } else {
                         Stroke::new(1.0_f32, pal.danger_solid)
                     };
-                    ui.painter().rect(draw_r, Rounding::same(8.0), fill, stroke);
+                    ui.painter()
+                        .rect(draw_r, Rounding::same(RADIUS_CONTROL), fill, stroke);
                     draw_power_icon(
                         ui.painter(),
                         Pos2::new(draw_r.left() + 14.0, draw_r.center().y),
@@ -503,13 +504,12 @@ fn render_summary_receipt_card(
                             "F\u{00e4}hrt in 60 s herunter \u{00b7} Abbrechen",
                             "Shutting down in 60 s \u{00b7} Cancel",
                         ))
-                        .font(FontId::proportional(TYPE_SM))
-                        .strong()
+                        .font(font_semi(TYPE_SM))
                         .color(pal.ink),
                     )
                     .fill(pal.hover)
                     .stroke(Stroke::new(1.0_f32, pal.danger))
-                    .rounding(Rounding::same(8.0))
+                    .rounding(Rounding::same(RADIUS_CONTROL))
                     .min_size(Vec2::new(0.0, 30.0));
                     if ui
                         .add(abort_btn)
@@ -521,20 +521,7 @@ fn render_summary_receipt_card(
                 }
             }
 
-            let claude_btn = egui::Button::new(
-                RichText::new(t("Claude-Fazit", "Claude summary"))
-                    .font(FontId::proportional(TYPE_SM))
-                    .color(pal.ink),
-            )
-            .fill(pal.input_ground)
-            .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-            .rounding(Rounding::same(8.0))
-            .min_size(Vec2::new(0.0, 30.0));
-            if ui
-                .add(claude_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
+            if flat_action_button(ui, t("Claude-Fazit", "Claude summary"), pal, false).clicked() {
                 let q = tr!(
                     "Schreib ein kurzes Fazit zu dieser abgeschlossenen Session ({}\u{2013}{}): Kosten {}, {} kWh, \u{00d8} {:.0} W, Spitze {:.0} W, {} Spikes.",
                     "Write a short summary of this completed session ({}\u{2013}{}): cost {}, {} kWh, avg {:.0} W, peak {:.0} W, {} spikes.",
@@ -549,86 +536,81 @@ fn render_summary_receipt_card(
                 action = SummaryAction::AskClaude(q);
             }
 
-            let close_btn = egui::Button::new(
-                RichText::new(if summary_fresh {
-                    t("Nur Beleg schlie\u{00df}en", "Close receipt")
-                } else {
-                    t("Schlie\u{00df}en", "Close")
-                })
-                .font(FontId::proportional(TYPE_SM))
-                .color(pal.ink_muted),
-            )
-            .fill(pal.input_ground)
-            .stroke(Stroke::new(1.0_f32, pal.rule))
-            .rounding(Rounding::same(8.0))
-            .min_size(Vec2::new(0.0, 30.0));
-            if ui
-                .add(close_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
+            let close_lbl = if summary_fresh {
+                t("Nur Beleg schlie\u{00df}en", "Close receipt")
+            } else {
+                t("Schlie\u{00df}en", "Close")
+            };
+            if flat_action_button(ui, close_lbl, pal, false).clicked() {
                 action = SummaryAction::Close;
             }
         });
-    });
+    };
+
+    if rail {
+        body(ui);
+    } else {
+        card(ui, pal, RADIUS_CARD, Vec2::new(12.0, 11.0), body);
+    }
 
     action
 }
 
 fn render_summary_cpu_card(ui: &mut egui::Ui, pal: &ThemePalette, sum: &SessionSummary) {
-    card(ui, pal, 10.0, Vec2::new(12.0, 9.0), |ui| {
+    card(ui, pal, RADIUS_CARD, Vec2::new(12.0, 10.0), |ui| {
         render_summary_cpu_bars(ui, pal, sum);
     });
 }
 
+/// Hover-Card row pattern: process name + right-aligned SemiBold share, with a sleek 3 px
+/// colored progress bar underneath (`draw_hover_row_bar`).
 fn render_summary_cpu_bars(ui: &mut egui::Ui, pal: &ThemePalette, sum: &SessionSummary) {
     ui.label(
         RichText::new(t("CPU-Last nach Programm", "CPU load by program"))
-            .font(FontId::proportional(TYPE_SM))
-            .strong()
+            .font(font_semi(TYPE_SM))
             .color(pal.ink_muted),
     );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     let tot_share: f64 = sum.top.iter().map(|p| p.share).sum::<f64>().max(1.0);
     let cat_cols = [pal.cat_cpu, pal.cat_gpu, pal.cat_rest, pal.cat_mon, pal.cat_psu];
-    let name_w = 128.0;
-    let pct_w = 42.0;
     for (idx, p) in sum.top.iter().enumerate() {
         let (row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
-        let cy = row.center().y;
-        ui.painter()
-            .with_clip_rect(Rect::from_min_size(
-                row.min,
-                Vec2::new(name_w - 8.0, row.height()),
-            ))
-            .text(
-                Pos2::new(row.left(), cy),
-                egui::Align2::LEFT_CENTER,
-                &p.n,
-                FontId::proportional(TYPE_SM),
-                pal.ink,
-            );
-        let bar_left = row.left() + name_w;
-        let bar_right = (row.right() - pct_w - 8.0).max(bar_left + 16.0);
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(bar_left, cy - 3.0),
-            Pos2::new(bar_right, cy + 3.0),
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let text_y = row.top() + 8.0;
+        let pct_g = ui.painter().layout_no_wrap(
+            format!("{:.0} %", p.share),
+            font_semi(TYPE_SM),
+            pal.ink_muted,
         );
-        draw_meter_bar(
+        let pct_w = pct_g.size().x;
+        let name_clip = Rect::from_min_max(
+            row.min,
+            Pos2::new((row.right() - pct_w - 8.0).max(row.left() + 40.0), row.top() + 17.0),
+        );
+        ui.painter().with_clip_rect(name_clip).text(
+            Pos2::new(row.left(), text_y),
+            egui::Align2::LEFT_CENTER,
+            &p.n,
+            font_semi(TYPE_SM),
+            pal.ink,
+        );
+        ui.painter().galley(
+            Pos2::new(row.right() - pct_w, text_y - pct_g.size().y * 0.5),
+            pct_g,
+            pal.ink_muted,
+        );
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(row.left(), row.bottom() - 5.0),
+            Pos2::new(row.right(), row.bottom() - 2.0),
+        );
+        draw_hover_row_bar(
             ui.painter(),
             bar_rect,
             (p.share / tot_share) as f32,
             cat_cols[idx % cat_cols.len()],
-            pal.input_ground,
+            pal,
         );
-        ui.painter().text(
-            Pos2::new(row.right(), cy),
-            egui::Align2::RIGHT_CENTER,
-            format!("{:.0} %", p.share),
-            FontId::monospace(TYPE_SM),
-            pal.ink_muted,
-        );
+        ui.add_space(4.0);
     }
 }
 

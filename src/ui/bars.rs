@@ -1,8 +1,10 @@
 //! Small chart building blocks for History and Network: decimal & binary bar charts with
 //! average line and hover tooltips, segmented switch, and the weekday x hour heatmap.
 
-use crate::theme::{faint, ThemePalette, TYPE_SM, TYPE_XS};
-use eframe::egui::{self, Color32, CursorIcon, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
+use crate::theme::{
+    faint, font_semi, font_ui, ThemePalette, RADIUS_CONTROL, RADIUS_PILL, TYPE_SM, TYPE_XS,
+};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
 /// One bar. `label` is drawn under the bar (may be empty), `tip` shows on hover.
 pub(crate) struct Bar {
@@ -130,7 +132,7 @@ fn bar_chart_with_ceiling(
             } else {
                 axis(max * f)
             },
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
     }
@@ -151,7 +153,7 @@ fn bar_chart_with_ceiling(
                 Pos2::new(x0, plot.bottom() - 2.0),
                 Pos2::new(x0 + bar_w, plot.bottom()),
             );
-            painter.rect_filled(r, Rounding::same(1.0), pal.rule);
+            painter.rect_filled(r, Rounding::same(1.5), pal.input_ground);
         } else if b.value > 0.0 {
             let r = Rect::from_min_max(
                 Pos2::new(x0, y_of(b.value).min(plot.bottom() - 1.5)),
@@ -165,8 +167,8 @@ fn bar_chart_with_ceiling(
             painter.rect_filled(
                 r,
                 Rounding {
-                    nw: 2.0,
-                    ne: 2.0,
+                    nw: 3.0,
+                    ne: 3.0,
                     sw: 0.0,
                     se: 0.0,
                 },
@@ -178,7 +180,7 @@ fn bar_chart_with_ceiling(
                 Pos2::new(x0 + bar_w * 0.5, rect.bottom() - 6.0),
                 egui::Align2::CENTER_CENTER,
                 &b.label,
-                FontId::monospace(TYPE_XS),
+                font_ui(TYPE_XS),
                 if b.current { pal.ink } else { axis_col },
             );
         }
@@ -188,7 +190,7 @@ fn bar_chart_with_ceiling(
         let y = y_of(a);
         painter.extend(Shape::dashed_line(
             &[Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0_f32, pal.ink.gamma_multiply(0.55)),
+            Stroke::new(1.0_f32, pal.ink.gamma_multiply(0.45)),
             3.0,
             3.0,
         ));
@@ -200,8 +202,8 @@ fn bar_chart_with_ceiling(
         let place_below = (hits_top || hits_mid) && room_below;
         let galley = painter.layout_no_wrap(
             tr!("\u{00d8} {}", "avg {}", axis(a)),
-            FontId::monospace(TYPE_XS),
-            pal.ink,
+            font_semi(TYPE_XS),
+            pal.ink_muted,
         );
         let gsize = galley.size();
         let top_left = if place_below {
@@ -209,16 +211,15 @@ fn bar_chart_with_ceiling(
         } else {
             Pos2::new(plot.right() - 2.0 - gsize.x, y - 4.0 - gsize.y)
         };
-        let pill = Rect::from_min_size(top_left, gsize).expand2(Vec2::new(3.0, 1.0));
-        painter.rect_filled(pill, Rounding::same(3.0), pal.card);
-        painter.galley(top_left, galley, pal.ink);
+        let pill = Rect::from_min_size(top_left, gsize).expand2(Vec2::new(4.0, 1.5));
+        painter.rect_filled(pill, Rounding::same(RADIUS_PILL), pal.card);
+        painter.galley(top_left, galley, pal.ink_muted);
     }
 
     if let Some((i, b)) = hovered.and_then(|i| bars.get(i).map(|b| (i, b))) {
         if !b.future && !b.tip.is_empty() {
-            let galley =
-                painter.layout_no_wrap(b.tip.clone(), FontId::monospace(TYPE_SM), pal.ink);
-            let size = galley.size() + Vec2::new(12.0, 6.0);
+            let galley = painter.layout_no_wrap(b.tip.clone(), font_ui(TYPE_SM), pal.ink);
+            let size = galley.size() + Vec2::new(14.0, 8.0);
             let cx = plot.left() + (i as f32 + 0.5) * slot;
             let bar_top = y_of(b.value).min(plot.bottom());
             let by = if bar_top - size.y - 6.0 >= rect.top() {
@@ -228,18 +229,24 @@ fn bar_chart_with_ceiling(
             };
             let bx = (cx - size.x * 0.5).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
             let box_rect = Rect::from_min_size(Pos2::new(bx, by), size);
+            let stroke = if pal.is_light {
+                Stroke::new(1.0_f32, pal.rule)
+            } else {
+                Stroke::NONE
+            };
             painter.rect(
                 box_rect,
-                Rounding::same(5.0),
+                Rounding::same(RADIUS_CONTROL),
                 pal.hover,
-                Stroke::new(1.0_f32, pal.rule_strong),
+                stroke,
             );
-            painter.galley(box_rect.min + Vec2::new(6.0, 3.0), galley, pal.ink);
+            painter.galley(box_rect.min + Vec2::new(7.0, 4.0), galley, pal.ink);
         }
     }
 }
 
-/// A segmented switch drawn right-aligned in `row`; returns the clicked index, if any.
+/// A borderless rounded capsule segmented switch drawn right-aligned in `row`;
+/// returns the clicked index, if any.
 pub(crate) fn segmented(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
@@ -248,46 +255,55 @@ pub(crate) fn segmented(
     items: &[&str],
     selected: usize,
 ) -> Option<usize> {
-    let galleys: Vec<_> = items
+    // Measure widths with semibold so toggling active state never shifts segment widths.
+    let widths: Vec<f32> = items
         .iter()
         .map(|l| {
-            ui.painter()
-                .layout_no_wrap(l.to_string(), FontId::proportional(TYPE_SM), Color32::PLACEHOLDER)
+            let g = ui
+                .painter()
+                .layout_no_wrap(l.to_string(), font_semi(TYPE_SM), Color32::PLACEHOLDER);
+            g.size().x + 16.0
         })
         .collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 14.0).collect();
     let h = 24.0;
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
     let outer = Rect::from_min_size(
         Pos2::new(row.right() - total, row.center().y - h * 0.5),
         Vec2::new(total, h),
     );
-    ui.painter().rect(
-        outer,
-        Rounding::same(7.0),
-        pal.input_ground,
-        Stroke::new(1.0_f32, pal.rule),
-    );
+    ui.painter()
+        .rect_filled(outer, Rounding::same(RADIUS_PILL), pal.input_ground);
     let mut x = outer.left() + 2.0;
     let mut clicked = None;
-    for (i, (g, bw)) in galleys.into_iter().zip(widths).enumerate() {
+    for (i, (label, bw)) in items.iter().zip(widths).enumerate() {
+        let active = i == selected;
         let r = Rect::from_min_size(Pos2::new(x, outer.top() + 2.0), Vec2::new(bw, h - 4.0));
         let resp = ui
             .interact(r, egui::Id::new((id, i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if i == selected {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        if active {
+            ui.painter()
+                .rect_filled(r, Rounding::same(RADIUS_PILL), pal.hover);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                r,
+                Rounding::same(RADIUS_PILL),
+                pal.hover.gamma_multiply(0.5),
+            );
         }
+        let font = if active {
+            font_semi(TYPE_SM)
+        } else {
+            font_ui(TYPE_SM)
+        };
+        let fg = if active || resp.hovered() {
+            pal.ink
+        } else {
+            pal.ink_muted
+        };
+        let g = ui.painter().layout_no_wrap((*label).to_string(), font, fg);
         let gs = g.size();
-        ui.painter().galley(
-            r.center() - gs * 0.5,
-            g,
-            if i == selected || resp.hovered() {
-                pal.ink
-            } else {
-                pal.ink_muted
-            },
-        );
+        ui.painter().galley(r.center() - gs * 0.5, g, fg);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -325,7 +341,7 @@ pub(crate) fn heatmap(
             Pos2::new(rect.left(), y + cell * 0.5),
             egui::Align2::LEFT_CENTER,
             day_names[d],
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         for (h, v) in row.iter().enumerate() {
@@ -333,14 +349,14 @@ pub(crate) fn heatmap(
             let r = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell));
             let a = (*v / max) as f32;
             let fill = if *v <= 0.5 {
-                pal.rule.gamma_multiply(0.75)
+                pal.input_ground
             } else {
                 color.gamma_multiply(0.18 + 0.82 * a)
             };
-            painter.rect_filled(r, Rounding::same(2.0), fill);
+            painter.rect_filled(r, Rounding::same(3.0), fill);
             if resp.hover_pos().is_some_and(|p| r.contains(p)) {
                 hover = Some((d, h));
-                painter.rect_stroke(r, Rounding::same(2.0), Stroke::new(1.0_f32, pal.ink));
+                painter.rect_stroke(r, Rounding::same(3.0), Stroke::new(1.0_f32, pal.ink));
             }
         }
     }
@@ -350,7 +366,7 @@ pub(crate) fn heatmap(
             Pos2::new(x, rect.bottom() - 6.0),
             egui::Align2::LEFT_CENTER,
             format!("{:02}", h),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
     }
@@ -362,8 +378,8 @@ pub(crate) fn heatmap(
             h,
             cells[d][h]
         );
-        let galley = painter.layout_no_wrap(txt, FontId::monospace(TYPE_SM), pal.ink);
-        let size = galley.size() + Vec2::new(12.0, 6.0);
+        let galley = painter.layout_no_wrap(txt, font_ui(TYPE_SM), pal.ink);
+        let size = galley.size() + Vec2::new(14.0, 8.0);
         let x = rect.left() + label_w + h as f32 * (cell + gap);
         let cell_top = rect.top() + d as f32 * (cell + gap);
         let bx = (x - size.x * 0.5).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
@@ -374,13 +390,18 @@ pub(crate) fn heatmap(
             cell_top + cell + 4.0
         };
         let box_rect = Rect::from_min_size(Pos2::new(bx, by), size);
+        let stroke = if pal.is_light {
+            Stroke::new(1.0_f32, pal.rule)
+        } else {
+            Stroke::NONE
+        };
         painter.rect(
             box_rect,
-            Rounding::same(5.0),
+            Rounding::same(RADIUS_CONTROL),
             pal.hover,
-            Stroke::new(1.0_f32, pal.rule_strong),
+            stroke,
         );
-        painter.galley(box_rect.min + Vec2::new(6.0, 3.0), galley, pal.ink);
+        painter.galley(box_rect.min + Vec2::new(7.0, 4.0), galley, pal.ink);
     }
 }
 

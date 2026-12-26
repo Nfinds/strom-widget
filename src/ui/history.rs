@@ -7,15 +7,16 @@ use crate::i18n::{self, t};
 use crate::power::class_of;
 use crate::session::{localize_reason, SessionSummary};
 use crate::theme::{
-    card, class_bg_color, draw_class_arrow, draw_status_badge, kpi, section_title, skin_layout,
-    SkinLayout, StatusIcon, ThemePalette, TYPE_MD, TYPE_SM, TYPE_XS,
+    card, class_bg_color, draw_class_arrow, draw_status_badge, font_semi, font_ui, kpi,
+    section_title, skin_layout, SkinLayout, StatusIcon, ThemePalette, RADIUS_CARD, RADIUS_CONTROL,
+    TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::bars::{bar_chart, heatmap, segmented, Bar};
-use crate::ui::two_columns;
+use crate::ui::{flat_action_button, two_columns};
 use crate::{ActiveTab, HistCacheKey, HistPeriod, StromWidgetApp};
 use chrono::{Datelike, Duration as Days, Local, NaiveDate, Timelike};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Layout, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 use std::path::PathBuf;
 
@@ -252,12 +253,40 @@ fn export_directory() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Renders a calm Direct2D card in Instrument/Cockpit/Label, or a borderless
+/// hairline-separated section in `Rail`.
+fn history_section(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    rail: bool,
+    top_rule: bool,
+    pad: Vec2,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    if rail {
+        if top_rule {
+            let (hr, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [hr.left_center(), hr.right_center()],
+                Stroke::new(1.0_f32, pal.rule),
+            );
+            ui.add_space(10.0);
+        }
+        add_contents(ui);
+    } else {
+        card(ui, pal, RADIUS_CARD, pad, add_contents);
+    }
+}
+
 impl StromWidgetApp {
     pub(crate) fn render_tab_sessions(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let now = Local::now();
         let today = now.date_naive();
         let now_h = now.hour();
-        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
+        let layout = skin_layout(&self.settings.theme);
+        let wide = layout == SkinLayout::Cockpit;
+        let rail = layout == SkinLayout::Rail;
 
         // Ensure cached PeriodView is up-to-date before rendering either layout.
         self.ensure_period_cache(today, now_h, pal);
@@ -266,21 +295,21 @@ impl StromWidgetApp {
             // Cockpit 2-column History: Left = Period summary + chart + 4-week heatmap,
             // Right = Monthly budget + Sessions list with CSV/JSON exports.
             two_columns(ui, 0.54, 12.0, |left, right| {
-                self.render_period_card(left, pal, today, now_h, 96.0);
+                self.render_period_card(left, pal, false, today, now_h, 96.0);
                 left.add_space(10.0);
-                self.render_heatmap_card(left, pal, today);
-                self.render_budget_card(right, pal, today);
+                self.render_heatmap_card(left, pal, false, today);
+                self.render_budget_card(right, pal, false, today);
                 right.add_space(10.0);
-                self.render_sessions_card(right, pal);
+                self.render_sessions_card(right, pal, false);
             });
         } else {
-            self.render_period_card(ui, pal, today, now_h, 114.0);
+            self.render_period_card(ui, pal, rail, today, now_h, 114.0);
             ui.add_space(12.0);
-            self.render_budget_card(ui, pal, today);
+            self.render_budget_card(ui, pal, rail, today);
             ui.add_space(12.0);
-            self.render_heatmap_card(ui, pal, today);
+            self.render_heatmap_card(ui, pal, rail, today);
             ui.add_space(12.0);
-            self.render_sessions_card(ui, pal);
+            self.render_sessions_card(ui, pal, rail);
         }
     }
 
@@ -313,12 +342,13 @@ impl StromWidgetApp {
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
+        rail: bool,
         today: NaiveDate,
         now_h: u32,
         bar_h: f32,
     ) {
         let mut switched_period: Option<HistPeriod> = None;
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        history_section(ui, pal, rail, false, Vec2::new(12.0, 10.0), |ui| {
             let (row, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
             let periods = [
@@ -352,7 +382,7 @@ impl StromWidgetApp {
                     Pos2::new(row.left(), row.center().y),
                     egui::Align2::LEFT_CENTER,
                     &view.label,
-                    FontId::proportional(TYPE_MD),
+                    font_semi(TYPE_MD),
                     pal.ink,
                 );
                 ui.add_space(10.0);
@@ -372,20 +402,32 @@ impl StromWidgetApp {
         }
     }
 
-    fn render_budget_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, today: NaiveDate) {
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+    fn render_budget_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        rail: bool,
+        today: NaiveDate,
+    ) {
+        history_section(ui, pal, rail, true, Vec2::new(12.0, 10.0), |ui| {
             self.render_budget(ui, pal, today);
         });
     }
 
-    fn render_heatmap_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, today: NaiveDate) {
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+    fn render_heatmap_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        rail: bool,
+        today: NaiveDate,
+    ) {
+        history_section(ui, pal, rail, true, Vec2::new(12.0, 10.0), |ui| {
             self.render_heatmap(ui, pal, today);
         });
     }
 
-    fn render_sessions_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+    fn render_sessions_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, rail: bool) {
+        history_section(ui, pal, rail, true, Vec2::new(12.0, 10.0), |ui| {
             self.render_session_list(ui, pal);
         });
     }
@@ -667,8 +709,7 @@ impl StromWidgetApp {
                     "Monthly budget \u{00b7} {}",
                     fmt_euro(budget_ct)
                 ))
-                .font(FontId::proportional(TYPE_MD))
-                .strong()
+                .font(font_semi(TYPE_MD))
                 .color(pal.ink),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -682,7 +723,7 @@ impl StromWidgetApp {
                 );
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(7.0);
 
         let col = if peak_share >= 1.0 {
             pal.danger
@@ -691,9 +732,9 @@ impl StromWidgetApp {
         } else {
             pal.action_solid
         };
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
         crate::ui::draw_meter_bar(ui.painter(), bar, share.min(1.0), col, pal.input_ground);
-        ui.add_space(4.0);
+        ui.add_space(5.0);
         let msg = if spent >= budget_ct {
             tr!(
                 "Budget um {} \u{00fc}berschritten.",
@@ -723,7 +764,7 @@ impl StromWidgetApp {
         };
         ui.label(
             RichText::new(msg)
-                .font(FontId::proportional(TYPE_SM))
+                .font(font_ui(TYPE_SM))
                 .color(pal.ink_muted),
         );
     }
@@ -795,21 +836,12 @@ impl StromWidgetApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr!("Sessions ({})", "Sessions ({})", total))
-                    .font(FontId::proportional(TYPE_MD))
+                    .font(font_semi(TYPE_MD))
                     .color(pal.ink_muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let json_btn = egui::Button::new(
-                    RichText::new(t("JSON", "JSON"))
-                        .font(FontId::monospace(TYPE_SM))
-                        .color(pal.ink),
-                )
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                .rounding(Rounding::same(5.0));
-                if ui
-                    .add(json_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if flat_action_button(ui, t("JSON", "JSON"), pal, false)
                     .on_hover_text(t(
                         "Tages- und Session-Verlauf als JSON exportieren",
                         "Export daily and session history as JSON",
@@ -836,17 +868,7 @@ impl StromWidgetApp {
                     }
                 }
 
-                let csv_btn = egui::Button::new(
-                    RichText::new(t("CSV", "CSV"))
-                        .font(FontId::monospace(TYPE_SM))
-                        .color(pal.ink),
-                )
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-                .rounding(Rounding::same(5.0));
-                if ui
-                    .add(csv_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                if flat_action_button(ui, t("CSV", "CSV"), pal, false)
                     .on_hover_text(t(
                         "Tagesverlauf als RFC-4180-CSV exportieren",
                         "Export daily history as RFC 4180 CSV",
@@ -880,7 +902,7 @@ impl StromWidgetApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(note)
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(if *is_err { pal.danger } else { pal.ok }),
                 );
                 if let Some(ref dir) = self.last_export_dir {
@@ -888,7 +910,7 @@ impl StromWidgetApp {
                         .add(
                             egui::Label::new(
                                 RichText::new(t("Ordner \u{00f6}ffnen", "Open folder"))
-                                    .font(FontId::proportional(TYPE_SM))
+                                    .font(font_ui(TYPE_SM))
                                     .underline()
                                     .color(pal.action),
                             )
@@ -909,109 +931,131 @@ impl StromWidgetApp {
                     "Noch keine abgeschlossene Session. Die erste entsteht mit \"Gute Nacht\" oder beim Herunterfahren.",
                     "No completed session yet. The first one is created with \"Good night\" or when Windows shuts down.",
                 ))
-                .font(FontId::proportional(TYPE_SM))
+                .font(font_ui(TYPE_SM))
                 .color(pal.ink_muted),
             );
             return;
         }
 
         let mut clicked_summary: Option<SessionSummary> = None;
-        for s in &self.sessions_cache {
-            egui::Frame::none()
-                .fill(pal.input_ground)
-                .stroke(Stroke::new(1.0_f32, pal.rule))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(egui::Margin::symmetric(9.0, 6.0))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let r = ui
-                        .vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let cls = class_of(s.avg_w);
-                                let (b_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(22.0, 15.0), Sense::hover());
-                                draw_class_arrow(
-                                    ui.painter(),
-                                    b_rect,
-                                    5.5,
-                                    class_bg_color(cls),
-                                    cls,
-                                    pal,
-                                    TYPE_XS,
-                                );
-                                ui.label(
-                                    RichText::new(fmt_day(s.start))
-                                        .font(FontId::proportional(TYPE_SM))
-                                        .strong()
-                                        .color(pal.ink),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}\u{2013}{} \u{00b7} {}",
-                                        fmt_clock(s.start),
-                                        fmt_clock(s.end),
-                                        fmt_dur(s.dur_s)
-                                    ))
-                                    .font(FontId::monospace(TYPE_XS))
-                                    .color(pal.ink_muted),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(fmt_euro(s.cost))
-                                            .font(FontId::monospace(TYPE_MD))
-                                            .strong()
-                                            .color(pal.ink),
-                                    );
-                                });
-                            });
-                            let reason_loc = localize_reason(&s.reason);
-                            ui.label(
-                                RichText::new(tr!(
-                                    "{} \u{00b7} \u{00d8} {:.0} W \u{00b7} {} {}",
-                                    "{} \u{00b7} avg {:.0} W \u{00b7} {} {}",
-                                    reason_loc,
-                                    s.avg_w,
-                                    s.spikes,
-                                    if s.spikes == 1 {
-                                        "Spike"
-                                    } else if i18n::is_en() {
-                                        "spikes"
-                                    } else {
-                                        "Spikes"
-                                    }
-                                ))
-                                .font(FontId::proportional(TYPE_XS))
-                                .color(pal.ink_muted),
-                            );
-                        })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if r.clicked() {
-                        clicked_summary = Some(s.clone());
-                    }
-                });
-            ui.add_space(5.0);
+        for (idx, s) in self.sessions_cache.iter().enumerate() {
+            if idx > 0 {
+                let (hr, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hr.left() + 4.0, hr.center().y),
+                        Pos2::new(hr.right() - 4.0, hr.center().y),
+                    ],
+                    Stroke::new(1.0_f32, pal.rule),
+                );
+            }
+
+            let row_w = ui.available_width();
+            let row_h = 44.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.hovered() || resp.is_pointer_button_down_on() {
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(RADIUS_CONTROL), pal.hover);
+            }
+
+            let pad_x = 6.0;
+            let top_y = rect.top() + 13.0;
+            let bot_y = rect.top() + 31.0;
+
+            let cls = class_of(s.avg_w);
+            let badge_rect =
+                Rect::from_min_size(Pos2::new(rect.left() + pad_x, top_y - 7.5), Vec2::new(22.0, 15.0));
+            draw_class_arrow(
+                ui.painter(),
+                badge_rect,
+                5.5,
+                class_bg_color(cls),
+                cls,
+                pal,
+                TYPE_XS,
+            );
+
+            let price_g = ui
+                .painter()
+                .layout_no_wrap(fmt_euro(s.cost), font_semi(TYPE_MD), pal.ink);
+            let price_w = price_g.size().x;
+            let text_left = badge_rect.right() + 8.0;
+            let top_clip = Rect::from_min_max(
+                Pos2::new(text_left, rect.top()),
+                Pos2::new((rect.right() - pad_x - price_w - 8.0).max(text_left + 40.0), rect.top() + 24.0),
+            );
+            let date_txt = fmt_day(s.start);
+            let date_g = ui
+                .painter()
+                .layout_no_wrap(date_txt, font_semi(TYPE_SM), pal.ink);
+            let date_w = date_g.size().x;
+            ui.painter().with_clip_rect(top_clip).galley(
+                Pos2::new(text_left, top_y - date_g.size().y * 0.5),
+                date_g,
+                pal.ink,
+            );
+            let span_txt = format!(
+                "{}\u{2013}{} \u{00b7} {}",
+                fmt_clock(s.start),
+                fmt_clock(s.end),
+                fmt_dur(s.dur_s)
+            );
+            let span_g = ui
+                .painter()
+                .layout_no_wrap(span_txt, font_ui(TYPE_XS), pal.ink_muted);
+            ui.painter().with_clip_rect(top_clip).galley(
+                Pos2::new(text_left + date_w + 7.0, top_y - span_g.size().y * 0.5),
+                span_g,
+                pal.ink_muted,
+            );
+            ui.painter().galley(
+                Pos2::new(rect.right() - pad_x - price_w, top_y - price_g.size().y * 0.5),
+                price_g,
+                pal.ink,
+            );
+
+            let reason_loc = localize_reason(&s.reason);
+            let meta_txt = tr!(
+                "{} \u{00b7} \u{00d8} {:.0} W \u{00b7} {} {}",
+                "{} \u{00b7} avg {:.0} W \u{00b7} {} {}",
+                reason_loc,
+                s.avg_w,
+                s.spikes,
+                if s.spikes == 1 {
+                    "Spike"
+                } else if i18n::is_en() {
+                    "spikes"
+                } else {
+                    "Spikes"
+                }
+            );
+            let meta_clip = Rect::from_min_max(
+                Pos2::new(rect.left() + pad_x, rect.top() + 22.0),
+                Pos2::new(rect.right() - pad_x, rect.bottom()),
+            );
+            ui.painter().with_clip_rect(meta_clip).text(
+                Pos2::new(rect.left() + pad_x, bot_y),
+                egui::Align2::LEFT_CENTER,
+                meta_txt,
+                font_ui(TYPE_XS),
+                pal.ink_muted,
+            );
+
+            if resp.clicked() {
+                clicked_summary = Some(s.clone());
+            }
         }
 
         if total > self.sessions_cache.len() {
-            let more = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr!(
-                            "{} weitere anzeigen",
-                            "Show {} more",
-                            (total - self.sessions_cache.len()).min(20)
-                        ))
-                        .font(FontId::proportional(TYPE_SM))
-                        .color(pal.ink),
-                    )
-                    .fill(pal.card)
-                    .stroke(Stroke::new(1.0_f32, pal.rule))
-                    .rounding(Rounding::same(6.0)),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if more.clicked() {
+            ui.add_space(6.0);
+            let more_lbl = tr!(
+                "{} weitere anzeigen",
+                "Show {} more",
+                (total - self.sessions_cache.len()).min(20)
+            );
+            if flat_action_button(ui, &more_lbl, pal, false).clicked() {
                 self.sessions_shown += 20;
                 let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
                 self.sessions_cache = mgr.list_sessions(self.sessions_shown);

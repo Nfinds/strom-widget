@@ -6,13 +6,14 @@ use crate::format::{fmt_clock, fmt_dec, fmt_money_ct};
 use crate::i18n::t;
 use crate::session::{now_ms, MomentApp, Spike};
 use crate::theme::{
-    draw_close_icon, draw_gradient_bar, faint, is_brand, load_color, ThemePalette, TYPE_MD,
-    TYPE_SM, TYPE_XS,
+    draw_gradient_bar, faint, font_mono, font_semi, font_ui, is_brand, load_color, ThemePalette,
+    RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, TYPE_MD, TYPE_SM, TYPE_XS,
 };
+use crate::ui::flat_action_button;
 use crate::{ChartPoint, PinnedChartMoment, StromWidgetApp};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding,
-    Sense, Shape, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Shape,
+    Stroke, Vec2,
 };
 
 /// Width of one bar/sample column in points.
@@ -129,9 +130,9 @@ impl StromWidgetApp {
             t("Leistungsverlauf", "Power curve").to_string()
         };
         let title_font = if mono_label {
-            FontId::monospace(TYPE_SM)
+            font_mono(TYPE_SM)
         } else {
-            FontId::proportional(TYPE_MD)
+            font_semi(TYPE_MD)
         };
         let title_col = if mono_label { pal.ink_muted } else { pal.ink };
         ui.painter().text(
@@ -145,32 +146,27 @@ impl StromWidgetApp {
         // A frozen session chart has no range to pick.
         if self.frozen_chart.is_none() {
             let seg_items: [(u64, &str); 3] = [(900, "15m"), (3600, "1h"), (0, "Session")];
-            let galleys: Vec<_> = seg_items
+            let widths: Vec<f32> = seg_items
                 .iter()
                 .map(|(_, l)| {
-                    ui.painter().layout_no_wrap(
-                        l.to_string(),
-                        FontId::monospace(TYPE_XS),
-                        Color32::PLACEHOLDER,
-                    )
+                    ui.painter()
+                        .layout_no_wrap(l.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                        + 14.0
                 })
                 .collect();
-            let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 14.0).collect();
             let seg_h = 22.0;
             let total_w: f32 = widths.iter().sum::<f32>() + 4.0;
             let seg_outer = Rect::from_min_size(
                 Pos2::new(hdr_rect.right() - total_w, cy - seg_h * 0.5),
                 Vec2::new(total_w, seg_h),
             );
-            ui.painter().rect(
-                seg_outer,
-                Rounding::same(6.0),
-                pal.ground,
-                Stroke::new(1.0_f32, pal.rule),
-            );
+            ui.painter()
+                .rect_filled(seg_outer, Rounding::same(RADIUS_PILL), pal.input_ground);
 
             let mut sx = seg_outer.left() + 2.0;
-            for (((secs, _), galley), bw) in seg_items.iter().zip(galleys).zip(widths) {
+            for ((secs, lbl), bw) in seg_items.iter().zip(widths) {
                 let active = self.chart_range_s == *secs;
                 let btn_rect = Rect::from_min_size(
                     Pos2::new(sx, cy - (seg_h - 4.0) * 0.5),
@@ -181,18 +177,27 @@ impl StromWidgetApp {
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if active {
                     ui.painter()
-                        .rect_filled(btn_rect, Rounding::same(4.5), pal.hover);
+                        .rect_filled(btn_rect, Rounding::same(RADIUS_PILL), pal.hover);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(
+                        btn_rect,
+                        Rounding::same(RADIUS_PILL),
+                        pal.hover.gamma_multiply(0.5),
+                    );
                 }
+                let font = if active {
+                    font_semi(TYPE_XS)
+                } else {
+                    font_ui(TYPE_XS)
+                };
+                let fg = if active || resp.hovered() {
+                    pal.ink
+                } else {
+                    pal.ink_muted
+                };
+                let galley = ui.painter().layout_no_wrap((*lbl).to_string(), font, fg);
                 let gs = galley.size();
-                ui.painter().galley(
-                    btn_rect.center() - gs * 0.5,
-                    galley,
-                    if active || resp.hovered() {
-                        pal.ink
-                    } else {
-                        pal.ink_muted
-                    },
-                );
+                ui.painter().galley(btn_rect.center() - gs * 0.5, galley, fg);
                 if resp.clicked() && self.chart_range_s != *secs {
                     self.chart_range_s = *secs;
                     self.pinned_chart_moment = None;
@@ -243,53 +248,38 @@ impl StromWidgetApp {
         let header_txt = format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(pm.t), pm.w, cost_h);
         let sub_parts = moment_hw_parts(pm);
 
+        let inset_stroke = if pal.is_light {
+            Stroke::new(1.0_f32, pal.rule)
+        } else {
+            Stroke::NONE
+        };
         egui::Frame::none()
             .fill(pal.input_ground)
-            .stroke(Stroke::new(1.0_f32, pal.rule_strong))
-            .rounding(Rounding::same(7.0))
-            .inner_margin(Margin::symmetric(9.0, 7.0))
+            .stroke(inset_stroke)
+            .rounding(Rounding::same(RADIUS_CARD))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
 
-                // Header: HH:MM · 248 W · 8,7 ct/h  [Ask Claude] [x]
+                // Header: HH:MM · 248 W · 8,7 ct/h  [Ask Claude] [×]
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&header_txt)
-                            .font(FontId::monospace(TYPE_SM))
-                            .strong()
+                            .font(font_semi(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (x_rect, x_resp) =
-                            ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-                        let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        draw_close_icon(
-                            ui.painter(),
-                            x_rect.center(),
-                            7.5,
-                            if x_resp.hovered() {
-                                pal.ink
-                            } else {
-                                pal.ink_muted
-                            },
-                        );
-                        if x_resp.on_hover_text(t("Schlie\u{00df}en", "Close")).clicked() {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if flat_action_button(ui, "\u{00d7}", pal, false)
+                            .on_hover_text(t("Schlie\u{00df}en", "Close"))
+                            .clicked()
+                        {
                             close_pin = true;
                         }
 
                         let ask_lbl = t("Claude fragen", "Ask Claude");
-                        let ask_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(ask_lbl)
-                                        .font(FontId::proportional(TYPE_XS))
-                                        .color(pal.action),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        if ask_resp.clicked() {
+                        if flat_action_button(ui, ask_lbl, pal, false).clicked() {
                             let q = format_pinned_moment_prompt(
                                 pm,
                                 self.frozen_chart.as_ref().map(|fz| fz.label.as_str()),
@@ -303,7 +293,7 @@ impl StromWidgetApp {
                 if let Some(ref sub) = sub_parts {
                     ui.label(
                         RichText::new(sub)
-                            .font(FontId::monospace(TYPE_XS))
+                            .font(font_ui(TYPE_XS))
                             .color(pal.ink_muted),
                     );
                 }
@@ -314,20 +304,20 @@ impl StromWidgetApp {
                             "Keine App-Daten f\u{00fc}r diesen Zeitpunkt",
                             "No app data recorded for this moment",
                         ))
-                        .font(FontId::proportional(TYPE_XS))
+                        .font(font_ui(TYPE_XS))
                         .color(pal.ink_faint),
                     );
                 } else {
                     for app in pm.top.iter().take(3) {
                         let (row, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 16.0),
+                            Vec2::new(ui.available_width(), 17.0),
                             Sense::hover(),
                         );
                         let rcy = row.center().y;
                         let metrics = fmt_moment_metrics(app);
                         let mg = ui.painter().layout_no_wrap(
                             metrics,
-                            FontId::monospace(TYPE_XS),
+                            font_ui(TYPE_XS),
                             pal.ink_muted,
                         );
                         let mw = mg.size().x;
@@ -339,7 +329,7 @@ impl StromWidgetApp {
                             Pos2::new(row.left(), rcy),
                             egui::Align2::LEFT_CENTER,
                             &app.n,
-                            FontId::proportional(TYPE_XS),
+                            font_semi(TYPE_XS),
                             pal.ink,
                         );
                         ui.painter().galley(
@@ -422,11 +412,16 @@ impl StromWidgetApp {
             };
 
         if pts.is_empty() {
+            let empty_stroke = if pal.is_light {
+                Stroke::new(1.0_f32, pal.rule)
+            } else {
+                Stroke::NONE
+            };
             painter.rect(
                 rect.shrink(1.0),
-                Rounding::same(7.0),
-                pal.input_ground.gamma_multiply(0.45),
-                Stroke::new(1.0_f32, pal.rule),
+                Rounding::same(RADIUS_CARD),
+                pal.input_ground.gamma_multiply(0.55),
+                empty_stroke,
             );
             painter.text(
                 rect.center(),
@@ -435,7 +430,7 @@ impl StromWidgetApp {
                     "Warte auf erste Messpunkte ...",
                     "Waiting for first power samples ...",
                 ),
-                FontId::proportional(TYPE_SM),
+                font_ui(TYPE_SM),
                 pal.ink_faint,
             );
             return None;
@@ -473,7 +468,7 @@ impl StromWidgetApp {
                 Pos2::new(rect.left(), y),
                 egui::Align2::LEFT_CENTER,
                 format!("{:.0}", v),
-                FontId::monospace(TYPE_XS),
+                font_ui(TYPE_XS),
                 axis_col,
             );
             v += step;
@@ -482,20 +477,20 @@ impl StromWidgetApp {
         let span = (to.saturating_sub(from)).max(1) as f64;
         let mid_t = from + (span * 0.5) as u64;
 
-        // X-axis start / mid / end timestamps in tabular monospace.
+        // X-axis start / mid / end timestamps in tabular UI font.
         let x_label_y = rect.bottom() - 5.0;
         painter.text(
             Pos2::new(plot_rect.left(), x_label_y),
             egui::Align2::LEFT_CENTER,
             fmt_clock(from),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         painter.text(
             Pos2::new(plot_rect.center().x, x_label_y),
             egui::Align2::CENTER_CENTER,
             fmt_clock(mid_t),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         painter.text(
@@ -506,7 +501,7 @@ impl StromWidgetApp {
             } else {
                 fmt_clock(to)
             },
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
 
@@ -675,7 +670,7 @@ impl StromWidgetApp {
                 Pos2::new(plot_rect.right() - 2.0, avg_y - 2.0),
                 egui::Align2::RIGHT_BOTTOM,
                 tr!("\u{00d8} {:.0} W", "avg {:.0} W", avg_w),
-                FontId::monospace(TYPE_XS),
+                font_ui(TYPE_XS),
                 pal.ink_muted,
             );
         }
@@ -744,10 +739,10 @@ impl StromWidgetApp {
                 if hovered_bucket.is_none() {
                     let pill_g = painter.layout_no_wrap(
                         format!("{:.0} W", peak_w),
-                        FontId::monospace(TYPE_XS),
+                        font_semi(TYPE_XS),
                         pal.ink,
                     );
-                    let ps = pill_g.size() + Vec2::new(8.0, 3.0);
+                    let ps = pill_g.size() + Vec2::new(12.0, 4.0);
                     let bx = (px - ps.x * 0.5)
                         .clamp(plot_rect.left(), (plot_rect.right() - ps.x).max(plot_rect.left()));
                     let by = if py - ps.y - 5.0 >= rect.top() {
@@ -758,11 +753,11 @@ impl StromWidgetApp {
                     let pill_rect = Rect::from_min_size(Pos2::new(bx, by), ps);
                     painter.rect(
                         pill_rect,
-                        Rounding::same(4.0),
-                        pal.input_ground,
-                        Stroke::new(1.0_f32, pal.rule_strong),
+                        Rounding::same(RADIUS_PILL),
+                        pal.card,
+                        Stroke::new(1.0_f32, pal.rule),
                     );
-                    painter.galley(pill_rect.min + Vec2::new(4.0, 1.5), pill_g, pal.ink);
+                    painter.galley(pill_rect.min + Vec2::new(6.0, 2.0), pill_g, pal.ink);
                 }
             }
         }
@@ -799,7 +794,7 @@ impl StromWidgetApp {
             ),
             _ => format!("{} \u{00b7} {:.0} W \u{00b7} {}", fmt_clock(bk.t), bk.w, cost_h),
         };
-        let label = painter.layout_no_wrap(tip, FontId::monospace(TYPE_SM), pal.ink);
+        let label = painter.layout_no_wrap(tip, font_semi(TYPE_SM), pal.ink);
 
         let mut app_galleys: Vec<(std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)> =
             Vec::new();
@@ -810,12 +805,12 @@ impl StromWidgetApp {
             for app in bk.top.iter().take(3) {
                 let ng = painter.layout_no_wrap(
                     app.n.clone(),
-                    FontId::proportional(TYPE_XS),
+                    font_semi(TYPE_XS),
                     pal.ink,
                 );
                 let mg = painter.layout_no_wrap(
                     fmt_moment_metrics(app),
-                    FontId::monospace(TYPE_XS),
+                    font_ui(TYPE_XS),
                     pal.ink_muted,
                 );
                 let row_w = ng.size().x + 10.0 + mg.size().x;
@@ -826,8 +821,8 @@ impl StromWidgetApp {
         }
 
         let ls = Vec2::new(
-            (max_w + 12.0).min(rect.width()),
-            (label.size().y + extra_h + 7.0).min(rect.height()),
+            (max_w + 14.0).min(rect.width()),
+            (label.size().y + extra_h + 9.0).min(rect.height()),
         );
         let bx = (x - ls.x * 0.5).clamp(rect.left(), (rect.right() - ls.x).max(rect.left()));
         let by = if y - ls.y - 8.0 >= rect.top() {
@@ -836,16 +831,21 @@ impl StromWidgetApp {
             (y + 8.0).clamp(rect.top(), (rect.bottom() - ls.y).max(rect.top()))
         };
         let box_rect = Rect::from_min_size(Pos2::new(bx, by), ls);
+        let tip_stroke = if pal.is_light {
+            Stroke::new(1.0_f32, pal.rule)
+        } else {
+            Stroke::NONE
+        };
         painter.rect(
             box_rect,
-            Rounding::same(5.0),
+            Rounding::same(RADIUS_CONTROL),
             pal.hover,
-            Stroke::new(1.0_f32, pal.rule_strong),
+            tip_stroke,
         );
         let clip_painter = painter.with_clip_rect(box_rect.shrink(2.0));
-        let mut cur_y = box_rect.top() + 3.5;
+        let mut cur_y = box_rect.top() + 4.5;
         let hdr_h = label.size().y;
-        clip_painter.galley(Pos2::new(box_rect.left() + 6.0, cur_y), label, pal.ink);
+        clip_painter.galley(Pos2::new(box_rect.left() + 7.0, cur_y), label, pal.ink);
         cur_y += hdr_h;
 
         if !app_galleys.is_empty() {

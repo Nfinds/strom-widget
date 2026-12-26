@@ -7,14 +7,14 @@ use crate::format::{fmt_clock, fmt_rate, fmt_short_date, fmt_volume};
 use crate::i18n::t;
 use crate::session::now_ms;
 use crate::theme::{
-    card, faint, kpi, section_title, skin_layout, SkinLayout, ThemePalette, TYPE_MD, TYPE_SM,
-    TYPE_XL, TYPE_XS,
+    card, faint, font_semi, font_ui, kpi, section_title, skin_layout, SkinLayout, ThemePalette,
+    RADIUS_CARD, RADIUS_CONTROL, TYPE_LG, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::ui::bars::{bar_chart_binary, nice_binary_ceiling, segmented, Bar};
 use crate::ui::two_columns;
 use crate::StromWidgetApp;
 use chrono::{Datelike, Duration as Days};
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2};
 
 /// Maximum timestamp gap (ms) before breaking the live network polyline.
 const NET_GAP_MS: u64 = 10_000;
@@ -37,9 +37,37 @@ pub(crate) fn split_net_segments(pts: &[(u64, f64, f64)]) -> Vec<&[(u64, f64, f6
     segs
 }
 
+/// Renders a calm Direct2D card in Instrument/Cockpit/Label, or a borderless
+/// hairline-separated section in `Rail`.
+fn net_section(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    rail: bool,
+    top_rule: bool,
+    pad: Vec2,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    if rail {
+        if top_rule {
+            let (hr, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [hr.left_center(), hr.right_center()],
+                Stroke::new(1.0_f32, pal.rule),
+            );
+            ui.add_space(10.0);
+        }
+        add_contents(ui);
+    } else {
+        card(ui, pal, RADIUS_CARD, pad, add_contents);
+    }
+}
+
 impl StromWidgetApp {
     pub(crate) fn render_tab_net(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let wide = skin_layout(&self.settings.theme) == SkinLayout::Cockpit;
+        let layout = skin_layout(&self.settings.theme);
+        let wide = layout == SkinLayout::Cockpit;
+        let rail = layout == SkinLayout::Rail;
 
         // Gather daily volume stats once for both vertical and 2-column Cockpit layouts.
         let today = daybook::today();
@@ -124,13 +152,13 @@ impl StromWidgetApp {
             // Right = Today/Avg/Month + daily bars + records.
             let mut next_net_month = self.net_month;
             two_columns(ui, 0.50, 12.0, |left, right| {
-                card(left, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+                card(left, pal, RADIUS_CARD, Vec2::new(12.0, 10.0), |ui| {
                         self.render_live_speeds(ui, pal);
                         ui.add_space(6.0);
                         self.draw_net_lines(ui, pal, 118.0);
                     });
                     left.add_space(10.0);
-                    card(left, pal, 10.0, Vec2::new(12.0, 9.0), |ui| {
+                    card(left, pal, RADIUS_CARD, Vec2::new(12.0, 9.0), |ui| {
                         if !self.sys_view.net_if.is_empty() {
                             ui.label(
                                 RichText::new(tr!(
@@ -138,8 +166,7 @@ impl StromWidgetApp {
                                     "Adapter: {}",
                                     self.sys_view.net_if
                                 ))
-                                .font(FontId::proportional(TYPE_SM))
-                                .strong()
+                                .font(font_semi(TYPE_SM))
                                 .color(pal.ink),
                             );
                             ui.add_space(3.0);
@@ -149,14 +176,14 @@ impl StromWidgetApp {
                                 "Ohne Admin-Rechte: Adapter-Durchsatz \u{00fc}ber native Windows-Counter (kein ETW-Kernel-Treiber n\u{00f6}tig).",
                                 "No admin rights needed: adapter throughput via native Windows counters (no ETW kernel driver).",
                             ))
-                            .font(FontId::proportional(TYPE_XS))
+                            .font(font_ui(TYPE_XS))
                             .color(pal.ink_muted),
                         );
                     });
                     left.add_space(10.0);
-                    self.render_net_records_card(left, pal, today, &cur, busiest);
+                    self.render_net_records_card(left, pal, false, today, &cur, busiest);
 
-                    card(right, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
+                    card(right, pal, RADIUS_CARD, Vec2::new(12.0, 10.0), |ui| {
                         let (row, _) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 24.0),
                             Sense::hover(),
@@ -165,7 +192,7 @@ impl StromWidgetApp {
                             Pos2::new(row.left(), row.center().y),
                             egui::Align2::LEFT_CENTER,
                             t("Datenmenge", "Data volume"),
-                            FontId::proportional(TYPE_MD),
+                            font_semi(TYPE_MD),
                             pal.ink,
                         );
                         if let Some(i) = segmented(
@@ -230,22 +257,22 @@ impl StromWidgetApp {
         }
 
         // Vertical layout (Instrument, Rail, Label)
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        net_section(ui, pal, rail, false, Vec2::new(12.0, 10.0), |ui| {
             self.render_live_speeds(ui, pal);
-            ui.add_space(5.0);
+            ui.add_space(6.0);
             self.draw_net_lines(ui, pal, 90.0);
         });
-        ui.add_space(9.0);
+        ui.add_space(10.0);
 
         // 2. Volume per day (binary base-2 axis)
-        card(ui, pal, 10.0, Vec2::new(11.0, 9.0), |ui| {
+        net_section(ui, pal, rail, true, Vec2::new(12.0, 10.0), |ui| {
             let (row, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
             ui.painter().text(
                 Pos2::new(row.left(), row.center().y),
                 egui::Align2::LEFT_CENTER,
                 t("Datenmenge", "Data volume"),
-                FontId::proportional(TYPE_MD),
+                font_semi(TYPE_MD),
                 pal.ink,
             );
             if let Some(i) = segmented(
@@ -258,7 +285,7 @@ impl StromWidgetApp {
             ) {
                 self.net_month = i == 1;
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.columns(3, |cols| {
                 kpi(
                     &mut cols[0],
@@ -304,11 +331,11 @@ impl StromWidgetApp {
                 &fmt_volume,
             );
         });
-        ui.add_space(9.0);
+        ui.add_space(10.0);
 
         // 3. Records card
-        self.render_net_records_card(ui, pal, today, &cur, busiest);
-        ui.add_space(6.0);
+        self.render_net_records_card(ui, pal, rail, today, &cur, busiest);
+        ui.add_space(8.0);
 
         // 4. Connection and honest note
         if !self.sys_view.net_if.is_empty() {
@@ -319,40 +346,41 @@ impl StromWidgetApp {
                 "Verbrauch pro Programm br\u{00e4}uchte Admin-Rechte (Ereignisprotokoll des Kernels); das Widget l\u{00e4}uft bewusst ohne.",
                 "Usage per program would need admin rights (kernel event tracing); the widget deliberately runs without.",
             ))
-            .font(FontId::proportional(TYPE_XS))
+            .font(font_ui(TYPE_XS))
             .color(faint(pal)),
         );
     }
 
     fn render_live_speeds(&self, ui: &mut egui::Ui, pal: &ThemePalette) {
         ui.columns(2, |cols| {
-            for (i, (lbl, v, col)) in [
+            for (i, (lbl, v, col, size)) in [
                 (
                     t("\u{2193} Download jetzt", "\u{2193} Download now"),
                     self.sys_view.down,
                     pal.net_down,
+                    TYPE_XL,
                 ),
                 (
                     t("\u{2191} Upload jetzt", "\u{2191} Upload now"),
                     self.sys_view.up,
                     pal.net_up,
+                    TYPE_LG,
                 ),
             ]
             .into_iter()
             .enumerate()
             {
                 let ui = &mut cols[i];
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
                     RichText::new(lbl)
-                        .font(FontId::proportional(TYPE_SM))
+                        .font(font_ui(TYPE_SM))
                         .color(col),
                 );
                 ui.label(
                     RichText::new(fmt_rate(v))
-                        .font(FontId::monospace(TYPE_XL))
-                        .strong()
-                        .color(pal.ink),
+                        .font(font_semi(size))
+                        .color(col),
                 );
             }
         });
@@ -362,11 +390,12 @@ impl StromWidgetApp {
         &self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
+        rail: bool,
         today: chrono::NaiveDate,
         cur: &DayStats,
         busiest: Option<(chrono::NaiveDate, f64)>,
     ) {
-        card(ui, pal, 10.0, Vec2::new(11.0, 8.0), |ui| {
+        net_section(ui, pal, rail, true, Vec2::new(12.0, 9.0), |ui| {
             section_title(
                 ui,
                 pal,
@@ -377,9 +406,8 @@ impl StromWidgetApp {
                     t("7 Tage", "7 days")
                 },
             );
-            let mut any = false;
+            let mut count = 0usize;
             if cur.peak_rx > 0.0 {
-                any = true;
                 let peak_date = chrono::DateTime::from_timestamp_millis(cur.peak_rx_t as i64)
                     .map(|d| d.with_timezone(&chrono::Local).date_naive())
                     .unwrap_or(today);
@@ -391,9 +419,17 @@ impl StromWidgetApp {
                     &format!("{} \u{00b7} {}", fmt_short_date(peak_date), fmt_clock(cur.peak_rx_t)),
                     &fmt_rate(cur.peak_rx),
                 );
+                count += 1;
             }
             if let Some((day, vol)) = busiest {
-                any = true;
+                if count > 0 {
+                    let (hr, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [hr.left_center(), hr.right_center()],
+                        Stroke::new(1.0_f32, pal.rule),
+                    );
+                }
                 self.record_row(
                     ui,
                     pal,
@@ -402,14 +438,15 @@ impl StromWidgetApp {
                     &fmt_short_date(day),
                     &fmt_volume(vol),
                 );
+                count += 1;
             }
-            if !any {
+            if count == 0 {
                 ui.label(
                     RichText::new(t(
                         "Noch keine Netzdaten. Sie werden ab jetzt jede Minute mitgeschrieben.",
                         "No network data yet. It is recorded every minute from now on.",
                     ))
-                    .font(FontId::proportional(TYPE_SM))
+                    .font(font_ui(TYPE_SM))
                     .color(pal.ink_muted),
                 );
             }
@@ -426,28 +463,28 @@ impl StromWidgetApp {
         value: &str,
     ) {
         let (row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
         ui.painter()
             .circle_filled(Pos2::new(row.left() + 4.0, row.center().y), 3.5, dot);
         ui.painter().text(
-            Pos2::new(row.left() + 15.0, row.center().y - 7.0),
+            Pos2::new(row.left() + 15.0, row.center().y - 7.5),
             egui::Align2::LEFT_CENTER,
             title,
-            FontId::proportional(TYPE_SM),
+            font_semi(TYPE_SM),
             pal.ink,
         );
         ui.painter().text(
             Pos2::new(row.left() + 15.0, row.center().y + 7.5),
             egui::Align2::LEFT_CENTER,
             sub,
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             pal.ink_muted,
         );
         ui.painter().text(
             Pos2::new(row.right(), row.center().y),
             egui::Align2::RIGHT_CENTER,
             value,
-            FontId::monospace(TYPE_MD),
+            font_semi(TYPE_MD),
             pal.ink,
         );
     }
@@ -491,7 +528,7 @@ impl StromWidgetApp {
                 } else {
                     fmt_rate(max * f as f64)
                 },
-                FontId::monospace(TYPE_XS),
+                font_ui(TYPE_XS),
                 axis_col,
             );
         }
@@ -500,21 +537,21 @@ impl StromWidgetApp {
             Pos2::new(plot.left(), rect.bottom() - 5.0),
             egui::Align2::LEFT_CENTER,
             fmt_clock(from),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         painter.text(
             Pos2::new(plot.center().x, rect.bottom() - 5.0),
             egui::Align2::CENTER_CENTER,
             fmt_clock(mid_t),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         painter.text(
             Pos2::new(plot.right(), rect.bottom() - 5.0),
             egui::Align2::RIGHT_CENTER,
             t("jetzt", "now"),
-            FontId::monospace(TYPE_XS),
+            font_ui(TYPE_XS),
             axis_col,
         );
         if pts.is_empty() {
@@ -611,8 +648,8 @@ impl StromWidgetApp {
             fmt_rate(rx),
             fmt_rate(tx)
         );
-        let galley = painter.layout_no_wrap(tip, FontId::monospace(TYPE_SM), pal.ink);
-        let size = galley.size() + Vec2::new(10.0, 6.0);
+        let galley = painter.layout_no_wrap(tip, font_ui(TYPE_SM), pal.ink);
+        let size = galley.size() + Vec2::new(14.0, 8.0);
         let bx = (x - size.x * 0.5).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
         let top_y = y_down.min(y_up);
         let by = if top_y - size.y - 8.0 >= rect.top() {
@@ -621,13 +658,18 @@ impl StromWidgetApp {
             (top_y + 8.0).min(plot.bottom() - size.y)
         };
         let box_rect = Rect::from_min_size(Pos2::new(bx, by), size);
+        let tip_stroke = if pal.is_light {
+            Stroke::new(1.0_f32, pal.rule)
+        } else {
+            Stroke::NONE
+        };
         painter.rect(
             box_rect,
-            Rounding::same(5.0),
+            Rounding::same(RADIUS_CONTROL),
             pal.hover,
-            Stroke::new(1.0_f32, pal.rule_strong),
+            tip_stroke,
         );
-        painter.galley(box_rect.min + Vec2::new(5.0, 3.0), galley, pal.ink);
+        painter.galley(box_rect.min + Vec2::new(7.0, 4.0), galley, pal.ink);
     }
 }
 
