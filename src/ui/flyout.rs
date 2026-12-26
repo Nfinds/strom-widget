@@ -842,11 +842,7 @@ impl StromWidgetApp {
         let cl_lbl = "Claude";
         let cg = ui.painter().layout_no_wrap(
             cl_lbl.to_string(),
-            if self.claude_bar_open {
-                font_semi(TYPE_XS)
-            } else {
-                font_ui(TYPE_XS)
-            },
+            font_semi(TYPE_XS),
             Color32::PLACEHOLDER,
         );
         let cl_w = cg.size().x + 14.0;
@@ -987,11 +983,7 @@ impl StromWidgetApp {
 
         let cl_g = ui.painter().layout_no_wrap(
             "Claude".to_string(),
-            if self.claude_bar_open {
-                font_semi(TYPE_XS)
-            } else {
-                font_ui(TYPE_XS)
-            },
+            font_semi(TYPE_XS),
             Color32::PLACEHOLDER,
         );
         let cl_w = cl_g.size().x + 14.0;
@@ -1040,7 +1032,8 @@ impl StromWidgetApp {
 
         let alert = self.high_watt_alert_active && self.settings.high_watt_alert_w > 0.0;
         let on_battery = self.reading.battery.on_battery;
-        let startup = !self.has_real_reading && self.reading.watts <= 0.0;
+        let startup = !self.has_real_reading
+            && !(self.reading.watts.is_finite() && self.reading.watts > 0.0);
 
         if (alert || on_battery || startup) && max_status_w >= 48.0 {
             let (fg, text, kind) = if alert {
@@ -1156,13 +1149,18 @@ impl StromWidgetApp {
             .interact(night_rect, egui::Id::new("horizon_hdr_night"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let n_hov = n_resp.hovered() || n_resp.is_pointer_button_down_on();
-        let n_bg = if n_hov {
+        if n_hov {
             ui.painter()
                 .rect_filled(night_rect, Rounding::same(RADIUS_CONTROL), pal.hover);
-            pal.hover
-        } else {
-            pal.ground
-        };
+        }
+        if n_resp.has_focus() {
+            ui.painter().rect_stroke(
+                night_rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
+            );
+        }
+        let n_bg = if n_hov { pal.hover } else { pal.ground };
         let n_fg = if n_hov { pal.ink } else { pal.ink_muted };
         draw_moon_icon(
             ui.painter(),
@@ -1216,6 +1214,13 @@ impl StromWidgetApp {
         } else if hov {
             ui.painter()
                 .rect_filled(rect, Rounding::same(RADIUS_CONTROL), pal.hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
+            );
         }
         let fg = if on {
             pal.action
@@ -1315,6 +1320,13 @@ impl StromWidgetApp {
                 Rounding::same(RADIUS_CONTROL),
                 pal.danger
                     .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
+            );
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
             );
         }
         draw_power_icon(

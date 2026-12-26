@@ -19,7 +19,7 @@ use crate::ui::system::{open_safe_url, UnifiedPortItem};
 use crate::ui::{draw_hover_row_bar, draw_meter_bar};
 use crate::{ActiveTab, StromWidgetApp};
 use eframe::egui::{
-    self, Align, CursorIcon, Layout, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, Layout, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
 
 /// Fixed panorama body height beneath the `38 px` Horizon topbar (`38 + 278 = 316 px`).
@@ -400,7 +400,7 @@ impl StromWidgetApp {
             } else {
                 format!("{} {:.0} W", sp.label, finite_nonneg(sp.peak))
             };
-            let sp_g = painter.layout_no_wrap(sp_lbl.clone(), font_semi(TYPE_XS), pal.warn);
+            let sp_g = painter.layout_no_wrap(sp_lbl.clone(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
             let sp_w = sp_g.size().x.min(max_right_w);
             let sp_rect = Rect::from_min_size(
                 Pos2::new(right_cursor - sp_w, hdr_rect.top()),
@@ -553,16 +553,26 @@ impl StromWidgetApp {
             } else {
                 tr!("{:.0} % im Plan", "{:.0}% on track", pct_num)
             };
-            let st_col = if over { bar_col } else { pal.ink_faint };
-            let sg = painter.layout_no_wrap(status_txt, font_ui(TYPE_XS), st_col);
-            painter.galley(Pos2::new(budget_rect.left(), bot_y), sg, st_col);
-
             let link_txt = t("Verlauf \u{2192}", "History \u{2192}");
-            let link_g = painter.layout_no_wrap(link_txt.to_string(), font_semi(TYPE_XS), pal.action);
+            let link_g =
+                painter.layout_no_wrap(link_txt.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
             let link_rect = Rect::from_min_size(
                 Pos2::new(budget_rect.right() - link_g.size().x, bot_y - 2.0),
                 Vec2::new(link_g.size().x, 16.0),
             );
+            let st_col = if over { bar_col } else { pal.ink_faint };
+            let sg = painter.layout_no_wrap(status_txt, font_ui(TYPE_XS), st_col);
+            let s_clip = Rect::from_min_max(
+                Pos2::new(budget_rect.left(), bot_y - 1.0),
+                Pos2::new(
+                    (link_rect.left() - 6.0).max(budget_rect.left() + 16.0),
+                    budget_rect.bottom(),
+                ),
+            );
+            ui.painter()
+                .with_clip_rect(s_clip.intersect(clip))
+                .galley(Pos2::new(budget_rect.left(), bot_y), sg, st_col);
+
             let link_resp = ui
                 .interact(link_rect, ui.id().with("horizon_budget_history_link"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -597,19 +607,29 @@ impl StromWidgetApp {
 
             draw_meter_bar(&painter, bar_rect, 0.0, pal.action, pal.input_ground);
 
+            let link_txt = t("Limit setzen \u{2192}", "Set limit \u{2192}");
+            let link_g =
+                painter.layout_no_wrap(link_txt.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
+            let link_rect = Rect::from_min_size(
+                Pos2::new(budget_rect.right() - link_g.size().x, bot_y - 2.0),
+                Vec2::new(link_g.size().x, 16.0),
+            );
             let sg = painter.layout_no_wrap(
                 t("Kein Monatslimit aktiv", "No monthly limit set").to_string(),
                 font_ui(TYPE_XS),
                 pal.ink_faint,
             );
-            painter.galley(Pos2::new(budget_rect.left(), bot_y), sg, pal.ink_faint);
-
-            let link_txt = t("Limit setzen \u{2192}", "Set limit \u{2192}");
-            let link_g = painter.layout_no_wrap(link_txt.to_string(), font_semi(TYPE_XS), pal.action);
-            let link_rect = Rect::from_min_size(
-                Pos2::new(budget_rect.right() - link_g.size().x, bot_y - 2.0),
-                Vec2::new(link_g.size().x, 16.0),
+            let s_clip = Rect::from_min_max(
+                Pos2::new(budget_rect.left(), bot_y - 1.0),
+                Pos2::new(
+                    (link_rect.left() - 6.0).max(budget_rect.left() + 16.0),
+                    budget_rect.bottom(),
+                ),
             );
+            ui.painter()
+                .with_clip_rect(s_clip.intersect(clip))
+                .galley(Pos2::new(budget_rect.left(), bot_y), sg, pal.ink_faint);
+
             let link_resp = ui
                 .interact(link_rect, ui.id().with("horizon_set_limit_link"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -848,7 +868,9 @@ impl StromWidgetApp {
         let mut ports: Vec<UnifiedPortItem> = self.collect_unified_ports();
         if ports.is_empty() {
             let txt = t("Keine offenen Ports \u{00b7} Pr\u{00fc}fen \u{2192}", "No open ports \u{00b7} Check \u{2192}");
-            let g = ui.painter().layout_no_wrap(txt.to_string(), font_ui(TYPE_SM), pal.ink_muted);
+            let g = ui
+                .painter()
+                .layout_no_wrap(txt.to_string(), font_ui(TYPE_SM), Color32::PLACEHOLDER);
             let hit = Rect::from_center_size(rect.center(), Vec2::new(g.size().x + 12.0, 26.0));
             let resp = ui
                 .interact(hit, ui.id().with("horizon_ports_empty"), Sense::click())
@@ -953,7 +975,7 @@ impl StromWidgetApp {
                 );
                 let g = ui
                     .painter()
-                    .layout_no_wrap(txt, font_ui(TYPE_XS), pal.ink_muted);
+                    .layout_no_wrap(txt, font_ui(TYPE_XS), Color32::PLACEHOLDER);
                 let hit = Rect::from_min_size(
                     Pos2::new(rect.left(), more_y),
                     Vec2::new(g.size().x + 6.0, 16.0),
@@ -1076,7 +1098,7 @@ impl StromWidgetApp {
 
         // Primary link: `Alle Sitzungen & CSV →`
         let all_lbl = t("Alle Sitzungen & CSV \u{2192}", "All sessions & CSV \u{2192}");
-        let ag = painter.layout_no_wrap(all_lbl.to_string(), font_semi(TYPE_XS), pal.action);
+        let ag = painter.layout_no_wrap(all_lbl.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
         let a_rect = Rect::from_min_size(
             Pos2::new(rect.left(), y),
             Vec2::new(ag.size().x.min(rect.width()), 18.0),
@@ -1105,7 +1127,7 @@ impl StromWidgetApp {
                     "Enable system add-on \u{2192}",
                 );
                 let og =
-                    painter.layout_no_wrap(opt_lbl.to_string(), font_ui(TYPE_XS), pal.ink_muted);
+                    painter.layout_no_wrap(opt_lbl.to_string(), font_ui(TYPE_XS), Color32::PLACEHOLDER);
                 let o_rect = Rect::from_min_size(
                     Pos2::new(rect.left(), y),
                     Vec2::new(og.size().x.min(rect.width()), 18.0),
@@ -1143,7 +1165,7 @@ impl StromWidgetApp {
             let (dn, du) = fmt_rate_brief(self.sys_view.down);
             let (un, uu) = fmt_rate_brief(self.sys_view.up);
             let net_txt = format!("\u{2193} {dn} {du} \u{00b7} \u{2191} {un} {uu}");
-            let ng = painter.layout_no_wrap(net_txt, font_ui(TYPE_XS), pal.ink_faint);
+            let ng = painter.layout_no_wrap(net_txt, font_ui(TYPE_XS), Color32::PLACEHOLDER);
             let n_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), rect.top()),
                 Vec2::new(ng.size().x.min(rect.width() * 0.62), rect.height()),
@@ -1168,7 +1190,7 @@ impl StromWidgetApp {
             }
 
             let oauth_txt = t("OAuth-sicher", "OAuth-safe");
-            let og = painter.layout_no_wrap(oauth_txt.to_string(), font_semi(TYPE_XS), pal.ok);
+            let og = painter.layout_no_wrap(oauth_txt.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
             let o_rect = Rect::from_min_size(
                 Pos2::new(rect.right() - og.size().x, rect.top()),
                 Vec2::new(og.size().x, rect.height()),
@@ -1200,15 +1222,21 @@ impl StromWidgetApp {
                 format_de_price(finite_nonneg(self.settings.price_ct)),
                 unit
             );
-            let tg = painter.layout_no_wrap(tariff_txt, font_ui(TYPE_XS), pal.ink_faint);
-            painter.galley(Pos2::new(rect.left(), cy - tg.size().y * 0.5), tg, pal.ink_faint);
-
             let cfg_txt = t("Einstellungen \u{2192}", "Settings \u{2192}");
-            let cg = painter.layout_no_wrap(cfg_txt.to_string(), font_semi(TYPE_XS), pal.ink_muted);
+            let cg = painter.layout_no_wrap(cfg_txt.to_string(), font_semi(TYPE_XS), Color32::PLACEHOLDER);
             let c_rect = Rect::from_min_size(
                 Pos2::new(rect.right() - cg.size().x, rect.top()),
                 Vec2::new(cg.size().x, rect.height()),
             );
+            let tg = painter.layout_no_wrap(tariff_txt, font_ui(TYPE_XS), pal.ink_faint);
+            let t_clip = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top()),
+                Pos2::new((c_rect.left() - 6.0).max(rect.left() + 16.0), rect.bottom()),
+            );
+            ui.painter()
+                .with_clip_rect(t_clip.intersect(clip))
+                .galley(Pos2::new(rect.left(), cy - tg.size().y * 0.5), tg, pal.ink_faint);
+
             let c_resp = ui
                 .interact(c_rect, ui.id().with("horizon_footer_settings"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
