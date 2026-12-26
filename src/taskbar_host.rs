@@ -63,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const STRIP_CLASS_NAME: PCWSTR = w!("StromWidgetTaskbarStrip");
@@ -93,6 +93,7 @@ const TIMER_HOVER_TRIM_MS: u32 = 10_000;
 const DRAG_THRESHOLD_PX: i32 = 5;
 
 const REATTACH_BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
+const RAPID_REATTACH_WINDOW_MS: u64 = 2_000;
 const TASKBAR_CREATED_SETTLE_MS: u64 = 350;
 
 // Context menu command IDs
@@ -378,6 +379,37 @@ fn resolve_is_light(mode: &str, win_light: bool) -> bool {
     }
 }
 
+/// Pure decision for whether `WM_NCDESTROY` on a strip child HWND must trigger self-healing.
+/// Only an *unexpected* external destruction of the *currently active* strip (e.g. Explorer crash)
+/// may re-arm `need_reattach`; our own controlled reattach teardown MUST NOT re-trigger it.
+pub(crate) fn should_reattach_on_ncdestroy(
+    was_active_strip: bool,
+    reattaching: bool,
+    pending_shutdown: bool,
+    shutdown: bool,
+) -> bool {
+    was_active_strip && !reattaching && !pending_shutdown && !shutdown
+}
+
+/// Computes a safety cooldown `(sleep_ms, next_rapid_count)` when reattaches happen back-to-back
+/// within `RAPID_REATTACH_WINDOW_MS`, preventing any high-frequency recreate/flicker spin loop.
+pub(crate) fn compute_reattach_cooldown_ms(
+    since_last_attach_ms: Option<u64>,
+    rapid_count: usize,
+    is_config_change: bool,
+) -> (u64, usize) {
+    if is_config_change {
+        return (0, 0);
+    }
+    match since_last_attach_ms {
+        Some(elapsed_ms) if elapsed_ms < RAPID_REATTACH_WINDOW_MS => {
+            let idx = rapid_count.min(REATTACH_BACKOFF_MS.len() - 1);
+            (REATTACH_BACKOFF_MS[idx], rapid_count.saturating_add(1))
+        }
+        _ => (0, 0),
+    }
+}
+
 /// Pure, unit-testable hover transition decision used by both `strip_wnd_proc` and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoverTransition {
@@ -463,7 +495,11 @@ struct StripWinState {
     drag_start_x: i32,
     drag_start_offset: i32,
     need_reattach: bool,
+    reattaching: bool,
+    reattach_is_config_change: bool,
     reattach_delay_ms: u64,
+    last_attach_ok: Option<Instant>,
+    rapid_reattach_count: usize,
     backoff_idx: usize,
     boot_settle_until: Instant,
     watch_interval_ms: u32,
@@ -1116,6 +1152,7 @@ impl StripWinState {
         };
         if cfg.secondary != self.secondary {
             self.secondary = cfg.secondary;
+            self.reattach_is_config_change = true;
             self.need_reattach = true;
             return;
         }
@@ -1209,6 +1246,8 @@ impl StripWinState {
                 } else {
                     SET_WINDOW_POS_FLAGS(0)
                 };
+                // Position and size while still hidden on initial show so the strip never
+                // flashes empty or at (0,0) before UpdateLayeredWindow commits the first frame.
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOP,
@@ -1216,12 +1255,9 @@ impl StripWinState {
                     child_y,
                     w_px,
                     h_px,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW | size_flag,
+                    SWP_NOACTIVATE | size_flag,
                 );
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                ensure_above_xaml_bridge(self.hwnd);
                 self.last_child_pos = (child_x, child_y);
-                self.visible = true;
             }
             if let Some(mem_dc) = changed_hdc {
                 let sz = SIZE {
@@ -1259,6 +1295,13 @@ impl StripWinState {
                         eprintln!("Strom-Widget UpdateLayeredWindow failed: {_e}");
                     }
                 }
+            }
+            if !self.visible && !self.last_present_failed {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                ensure_above_xaml_bridge(self.hwnd);
+                self.visible = true;
+            } else if self.visible && need_geom {
+                ensure_above_xaml_bridge(self.hwnd);
             }
         }
     }
@@ -1606,7 +1649,9 @@ unsafe fn create_strip_child(
     hinst: HINSTANCE,
     state_ptr: *const RefCell<StripWinState>,
 ) -> HWND {
-    let style = WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE;
+    // Keep hidden at creation; `render_and_present` positions, commits ULW_ALPHA, then shows
+    // the window so there is zero (0,0) 160x48 flash on startup or reattach.
+    let style = WS_CHILD | WS_CLIPSIBLINGS;
     let ex_style = WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
     let hwnd = match CreateWindowExW(
         ex_style,
@@ -2004,13 +2049,21 @@ unsafe extern "system" fn strip_wnd_proc(
         }
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if st.hwnd == hwnd {
+            // Invariant: `DestroyWindow(old_strip)` during our own `do_reattach` teardown delivers
+            // `WM_NCDESTROY` synchronously. Only trigger self-healing when the *currently active*
+            // strip is destroyed externally (`was_active_strip && !st.reattaching`), otherwise
+            // every single reattach self-triggers an infinite ~500 Hz recreate/blink death loop.
+            let was_active_strip = st.hwnd == hwnd;
+            if was_active_strip {
                 st.hwnd = HWND::default();
+                st.strip_hwnd_out.store(0, Ordering::Release);
             }
-            st.strip_hwnd_out.store(0, Ordering::Release);
-            // F-01: if Explorer crashed or restarted (not our own shutdown), signal the permanent
-            // watcher window immediately so `GetMessageW` breaks out and self-heals!
-            if !st.pending_shutdown && !st.shutdown.load(Ordering::Acquire) {
+            if should_reattach_on_ncdestroy(
+                was_active_strip,
+                st.reattaching,
+                st.pending_shutdown,
+                st.shutdown.load(Ordering::Acquire),
+            ) {
                 st.hide_hover_card(true);
                 st.need_reattach = true;
                 if !st.watcher_hwnd.0.is_null() {
@@ -2134,7 +2187,11 @@ fn run_strip_thread(
         drag_start_x: 0,
         drag_start_offset: 0,
         need_reattach: true,
+        reattaching: false,
+        reattach_is_config_change: false,
         reattach_delay_ms: 0,
+        last_attach_ok: None,
+        rapid_reattach_count: 0,
         backoff_idx: 0,
         boot_settle_until: Instant::now() + BOOT_SETTLE_DURATION,
         watch_interval_ms: 0,
@@ -2173,14 +2230,22 @@ fn run_strip_thread(
     while !shutdown.load(Ordering::Acquire) {
         let do_reattach = state.borrow().need_reattach;
         if do_reattach {
-            let (old_hover, old_strip, secondary, settle_delay_ms) = {
+            let (old_hover, old_strip, secondary, total_delay_ms) = {
                 let mut st = state.borrow_mut();
                 st.need_reattach = false;
+                st.reattaching = true;
                 st.hide_hover_card(true);
-                let delay = std::mem::take(&mut st.reattach_delay_ms);
+                let is_cfg = std::mem::take(&mut st.reattach_is_config_change);
+                let since_last_ms = st
+                    .last_attach_ok
+                    .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                let (cooldown_ms, next_rapid) =
+                    compute_reattach_cooldown_ms(since_last_ms, st.rapid_reattach_count, is_cfg);
+                st.rapid_reattach_count = next_rapid;
+                let settle_delay = std::mem::take(&mut st.reattach_delay_ms);
                 let oh = std::mem::take(&mut st.hover_hwnd);
                 let os = std::mem::take(&mut st.hwnd);
-                (oh, os, st.secondary, delay)
+                (oh, os, st.secondary, settle_delay.max(cooldown_ms))
             };
             unsafe {
                 if !old_hover.0.is_null() && IsWindow(old_hover).as_bool() {
@@ -2196,8 +2261,9 @@ fn run_strip_thread(
                     }
                 }
             }
-            if settle_delay_ms > 0 {
-                sleep_interruptible(settle_delay_ms, &shutdown);
+            state.borrow_mut().reattaching = false;
+            if total_delay_ms > 0 {
+                sleep_interruptible(total_delay_ms, &shutdown);
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -2239,7 +2305,11 @@ fn run_strip_thread(
                 sleep_interruptible(wait_ms, &shutdown);
                 continue;
             }
-            state.borrow_mut().hwnd = hwnd;
+            {
+                let mut st = state.borrow_mut();
+                st.hwnd = hwnd;
+                st.last_attach_ok = Some(Instant::now());
+            }
             strip_hwnd_out.store(hwnd.0 as isize, Ordering::Release);
             state.borrow_mut().render_and_present(true);
         }
@@ -2394,5 +2464,181 @@ mod tests {
         let null_hwnd = AtomicIsize::new(0);
         signal_strip_init_failed(&flag, &null_hwnd, &ctx);
         assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn controlled_reattach_destroy_does_not_retrigger_ncdestroy_loop_while_external_destroy_heals() {
+        let _com = ComStaGuard::init();
+        let renderer = StripRenderer::new().expect("StripRenderer::new");
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+        unsafe {
+            register_strip_classes(hinst);
+        }
+        let shared = Arc::new(Mutex::new(StripShared {
+            snapshot: StripSnapshot::default(),
+            hover_cache: std::array::from_fn(|_| None),
+            hover_wake_cb: None,
+            config: StripHostConfig::default(),
+            commands: VecDeque::new(),
+        }));
+        let strip_hwnd_out = Arc::new(AtomicIsize::new(0));
+        let state = Box::new(RefCell::new(StripWinState {
+            shared,
+            strip_hwnd_out: Arc::clone(&strip_hwnd_out),
+            flyout_hwnd: Arc::new(AtomicIsize::new(0)),
+            flyout_open: Arc::new(AtomicBool::new(false)),
+            hover_kind_out: Arc::new(AtomicU8::new(0)),
+            displayed_offset_out: Arc::new(AtomicI32::new(i32::MIN)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            egui_ctx: egui::Context::default(),
+            hinst,
+            renderer,
+            hover_renderer: None,
+            self_cell_ptr: std::ptr::null(),
+            watcher_hwnd: HWND::default(),
+            hwnd: HWND::default(),
+            hover_hwnd: HWND::default(),
+            parent_hwnd: HWND::default(),
+            hcur_arrow: HCURSOR::default(),
+            hcur_hand: HCURSOR::default(),
+            secondary: false,
+            visible: false,
+            win_light: false,
+            msg_taskbar_created: 0,
+            pills: Vec::new(),
+            w_px: 0,
+            h_px: 0,
+            tb_h_dip: 48.0,
+            scale_factor: 1.0,
+            last_tb_sig: (0, 0, 0, 0, 0, 0, false),
+            last_child_pos: (i32::MIN, i32::MIN),
+            last_hover_rect: (0, 0, 0, 0),
+            hover_idx: None,
+            pending_hover_idx: None,
+            active_hover_kind: None,
+            active_hover_pill_idx: None,
+            hover_card_visible: false,
+            hover_tracking_leave: false,
+            hover_hit_target: HoverHitTarget::None,
+            last_hover_layout: None,
+            last_hover_snap: None,
+            tracking_leave: false,
+            pressing: false,
+            dragging: false,
+            drag_start_x: 0,
+            drag_start_offset: 0,
+            need_reattach: false,
+            reattaching: false,
+            reattach_is_config_change: false,
+            reattach_delay_ms: 0,
+            last_attach_ok: None,
+            rapid_reattach_count: 0,
+            backoff_idx: 0,
+            boot_settle_until: Instant::now() + BOOT_SETTLE_DURATION,
+            watch_interval_ms: 0,
+            invisible_strikes: 0,
+            last_present_failed: false,
+            menu_open: false,
+            pending_shutdown: false,
+        }));
+        let cell_ptr: *const RefCell<StripWinState> = &*state;
+        state.borrow_mut().self_cell_ptr = cell_ptr;
+
+        let dummy_parent = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Strom-Widget Test Parent"),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                48,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("dummy parent hwnd")
+        };
+        let watcher = unsafe { create_watcher_window(hinst, cell_ptr) };
+        assert!(!watcher.0.is_null());
+        state.borrow_mut().watcher_hwnd = watcher;
+        state.borrow_mut().parent_hwnd = dummy_parent;
+
+        // Scenario A: controlled reattach tears down old strip via `std::mem::take(&mut st.hwnd)`
+        // + `DestroyWindow(old_strip)` — WM_NCDESTROY MUST NOT re-arm `need_reattach`!
+        let strip_a = unsafe { create_strip_child(dummy_parent, hinst, cell_ptr) };
+        assert!(!strip_a.0.is_null());
+        let strip_a_style = unsafe {
+            GetWindowLongPtrW(strip_a, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE) as u32
+        };
+        assert_eq!(
+            strip_a_style & windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0,
+            0,
+            "strip child must start hidden (no WS_VISIBLE) until positioned and rendered to avoid (0,0) 160x48 flash"
+        );
+        state.borrow_mut().hwnd = strip_a;
+        strip_hwnd_out.store(strip_a.0 as isize, Ordering::Release);
+
+        let old_strip = {
+            let mut st = state.borrow_mut();
+            st.need_reattach = false;
+            st.reattaching = true;
+            std::mem::take(&mut st.hwnd)
+        };
+        unsafe {
+            let _ = DestroyWindow(old_strip);
+        }
+        state.borrow_mut().reattaching = false;
+        assert!(
+            !state.borrow().need_reattach,
+            "controlled reattach DestroyWindow must NOT set need_reattach=true (reattach death loop!)"
+        );
+
+        // Scenario B: unexpected external destroy (Explorer crash) while `st.hwnd == strip_b`
+        // MUST trigger self-healing (`need_reattach == true`) and clear `st.hwnd` + `strip_hwnd_out`.
+        let strip_b = unsafe { create_strip_child(dummy_parent, hinst, cell_ptr) };
+        assert!(!strip_b.0.is_null());
+        state.borrow_mut().hwnd = strip_b;
+        state.borrow_mut().need_reattach = false;
+        strip_hwnd_out.store(strip_b.0 as isize, Ordering::Release);
+        unsafe {
+            let _ = DestroyWindow(strip_b);
+        }
+        assert!(
+            state.borrow().need_reattach,
+            "unexpected external DestroyWindow must still trigger self-healing reattach"
+        );
+        assert!(state.borrow().hwnd.0.is_null());
+        assert_eq!(strip_hwnd_out.load(Ordering::Acquire), 0);
+
+        // Cleanup
+        state.borrow_mut().pending_shutdown = true;
+        unsafe {
+            let _ = DestroyWindow(watcher);
+            let _ = DestroyWindow(dummy_parent);
+        }
+    }
+
+    #[test]
+    fn reattach_ncdestroy_and_cooldown_guards_prevent_spin_loops() {
+        // Only external destroy of the active strip while running may re-arm reattach.
+        assert!(should_reattach_on_ncdestroy(true, false, false, false));
+        assert!(!should_reattach_on_ncdestroy(false, false, false, false));
+        assert!(!should_reattach_on_ncdestroy(true, true, false, false));
+        assert!(!should_reattach_on_ncdestroy(true, false, true, false));
+        assert!(!should_reattach_on_ncdestroy(true, false, false, true));
+
+        // Rapid consecutive reattaches back off exponentially up to 2000 ms.
+        assert_eq!(compute_reattach_cooldown_ms(None, 0, false), (0, 0));
+        assert_eq!(compute_reattach_cooldown_ms(Some(5_000), 3, false), (0, 0));
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 0, false), (250, 1));
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 1, false), (500, 2));
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 2, false), (1000, 3));
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 3, false), (2000, 4));
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 99, false), (2000, 100));
+        // Explicit user display-switch config change stays immediate.
+        assert_eq!(compute_reattach_cooldown_ms(Some(10), 3, true), (0, 0));
     }
 }
