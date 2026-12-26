@@ -1,23 +1,24 @@
-//! Four distinct Nativ+ expanded flyout architectures harmonized with Win11 Direct2D hover cards:
-//! 1. `SkinLayout::Instrument` (460 x 720): Seamless `pal.ground` chrome separated by `1 px`
-//!    `pal.rule` hairlines, adaptive live pill, icon tab bar with emerald underline, and flat
+//! Unified Nativ+ expanded flyout shell architectures:
+//! 1. `SkinLayout::Pulse` (`596 x 536`): `42 px` Pulse overview topbar + Bento overview (or shared
+//!    `42 px` drill-down topbar for secondary tabs) + optional Claude dock.
+//! 2. `SkinLayout::Horizon` (`804 x 316` overview / `804 x 520` drill-down): `38 px` Horizon
+//!    panorama topbar with inline alert/battery pill + edge-to-edge 3-column overview (or shared
+//!    `42 px` drill-down topbar for secondary tabs) + optional Claude dock.
+//! 3. `SkinLayout::Label` (`460 x 740`): Preserved EU Energy Label A-G with icon tab bar and flat
 //!    hover-ghost footer (`Good night` + `Ask Claude` | hover-red `Quit`).
-//! 2. `SkinLayout::Rail` (490 x 650): Seamless `pal.ground` topbar, edge-to-edge hairline zones on
-//!    Now, and seamless bottom 4-tab Keyboard Dock (`1 Now · 2 History · 3 Network · 4 System`).
-//! 3. `SkinLayout::Cockpit` (730 x 500): Seamless 44 px Command Topbar with inline center tabs,
-//!    quiet shortcut pill (`1-5 · Esc` / `1-3 · Esc`), and zero-scroll 2-column workspaces.
-//! 4. `SkinLayout::Label` (460 x 740): Preserved EU Energy Label A-G polished with Nativ+ surfaces,
-//!    adaptive compact live pill, flat hover footer, and red danger semantics.
 
 use crate::claude::ClaudeStatus;
-use crate::format::fmt_money_ct;
+use crate::format::{fmt_dec, fmt_money_ct};
 use crate::i18n::t;
 use crate::theme::{
-    draw_bolt_icon, draw_brand_mark, draw_calendar_icon, draw_close_icon, draw_cpu_icon,
-    draw_gear_icon, draw_moon_icon, draw_pin_icon, draw_power_icon, draw_pulse_icon,
-    draw_top_sheen, font_mono, font_semi, font_ui, skin_layout, SkinLayout,
-    ThemePalette, RADIUS_CONTROL, RADIUS_PILL, RADIUS_WINDOW, TYPE_MD, TYPE_SM, TYPE_XS,
+    draw_battery_icon, draw_bolt_icon, draw_brand_mark, draw_calendar_icon, draw_close_icon,
+    draw_cpu_icon, draw_gear_icon, draw_moon_icon, draw_pin_icon, draw_power_icon, draw_pulse_icon,
+    draw_top_sheen, draw_warn_triangle_icon, draw_wave_icon, font_semi, font_ui, skin_layout,
+    SkinLayout, ThemePalette, RADIUS_CONTROL, RADIUS_PILL, RADIUS_WINDOW, TYPE_MD, TYPE_SM,
+    TYPE_XS,
 };
+use crate::ui::live::psu_rating_label;
+use crate::ui::overview::{render_drilldown_topbar, render_layout_switch_pill};
 use crate::{ActiveTab, StromWidgetApp};
 use eframe::egui::{
     self, Color32, CursorIcon, Margin, Pos2, Rect, Rounding, Sense, Stroke, Vec2, ViewportCommand,
@@ -269,10 +270,9 @@ impl StromWidgetApp {
         );
 
         match skin_layout(&self.settings.theme) {
-            SkinLayout::Horizon => self.render_flyout_cockpit(ui, ctx, pal, claude_active),
-            SkinLayout::Pulse | SkinLayout::Label => {
-                self.render_flyout_instrument(ui, ctx, pal, claude_active);
-            }
+            SkinLayout::Pulse => self.render_flyout_pulse(ui, ctx, pal, claude_active),
+            SkinLayout::Horizon => self.render_flyout_horizon(ui, ctx, pal, claude_active),
+            SkinLayout::Label => self.render_flyout_instrument(ui, ctx, pal, claude_active),
         }
     }
 
@@ -758,9 +758,9 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // 2. HORIZON / ULTRAWIDE COCKPIT (804 x 316 / 520 — 2-Column Zero-Scroll!)
+    // 1. PULSE (596 x 536 — Bento Overview + Shared Drill-Down Shell)
     // =========================================================================
-    fn render_flyout_cockpit(
+    fn render_flyout_pulse(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
@@ -769,8 +769,11 @@ impl StromWidgetApp {
     ) {
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        // Compact 44 px Command Topbar seamlessly on `pal.ground` with inline center tabs
-        self.render_cockpit_topbar(ui, ctx, pal);
+        if self.active_tab == ActiveTab::Live {
+            self.render_pulse_topbar(ui, ctx, pal);
+        } else {
+            render_drilldown_topbar(self, ui, ctx, pal);
+        }
 
         let bottom_reserve = claude_dock_reserve(claude_active, self.claude_bar_open);
         let body_h = (ui.available_height() - bottom_reserve).max(80.0);
@@ -796,7 +799,11 @@ impl StromWidgetApp {
                     })
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        self.render_active_tab_content(ui, ctx, pal);
+                        if self.active_tab == ActiveTab::Live {
+                            self.render_pulse_overview(ui, ctx, pal);
+                        } else {
+                            self.render_active_tab_content(ui, ctx, pal);
+                        }
                     });
             });
 
@@ -805,328 +812,542 @@ impl StromWidgetApp {
         }
     }
 
-    fn render_cockpit_topbar(
+    fn render_pulse_topbar(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
         let w = ui.available_width();
-        let h = 44.0;
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-        // Seamless on `pal.ground`, separated by a calm 1 px hairline.
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::hover());
         ui.painter().line_segment(
             [bar.left_bottom(), bar.right_bottom()],
             Stroke::new(1.0_f32, pal.rule),
         );
 
         let cy = bar.center().y;
-        let pad_x = 14.0;
+        let pad_x = 14.0_f32;
+        let btn = 26.0_f32;
 
-        // Left: 20px Blitz-Monolith mark + "Strom-Widget" (SemiBold)
-        draw_brand_mark(ui.painter(), Pos2::new(bar.left() + pad_x + 10.0, cy), 20.0, pal);
-        ui.painter().text(
-            Pos2::new(bar.left() + pad_x + 28.0, cy),
-            egui::Align2::LEFT_CENTER,
-            "Strom-Widget",
-            font_semi(TYPE_MD),
-            pal.ink,
-        );
-
-        // Right controls:
-        // - Overview (Live): quiet borderless keycap pill (`1-5 · Esc`) + Pin + Close.
-        // - Secondary tabs: flat hover controls for Claude, Good night, Pin, Quit, Close.
-        let btn = 26.0;
+        // Right controls: Close, Pin, Quit (hover-red), Gear, Moon (Good night), Claude, Horizon toggle
         let close_rect = Rect::from_min_size(
             Pos2::new(bar.right() - pad_x - btn, cy - btn * 0.5),
             Vec2::splat(btn),
         );
-        let (pin_rect, right_controls_left) = if self.active_tab == ActiveTab::Live {
-            let pin_r = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
-            let tab_range = if self.settings.sys_addon {
-                "1\u{2013}5"
-            } else {
-                "1\u{2013}3"
-            };
-            let hint_txt = format!("{} \u{00b7} Esc", tab_range);
-            let hg = ui
-                .painter()
-                .layout_no_wrap(hint_txt, font_mono(TYPE_XS), pal.ink_faint);
-            let hw = hg.size().x + 14.0;
-            let hint_rect = Rect::from_min_size(
-                Pos2::new(pin_r.left() - 8.0 - hw, cy - 10.5),
-                Vec2::new(hw, 21.0),
+        let pin_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let quit_rect = pin_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let gear_rect = quit_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let moon_rect = gear_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+
+        let cl_lbl = "Claude";
+        let cg = ui.painter().layout_no_wrap(
+            cl_lbl.to_string(),
+            font_semi(TYPE_XS),
+            Color32::PLACEHOLDER,
+        );
+        let cl_w = cg.size().x + 14.0;
+        let cl_rect = Rect::from_min_size(
+            Pos2::new(moon_rect.left() - 6.0 - cl_w, cy - 12.0),
+            Vec2::new(cl_w, 24.0),
+        );
+        let sw_rect = Rect::from_min_size(
+            Pos2::new(cl_rect.left() - 6.0 - btn, cy - btn * 0.5),
+            Vec2::splat(btn),
+        );
+
+        // Left: 20 px Blitz-Monolith + "Strom-Widget" + " · " + 6 px status dot + short sensor label
+        draw_brand_mark(ui.painter(), Pos2::new(bar.left() + pad_x + 10.0, cy), 20.0, pal);
+        let title_x = bar.left() + pad_x + 28.0;
+        let title_g = ui.painter().layout_no_wrap(
+            "Strom-Widget".to_string(),
+            font_semi(TYPE_MD),
+            pal.ink,
+        );
+        let title_w = title_g.size().x;
+        let left_clip = Rect::from_min_max(
+            bar.min,
+            Pos2::new((sw_rect.left() - 8.0).max(title_x + 20.0), bar.bottom()),
+        );
+        let lp = ui.painter().with_clip_rect(left_clip);
+        lp.galley(Pos2::new(title_x, cy - title_g.size().y * 0.5), title_g, pal.ink);
+
+        let (_ic, lbl, fg, _bg, _border) = self.status_badge_spec(pal);
+        let sep_x = title_x + title_w + 6.0;
+        let sep_g = lp.layout_no_wrap("\u{00b7}".to_string(), font_ui(TYPE_XS), pal.ink_faint);
+        lp.galley(Pos2::new(sep_x, cy - sep_g.size().y * 0.5), sep_g, pal.ink_faint);
+        let dot_x = sep_x + 10.0;
+        lp.circle_filled(Pos2::new(dot_x, cy), 3.0, fg);
+        let lbl_x = dot_x + 7.0;
+        let badge_g = lp.layout_no_wrap(lbl, font_ui(TYPE_XS), pal.ink_muted);
+        let badge_w = badge_g.size().x;
+        lp.galley(Pos2::new(lbl_x, cy - badge_g.size().y * 0.5), badge_g, pal.ink_muted);
+        if let Some(tip) = self.status_badge_tooltip() {
+            let status_rect = Rect::from_min_max(
+                Pos2::new(dot_x - 4.0, cy - 11.0),
+                Pos2::new((lbl_x + badge_w).min(left_clip.right()), cy + 11.0),
             );
-            ui.painter()
-                .rect_filled(hint_rect, Rounding::same(RADIUS_PILL), pal.input_ground);
-            ui.painter()
-                .galley(hint_rect.center() - hg.size() * 0.5, hg, pal.ink_faint);
-            ui.interact(hint_rect, egui::Id::new("cockpit_kbd_hint"), Sense::hover())
-                .on_hover_text(tr!(
-                    "Tasten: {} Tabs \u{00b7} Strg+K Claude \u{00b7} Esc Einklappen",
-                    "Shortcuts: {} tabs \u{00b7} Ctrl+K Claude \u{00b7} Esc collapse",
-                    tab_range
-                ));
-            (pin_r, hint_rect.left())
+            ui.interact(status_rect, egui::Id::new("pulse_status_badge"), Sense::hover())
+                .on_hover_text(tip);
+        }
+
+        render_layout_switch_pill(self, ui, ctx, pal, sw_rect, "pulse_layout_switch");
+        self.render_claude_toggle_btn(ui, pal, cl_rect, "pulse_hdr_claude");
+        self.render_moon_icon_btn(ui, ctx, pal, moon_rect, "pulse_hdr_night");
+        self.render_gear_icon_btn(ui, pal, gear_rect, "pulse_hdr_gear");
+        self.render_quit_icon_btn(ui, ctx, pal, quit_rect, "pulse_hdr_quit");
+        self.render_pin_and_close(ui, ctx, pal, pin_rect, close_rect);
+    }
+
+    // =========================================================================
+    // 2. HORIZON (804 x 316 Overview / 804 x 520 Drill-Down)
+    // =========================================================================
+    fn render_flyout_horizon(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        claude_active: bool,
+    ) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let on_overview = self.active_tab == ActiveTab::Live;
+        if on_overview {
+            self.render_horizon_topbar(ui, ctx, pal);
         } else {
-            let quit_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
-            let pin_r = quit_rect.translate(Vec2::new(-btn - 4.0, 0.0));
-            let moon_rect = pin_r.translate(Vec2::new(-btn - 4.0, 0.0));
-
-            // Flat hover-red Quit icon button
-            let quit_resp = ui
-                .interact(quit_rect, egui::Id::new("cockpit_hdr_quit"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if quit_resp.hovered() {
-                ui.painter().rect_filled(
-                    quit_rect,
-                    Rounding::same(RADIUS_CONTROL),
-                    pal.danger
-                        .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
-                );
-            }
-            draw_power_icon(
-                ui.painter(),
-                quit_rect.center(),
-                12.0,
-                if quit_resp.hovered() {
-                    pal.danger
-                } else {
-                    pal.ink_muted
-                },
-            );
-            if quit_resp
-                .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
-                .clicked()
-            {
-                self.shutdown_cleanly();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-
-            // Compact Good night / Receipt icon button
-            let moon_resp = icon_button(ui, moon_rect, "cockpit_hdr_night", pal, false);
-            let moon_bg = if moon_resp.hovered() {
-                pal.hover
-            } else {
-                pal.ground
-            };
-            draw_moon_icon(
-                ui.painter(),
-                moon_rect.center(),
-                if moon_resp.hovered() {
-                    pal.ink
-                } else {
-                    pal.ink_muted
-                },
-                moon_bg,
-            );
-            if moon_resp
-                .on_hover_text(t(
-                    "Gute Nacht: Session abschlie\u{00df}en & Beleg zeigen",
-                    "Good night: end session & show receipt",
-                ))
-                .clicked()
-            {
-                self.trigger_goodnight(ctx);
-            }
-
-            // Flat borderless Claude toggle button
-            let cl_on = self.claude_bar_open;
-            let cg = ui.painter().layout_no_wrap(
-                "Claude".to_string(),
-                if cl_on {
-                    font_semi(TYPE_XS)
-                } else {
-                    font_ui(TYPE_XS)
-                },
-                Color32::PLACEHOLDER,
-            );
-            let cw = cg.size().x + 14.0;
-            let cl_rect = Rect::from_min_size(
-                Pos2::new(moon_rect.left() - 6.0 - cw, cy - 11.0),
-                Vec2::new(cw, 22.0),
-            );
-            let cl_resp = ui
-                .interact(cl_rect, egui::Id::new("cockpit_hdr_claude"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if cl_on {
-                ui.painter().rect_filled(
-                    cl_rect,
-                    Rounding::same(RADIUS_CONTROL),
-                    pal.action
-                        .gamma_multiply(if pal.is_light { 0.11 } else { 0.15 }),
-                );
-            } else if cl_resp.hovered() {
-                ui.painter()
-                    .rect_filled(cl_rect, Rounding::same(RADIUS_CONTROL), pal.hover);
-            }
-            ui.painter().galley(
-                cl_rect.center() - cg.size() * 0.5,
-                cg,
-                if cl_on {
-                    pal.action
-                } else if cl_resp.hovered() {
-                    pal.ink
-                } else {
-                    pal.ink_muted
-                },
-            );
-            if cl_resp
-                .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
-                .clicked()
-            {
-                self.claude_bar_open = !self.claude_bar_open;
-            }
-
-            (pin_r, cl_rect.left())
-        };
-
-        // Center inline tabs (`Overview · History · Network · System [N] · [Receipt] · ⚙`)
-        let port_count = self.sys_view.all_ports.len();
-        let unseen = {
-            let mgr = self.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.unseen()
-        };
-        let mut tabs: Vec<(ActiveTab, &str, Option<usize>, &str)> = vec![
-            (
-                ActiveTab::Live,
-                t("\u{00dc}bersicht", "Overview"),
-                (unseen > 0).then_some(unseen),
-                "1",
-            ),
-            (ActiveTab::Sessions, t("Verlauf", "History"), None, "2"),
-        ];
-        if self.settings.sys_addon {
-            tabs.push((ActiveTab::Net, t("Netz", "Network"), None, "3"));
-            tabs.push((
-                ActiveTab::System,
-                "System",
-                (port_count > 0).then_some(port_count),
-                "4",
-            ));
-        }
-        if self.active_tab == ActiveTab::Summary || self.active_summary.is_some() {
-            tabs.push((ActiveTab::Summary, t("Beleg", "Receipt"), None, ""));
+            render_drilldown_topbar(self, ui, ctx, pal);
         }
 
-        let shown = match self.active_tab {
-            ActiveTab::Spikes => ActiveTab::Live,
-            other => other,
-        };
+        let bottom_reserve = claude_dock_reserve(claude_active, self.claude_bar_open);
+        let body_h = (ui.available_height() - bottom_reserve).max(80.0);
 
-        // Pre-measure center tabs + gear so the strip is perfectly centered in the topbar
-        let tab_specs: Vec<_> = tabs
-            .into_iter()
-            .map(|(id, title, badge, key)| {
-                let is_on = shown == id;
-                let tg = ui.painter().layout_no_wrap(
-                    title.to_string(),
-                    if is_on {
-                        font_semi(TYPE_SM)
-                    } else {
-                        font_ui(TYPE_SM)
-                    },
-                    Color32::PLACEHOLDER,
-                );
-                let bg = badge.map(|n| {
-                    ui.painter()
-                        .layout_no_wrap(n.to_string(), font_semi(TYPE_XS), pal.action)
-                });
-                let bw = bg.as_ref().map(|g| g.size().x + 12.0).unwrap_or(0.0);
-                let tw = tg.size().x + bw + 18.0;
-                (id, title, key, is_on, tg, bg, tw)
-            })
-            .collect();
-        let gear_w = 28.0;
-        let total_tabs_w: f32 = tab_specs.iter().map(|s| s.6).sum::<f32>() + 4.0 + gear_w;
-        let min_x = bar.left() + 142.0;
-        let max_x = (right_controls_left - 10.0 - total_tabs_w).max(min_x);
-        let mut tx = (bar.center().x - total_tabs_w * 0.5).clamp(min_x, max_x);
+        let mut scroll = egui::ScrollArea::vertical();
+        if let Some(y) = self.self_test_scroll {
+            scroll = scroll.vertical_scroll_offset(y);
+        } else if self.scroll_system_top && self.active_tab == ActiveTab::System {
+            self.scroll_system_top = false;
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll
+            .max_height(body_h)
+            .min_scrolled_height(body_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if on_overview {
+                    // Edge-to-edge 0 px margin so Horizon's 3 panorama columns span full width.
+                    self.render_horizon_overview(ui, ctx, pal);
+                } else {
+                    egui::Frame::none()
+                        .inner_margin(Margin {
+                            left: 14.0,
+                            right: 14.0,
+                            top: 12.0,
+                            bottom: 10.0,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            self.render_active_tab_content(ui, ctx, pal);
+                        });
+                }
+            });
 
-        for (tab_id, title, key_hint, is_on, tg, bg, tw) in tab_specs {
-            let tab_rect = Rect::from_min_size(Pos2::new(tx, bar.top()), Vec2::new(tw, h));
-            let resp = ui
-                .interact(tab_rect, egui::Id::new(("cockpit_tab", title)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let col = if is_on || resp.hovered() {
-                pal.ink
+        if claude_active || self.claude_bar_open {
+            self.render_claude_dock(ui, ctx, pal, claude_active);
+        }
+    }
+
+    fn render_horizon_topbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
+        let w = ui.available_width();
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
+        ui.painter().line_segment(
+            [bar.left_bottom(), bar.right_bottom()],
+            Stroke::new(1.0_f32, pal.rule),
+        );
+
+        let cy = bar.center().y;
+        let pad_x = 14.0_f32;
+        let btn = 26.0_f32;
+
+        // Right controls: Close, Pin, Quit (hover-red), Gear, Claude, Good night (flat+moon), Pulse toggle
+        let close_rect = Rect::from_min_size(
+            Pos2::new(bar.right() - pad_x - btn, cy - btn * 0.5),
+            Vec2::splat(btn),
+        );
+        let pin_rect = close_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let quit_rect = pin_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+        let gear_rect = quit_rect.translate(Vec2::new(-btn - 4.0, 0.0));
+
+        let cl_g = ui.painter().layout_no_wrap(
+            "Claude".to_string(),
+            font_semi(TYPE_XS),
+            Color32::PLACEHOLDER,
+        );
+        let cl_w = cl_g.size().x + 14.0;
+        let cl_rect = Rect::from_min_size(
+            Pos2::new(gear_rect.left() - 6.0 - cl_w, cy - 12.0),
+            Vec2::new(cl_w, 24.0),
+        );
+
+        let night_lbl = t("Gute Nacht", "Good night");
+        let ng_w = ui
+            .painter()
+            .layout_no_wrap(night_lbl.to_string(), font_ui(TYPE_XS), Color32::PLACEHOLDER)
+            .size()
+            .x;
+        let night_w = ng_w + 30.0;
+        let night_rect = Rect::from_min_size(
+            Pos2::new(cl_rect.left() - 4.0 - night_w, cy - 12.0),
+            Vec2::new(night_w, 24.0),
+        );
+        let sw_rect = Rect::from_min_size(
+            Pos2::new(night_rect.left() - 6.0 - btn, cy - btn * 0.5),
+            Vec2::splat(btn),
+        );
+
+        // Left: 18 px Blitz-Monolith + "Strom-Widget" + " · " + compact alert pill OR sensor/PSU/DPMS summary
+        draw_brand_mark(ui.painter(), Pos2::new(bar.left() + pad_x + 9.0, cy), 18.0, pal);
+        let title_x = bar.left() + pad_x + 25.0;
+        let title_g = ui.painter().layout_no_wrap(
+            "Strom-Widget".to_string(),
+            font_semi(TYPE_MD),
+            pal.ink,
+        );
+        let title_w = title_g.size().x;
+        let left_clip = Rect::from_min_max(
+            bar.min,
+            Pos2::new((sw_rect.left() - 10.0).max(title_x + 20.0), bar.bottom()),
+        );
+        let lp = ui.painter().with_clip_rect(left_clip);
+        lp.galley(Pos2::new(title_x, cy - title_g.size().y * 0.5), title_g, pal.ink);
+
+        let sep_x = title_x + title_w + 6.0;
+        let sep_g = lp.layout_no_wrap("\u{00b7}".to_string(), font_ui(TYPE_XS), pal.ink_faint);
+        lp.galley(Pos2::new(sep_x, cy - sep_g.size().y * 0.5), sep_g, pal.ink_faint);
+        let status_x = sep_x + 10.0;
+        let max_status_w = (left_clip.right() - status_x).max(0.0);
+
+        let alert = self.high_watt_alert_active && self.settings.high_watt_alert_w > 0.0;
+        let on_battery = self.reading.battery.on_battery;
+        let startup = !self.has_real_reading
+            && !(self.reading.watts.is_finite() && self.reading.watts > 0.0);
+
+        if (alert || on_battery || startup) && max_status_w >= 48.0 {
+            let (fg, text, kind) = if alert {
+                (
+                    pal.danger,
+                    tr!(
+                        "Hohe Last {:.0} W / {:.0} W",
+                        "High load {:.0} W / {:.0} W",
+                        if self.reading.watts.is_finite() {
+                            self.reading.watts
+                        } else {
+                            0.0
+                        },
+                        self.settings.high_watt_alert_w
+                    ),
+                    0u8,
+                )
+            } else if on_battery {
+                let pct = self.reading.battery.percent;
+                let col = if pct.is_some_and(|p| p <= 20) {
+                    pal.danger
+                } else {
+                    pal.warn
+                };
+                let pct_str = pct
+                    .map(|p| format!("{p} %"))
+                    .unwrap_or_else(|| "\u{2013}".to_string());
+                let msg = if let Some(rate) = self
+                    .reading
+                    .battery
+                    .rate_w
+                    .filter(|v| v.is_finite() && *v > 0.1)
+                {
+                    tr!("Akku {} \u{00b7} {} W", "Battery {} \u{00b7} {} W", pct_str, fmt_dec(rate, 1))
+                } else {
+                    tr!("Akkubetrieb {}", "On battery {}", pct_str)
+                };
+                (col, msg, 1u8)
             } else {
-                pal.ink_muted
+                (
+                    pal.ink_muted,
+                    t("Startphase: lade Messwerte ...", "Starting: loading samples ...")
+                        .to_string(),
+                    2u8,
+                )
             };
-            let text_x = tab_rect.left() + 9.0;
-            let title_w = tg.size().x;
+            let pg = lp.layout_no_wrap(text, font_semi(TYPE_XS), fg);
+            let pw = (24.0 + pg.size().x + 9.0).min(max_status_w);
+            let pill_rect =
+                Rect::from_min_size(Pos2::new(status_x, cy - 10.5), Vec2::new(pw, 21.0));
+            let pill_bg = fg.gamma_multiply(if pal.is_light { 0.11 } else { 0.15 });
+            lp.rect_filled(pill_rect, Rounding::same(RADIUS_PILL), pill_bg);
+            let ic = Pos2::new(pill_rect.left() + 12.0, cy);
+            match kind {
+                0 => draw_warn_triangle_icon(&lp, ic, 10.5, fg),
+                1 => draw_battery_icon(
+                    &lp,
+                    Rect::from_center_size(ic, Vec2::new(12.0, 8.0)),
+                    self.reading.battery.percent,
+                    fg,
+                ),
+                _ => draw_wave_icon(&lp, ic, 10.0, fg),
+            }
+            let txt_clip = Rect::from_min_max(
+                Pos2::new(pill_rect.left() + 22.0, pill_rect.top()),
+                Pos2::new((pill_rect.right() - 7.0).max(pill_rect.left() + 24.0), pill_rect.bottom()),
+            );
             ui.painter()
-                .galley(Pos2::new(text_x, cy - tg.size().y * 0.5), tg, col);
-
-            if let Some(bg_g) = bg {
-                let bw = bg_g.size().x + 8.0;
-                let bh = 16.0;
-                let br = Rect::from_min_size(
-                    Pos2::new(text_x + title_w + 4.0, cy - bh * 0.5),
-                    Vec2::new(bw, bh),
+                .with_clip_rect(txt_clip.intersect(left_clip))
+                .galley(
+                    Pos2::new(pill_rect.left() + 22.0, cy - pg.size().y * 0.5),
+                    pg,
+                    fg,
                 );
-                ui.painter()
-                    .rect_filled(br, Rounding::same(RADIUS_PILL), pal.input_ground);
-                ui.painter()
-                    .galley(br.center() - bg_g.size() * 0.5, bg_g, pal.action);
-            }
-
-            if is_on {
-                let ul = Rect::from_min_max(
-                    Pos2::new(tab_rect.left() + 6.0, bar.bottom() - 2.0),
-                    Pos2::new(tab_rect.right() - 6.0, bar.bottom()),
-                );
-                ui.painter().rect_filled(ul, Rounding::same(1.0), pal.action);
-            }
-
-            let tip = if key_hint.is_empty() {
-                title.to_string()
+        } else if max_status_w >= 28.0 {
+            let (_ic, sensor_lbl, fg, _bg, _border) = self.status_badge_spec(pal);
+            let dpms = if self.reading.monitor_factor <= 0.05 {
+                t("DPMS aus", "DPMS off")
+            } else if self.reading.monitor_factor < 0.95 {
+                t("DPMS ged.", "DPMS dim")
             } else {
-                format!("{} ({})", title, key_hint)
+                t("DPMS aktiv", "DPMS active")
             };
-            if resp.on_hover_text(tip).clicked() {
-                self.switch_tab(tab_id);
+            let meta = format!(
+                "{} \u{00b7} {} \u{00b7} {}",
+                sensor_lbl,
+                psu_rating_label(&self.settings.psu_rating),
+                dpms
+            );
+            lp.circle_filled(Pos2::new(status_x + 3.0, cy), 3.0, fg);
+            let mg = lp.layout_no_wrap(meta, font_ui(TYPE_XS), pal.ink_muted);
+            lp.galley(
+                Pos2::new(status_x + 11.0, cy - mg.size().y * 0.5),
+                mg,
+                pal.ink_muted,
+            );
+            if let Some(tip) = self.status_badge_tooltip() {
+                ui.interact(
+                    Rect::from_min_max(
+                        Pos2::new(status_x - 2.0, cy - 11.0),
+                        Pos2::new(left_clip.right(), cy + 11.0),
+                    ),
+                    egui::Id::new("horizon_status_badge"),
+                    Sense::hover(),
+                )
+                .on_hover_text(tip);
             }
-            tx += tw;
         }
 
-        // Settings gear right beside center tabs (single underline indicator matching sibling tabs)
-        let gear_on = self.active_tab == ActiveTab::Settings;
-        let gear_rect = Rect::from_min_size(Pos2::new(tx + 4.0, cy - 14.0), Vec2::splat(28.0));
-        let gear_resp = icon_button(ui, gear_rect, "cockpit_gear_btn", pal, false);
+        // Right controls
+        render_layout_switch_pill(self, ui, ctx, pal, sw_rect, "horizon_layout_switch");
+        let n_resp = ui
+            .interact(night_rect, egui::Id::new("horizon_hdr_night"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let n_hov = n_resp.hovered() || n_resp.is_pointer_button_down_on();
+        if n_hov {
+            ui.painter()
+                .rect_filled(night_rect, Rounding::same(RADIUS_CONTROL), pal.hover);
+        }
+        if n_resp.has_focus() {
+            ui.painter().rect_stroke(
+                night_rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
+            );
+        }
+        let n_bg = if n_hov { pal.hover } else { pal.ground };
+        let n_fg = if n_hov { pal.ink } else { pal.ink_muted };
+        draw_moon_icon(
+            ui.painter(),
+            Pos2::new(night_rect.left() + 12.0, cy),
+            n_fg,
+            n_bg,
+        );
+        let n_g = ui
+            .painter()
+            .layout_no_wrap(night_lbl.to_string(), font_ui(TYPE_XS), n_fg);
+        ui.painter()
+            .galley(Pos2::new(night_rect.left() + 22.0, cy - n_g.size().y * 0.5), n_g, n_fg);
+        if n_resp
+            .on_hover_text(t(
+                "Gute Nacht: Session abschlie\u{00df}en & Beleg zeigen",
+                "Good night: end session & show receipt",
+            ))
+            .clicked()
+        {
+            self.trigger_goodnight(ctx);
+        }
+
+        self.render_claude_toggle_btn(ui, pal, cl_rect, "horizon_hdr_claude");
+        self.render_gear_icon_btn(ui, pal, gear_rect, "horizon_hdr_gear");
+        self.render_quit_icon_btn(ui, ctx, pal, quit_rect, "horizon_hdr_quit");
+        self.render_pin_and_close(ui, ctx, pal, pin_rect, close_rect);
+    }
+
+    // =========================================================================
+    // SHARED HELPERS (Topbar Buttons, Pin/Close, Tab Dispatcher, Claude Dock)
+    // =========================================================================
+    fn render_claude_toggle_btn(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        rect: Rect,
+        id: &str,
+    ) {
+        let on = self.claude_bar_open;
+        let resp = ui
+            .interact(rect, egui::Id::new(id), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hov = resp.hovered() || resp.is_pointer_button_down_on();
+        if on {
+            ui.painter().rect_filled(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                pal.action
+                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.15 }),
+            );
+        } else if hov {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(RADIUS_CONTROL), pal.hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
+            );
+        }
+        let fg = if on {
+            pal.action
+        } else if hov {
+            pal.ink
+        } else {
+            pal.ink_muted
+        };
+        let cg = ui.painter().layout_no_wrap(
+            "Claude".to_string(),
+            if on {
+                font_semi(TYPE_XS)
+            } else {
+                font_ui(TYPE_XS)
+            },
+            fg,
+        );
+        ui.painter().galley(rect.center() - cg.size() * 0.5, cg, fg);
+        if resp
+            .on_hover_text(t("Claude-Leiste (Strg+K)", "Claude prompt bar (Ctrl+K)"))
+            .clicked()
+        {
+            self.claude_bar_open = !self.claude_bar_open;
+        }
+    }
+
+    fn render_moon_icon_btn(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        rect: Rect,
+        id: &str,
+    ) {
+        let resp = icon_button(ui, rect, id, pal, false);
+        let hov = resp.hovered() || resp.is_pointer_button_down_on();
+        let bg = if hov { pal.hover } else { pal.ground };
+        draw_moon_icon(
+            ui.painter(),
+            rect.center(),
+            if hov { pal.ink } else { pal.ink_muted },
+            bg,
+        );
+        if resp
+            .on_hover_text(t(
+                "Gute Nacht: Session abschlie\u{00df}en & Beleg zeigen",
+                "Good night: end session & show receipt",
+            ))
+            .clicked()
+        {
+            self.trigger_goodnight(ctx);
+        }
+    }
+
+    fn render_gear_icon_btn(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        rect: Rect,
+        id: &str,
+    ) {
+        let on = self.active_tab == ActiveTab::Settings;
+        let resp = icon_button(ui, rect, id, pal, on);
         draw_gear_icon(
             ui.painter(),
-            gear_rect.center(),
-            if gear_on {
+            rect.center(),
+            if on {
                 pal.action
-            } else if gear_resp.hovered() {
+            } else if resp.hovered() {
                 pal.ink
             } else {
                 pal.ink_muted
             },
         );
-        if gear_on {
-            let ul = Rect::from_min_max(
-                Pos2::new(gear_rect.left() + 2.0, bar.bottom() - 2.0),
-                Pos2::new(gear_rect.right() - 2.0, bar.bottom()),
-            );
-            ui.painter().rect_filled(ul, Rounding::same(1.0), pal.action);
-        }
-        let settings_key = if self.settings.sys_addon { "5" } else { "3" };
-        if gear_resp
-            .on_hover_text(format!("{} ({})", t("Einstellungen", "Settings"), settings_key))
+        if resp
+            .on_hover_text(t("Einstellungen", "Settings"))
             .clicked()
         {
             self.switch_tab(ActiveTab::Settings);
         }
-
-        // Pin + Close
-        self.render_pin_and_close(ui, ctx, pal, pin_rect, close_rect);
     }
 
-    // =========================================================================
-    // SHARED HELPERS (Pin/Close, Tab Dispatcher, Claude Dock)
-    // =========================================================================
+    fn render_quit_icon_btn(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        rect: Rect,
+        id: &str,
+    ) {
+        let resp = ui
+            .interact(rect, egui::Id::new(id), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if resp.hovered() || resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                pal.danger
+                    .gamma_multiply(if pal.is_light { 0.11 } else { 0.14 }),
+            );
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(RADIUS_CONTROL),
+                Stroke::new(1.0_f32, pal.action),
+            );
+        }
+        draw_power_icon(
+            ui.painter(),
+            rect.center(),
+            12.0,
+            if resp.hovered() {
+                pal.danger
+            } else {
+                pal.ink_muted
+            },
+        );
+        if resp
+            .on_hover_text(t("Strom-Widget beenden", "Quit Strom-Widget"))
+            .clicked()
+        {
+            self.shutdown_cleanly();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn render_pin_and_close(
         &mut self,
         ui: &mut egui::Ui,
@@ -1467,6 +1688,88 @@ mod tests {
                 "Claude dock ({measured_h:.1}px) exceeded reserve ({reserve:.1}px)!"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pulse_horizon_and_drilldown_topbars_fit_and_reserve_claude_dock() {
+        let _lock = crate::i18n::test_locale_lock();
+        let prev_en = crate::i18n::is_en();
+        let (mut app, dir) = make_test_app("shell-topbars");
+        let ctx = egui::Context::default();
+        StromWidgetApp::configure_fonts(&ctx);
+
+        for en in [false, true] {
+            crate::i18n::set_en(en);
+            for (skin, w, h, tab) in [
+                ("pulse", 596.0_f32, 536.0_f32, ActiveTab::Live),
+                ("pulse_light", 596.0, 536.0, ActiveTab::Sessions),
+                ("horizon", 804.0, 316.0, ActiveTab::Live),
+                ("horizon_light", 804.0, 520.0, ActiveTab::System),
+                ("horizon", 666.0, 316.0, ActiveTab::Live),
+            ] {
+                app.settings.theme = skin.to_string();
+                app.active_tab = tab;
+                app.claude_bar_open = false;
+                let pal = ThemePalette::for_id(skin);
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().fill(pal.ground))
+                            .show(ctx, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                app.render_expanded_flyout(ui, ctx, &pal);
+                            });
+                    },
+                );
+                assert!(
+                    !out.shapes.is_empty(),
+                    "empty shell shapes for skin={skin} tab={tab:?} en={en}"
+                );
+            }
+
+            // Claude dock reserve on Pulse (`596 x 536`) and Horizon drill-down (`804 x 520`)
+            app.claude_bar_open = true;
+            *app.claude_status.lock().unwrap() = ClaudeStatus::Done {
+                label: "Q".into(),
+                answer: "Power usage steady at 175 W.".into(),
+            };
+            let reserve = claude_dock_reserve(true, true);
+            for (skin, w, h, tab) in [
+                ("pulse", 596.0_f32, 536.0_f32, ActiveTab::Live),
+                ("horizon", 804.0, 520.0, ActiveTab::System),
+            ] {
+                app.settings.theme = skin.to_string();
+                app.active_tab = tab;
+                let pal = ThemePalette::for_id(skin);
+                let mut bottom = 0.0_f32;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().fill(pal.ground))
+                            .show(ctx, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                app.render_expanded_flyout(ui, ctx, &pal);
+                                bottom = ui.min_rect().bottom();
+                            });
+                    },
+                );
+                assert!(
+                    bottom <= h + 1.0,
+                    "shell+claude overflowed on {skin} ({w}x{h}, reserve={reserve}): {bottom:.1} > {h:.1}"
+                );
+            }
+        }
+
+        crate::i18n::set_en(prev_en);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
