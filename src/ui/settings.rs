@@ -1,6 +1,6 @@
-//! Settings page: placement & appearance (7 Nativ+ skins with live resize & visuals sync),
-//! tariff & budget, PSU 80 PLUS profile, high-wattage alert, active monitor auto-detection
-//! (`QueryDisplayConfig`), and OAuth-safe Web-UI probing toggle.
+//! Settings page: placement & appearance (5 Nativ+ skins with 2-row pill selector, live resize &
+//! visuals sync), tariff & budget, PSU 80 PLUS profile, high-wattage alert, active monitor
+//! auto-detection (`QueryDisplayConfig`), and OAuth-safe Web-UI probing toggle.
 
 use crate::format::fmt_dec;
 use crate::i18n::t;
@@ -54,7 +54,71 @@ fn settings_heading(ui: &mut egui::Ui, pal: &ThemePalette, title: &str) {
     ui.add_space(4.0);
 }
 
+/// Returns `true` when the normalized skin uses the light palette (`pulse_light` / `horizon_light`).
+pub(crate) fn is_light_skin(id: &str) -> bool {
+    matches!(
+        theme::normalize_theme_id(id),
+        "pulse_light" | "horizon_light"
+    )
+}
+
+/// Resolves the canonical skin ID when switching layout families (`Pulse` / `Horizon` / `Label`),
+/// preserving Dark/Light mode between `Pulse` and `Horizon`.
+pub(crate) fn select_skin_layout(current_theme: &str, target: SkinLayout) -> &'static str {
+    let light = is_light_skin(current_theme);
+    match target {
+        SkinLayout::Pulse => {
+            if light {
+                "pulse_light"
+            } else {
+                "pulse"
+            }
+        }
+        SkinLayout::Horizon => {
+            if light {
+                "horizon_light"
+            } else {
+                "horizon"
+            }
+        }
+        SkinLayout::Label => "label",
+    }
+}
+
+/// Resolves the canonical skin ID when toggling Dark/Light mode for `Pulse` or `Horizon`
+/// (`Label` keeps its fixed EU Energy Label appearance).
+pub(crate) fn select_skin_light(current_theme: &str, light: bool) -> &'static str {
+    match theme::skin_layout(current_theme) {
+        SkinLayout::Pulse => {
+            if light {
+                "pulse_light"
+            } else {
+                "pulse"
+            }
+        }
+        SkinLayout::Horizon => {
+            if light {
+                "horizon_light"
+            } else {
+                "horizon"
+            }
+        }
+        SkinLayout::Label => "label",
+    }
+}
+
 impl StromWidgetApp {
+    fn apply_theme_selection(&mut self, ctx: &egui::Context, id: &'static str) {
+        self.settings.theme = id.to_string();
+        let next_pal = ThemePalette::for_id(id);
+        theme::set_brand(theme::is_brand_theme(id));
+        theme::apply_visuals(ctx, &next_pal);
+        self.applied_theme_id = id.to_string();
+        self.save_settings_now();
+        self.sync_sensor_flags(false);
+        self.sync_window_geometry(ctx, true);
+    }
+
     // =========================================================================
     // TAB 5: SETTINGS (Einstellungen)
     // =========================================================================
@@ -93,43 +157,115 @@ impl StromWidgetApp {
         // ---------------------------------------------------------------------
         settings_heading(ui, pal, t("Position & Darstellung", "Placement & appearance"));
         card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-            // Skin selector right at top for instant visual discovery
-            ui.horizontal(|ui| {
+            // 2-row 1-click Layout / Appearance pill selector right at top
+            let active_id = theme::normalize_theme_id(&self.settings.theme);
+            let active_layout = theme::skin_layout(active_id);
+            let active_light = is_light_skin(active_id);
+            let layout_choices = [
+                (SkinLayout::Pulse, "Pulse (Bento)"),
+                (SkinLayout::Horizon, "Horizon (Panorama)"),
+                (SkinLayout::Label, "EU-Label"),
+            ];
+            let mut next_theme: Option<&'static str> = None;
+
+            if compact {
                 ui.label(
-                    RichText::new(t("Design / Skin", "Design / skin"))
+                    RichText::new(t("Layout", "Layout"))
                         .font(font_semi(TYPE_SM))
                         .color(pal.ink),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let active_id = theme::normalize_theme_id(&self.settings.theme);
-                    let current_name = theme::theme_label(active_id);
-                    let mut selected_theme: Option<&'static str> = None;
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(current_name)
-                        .show_ui(ui, |ui| {
-                            for &id in THEMES {
-                                let name = theme::theme_label(id);
-                                if ui.selectable_label(active_id == id, name).clicked() {
-                                    selected_theme = Some(id);
-                                }
-                            }
-                        });
-                    if let Some(id) = selected_theme {
-                        self.settings.theme = id.to_string();
-                        let next_pal = ThemePalette::for_id(id);
-                        theme::set_brand(theme::is_brand_theme(id));
-                        theme::apply_visuals(ctx, &next_pal);
-                        self.applied_theme_id = id.to_string();
-                        self.save_settings_now();
-                        self.sync_window_geometry(ctx, true);
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (target, lbl) in layout_choices {
+                        let on = active_layout == target;
+                        let target_id = select_skin_layout(active_id, target);
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(theme::theme_label(target_id))
+                            .clicked()
+                        {
+                            next_theme = Some(target_id);
+                        }
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Layout", "Layout"))
+                            .font(font_semi(TYPE_SM))
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (target, lbl) in layout_choices.into_iter().rev() {
+                            let on = active_layout == target;
+                            let target_id = select_skin_layout(active_id, target);
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(theme::theme_label(target_id))
+                                .clicked()
+                            {
+                                next_theme = Some(target_id);
+                            }
+                        }
+                    });
+                });
+            }
+
+            if active_layout != SkinLayout::Label {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("Darstellung", "Appearance"))
+                            .font(font_ui(TYPE_SM))
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (want_light, lbl) in [
+                            (true, t("Hell", "Light")),
+                            (false, t("Dunkel", "Dark")),
+                        ] {
+                            let on = active_light == want_light;
+                            let target_id = select_skin_light(active_id, want_light);
+                            if ui
+                                .add(toggle_btn(lbl, on, pal))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(theme::theme_label(target_id))
+                                .clicked()
+                            {
+                                next_theme = Some(target_id);
+                            }
+                        }
+                    });
+                });
+            }
+
+            if let Some(id) = next_theme {
+                self.apply_theme_selection(ctx, id);
+            }
+
+            ui.add_space(3.0);
+            let cur_id = theme::normalize_theme_id(&self.settings.theme);
+            let skin_idx = THEMES
+                .iter()
+                .position(|&id| id == cur_id)
+                .map(|i| i + 1)
+                .unwrap_or(1);
             ui.label(
                 RichText::new(i18n::skin_subtitle(&self.settings.theme))
                     .font(font_ui(TYPE_XS))
                     .color(pal.ink_muted),
-            );
+            )
+            .on_hover_text(format!(
+                "{} ({}/{})",
+                theme::theme_label(cur_id),
+                skin_idx,
+                THEMES.len()
+            ));
             ui.add_space(7.0);
             draw_hairline(ui, pal);
             ui.add_space(7.0);
@@ -693,7 +829,7 @@ impl StromWidgetApp {
         );
         card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
             // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
-            let note_w = if compact { 68.0 } else { 88.0 };
+            let note_w = if compact { 78.0 } else { 88.0 };
             let input_w = if compact { 58.0 } else { 72.0 };
 
             // Electricity price
@@ -1239,11 +1375,23 @@ impl StromWidgetApp {
                         .push(format!("{:.0}", self.settings.monitors[i].w));
                 }
                 let m_name = self.settings.monitors[i].name.clone();
+                let m_label = tr!("Monitor: {}", "Monitor: {}", m_name);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr!("Monitor: {}", "Monitor: {}", m_name))
-                            .font(font_ui(TYPE_SM))
-                            .color(pal.ink),
+                    let max_lbl_w = (ui.available_width() - note_w - input_w - 20.0).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(max_lbl_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&m_label)
+                                        .font(font_ui(TYPE_SM))
+                                        .color(pal.ink),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&m_label);
+                        },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.allocate_ui_with_layout(
@@ -1468,5 +1616,47 @@ impl StromWidgetApp {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skin_selector_switches_layout_and_light_mode_preserving_state() {
+        // Required sequence:
+        // Pulse Dark -> Horizon Dark -> Horizon Light -> Pulse Light -> Label -> Pulse Dark
+        let mut cur = "pulse";
+        assert!(!is_light_skin(cur));
+
+        cur = select_skin_layout(cur, SkinLayout::Horizon);
+        assert_eq!(cur, "horizon");
+        assert!(!is_light_skin(cur));
+
+        cur = select_skin_light(cur, true);
+        assert_eq!(cur, "horizon_light");
+        assert!(is_light_skin(cur));
+
+        cur = select_skin_layout(cur, SkinLayout::Pulse);
+        assert_eq!(cur, "pulse_light");
+        assert!(is_light_skin(cur));
+
+        cur = select_skin_layout(cur, SkinLayout::Label);
+        assert_eq!(cur, "label");
+        assert!(!is_light_skin(cur));
+
+        // Toggling light mode while on EU-Label stays safely on EU-Label.
+        assert_eq!(select_skin_light(cur, true), "label");
+        assert_eq!(select_skin_light(cur, false), "label");
+
+        cur = select_skin_layout(cur, SkinLayout::Pulse);
+        assert_eq!(cur, "pulse");
+        assert!(!is_light_skin(cur));
+
+        // Legacy theme IDs normalize before switching.
+        assert_eq!(select_skin_layout("cockpit_light", SkinLayout::Pulse), "pulse_light");
+        assert_eq!(select_skin_layout("instrument", SkinLayout::Horizon), "horizon");
+        assert_eq!(select_skin_light("brand", true), "pulse_light");
     }
 }
