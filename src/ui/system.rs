@@ -818,9 +818,7 @@ fn render_port_list(
             // Soft row hover highlight without individual box borders
             let ptr_in_row = row_resp.hovered()
                 || open_resp.as_ref().is_some_and(|r| r.hovered())
-                || ui
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| row_rect.contains(p));
+                || ui.rect_contains_pointer(row_rect);
             if ptr_in_row {
                 ui.painter().rect_filled(
                     row_rect,
@@ -1022,7 +1020,6 @@ fn pill_segmented(
     );
     ui.painter()
         .rect_filled(outer, Rounding::same(RADIUS_PILL), pal.input_ground);
-    let soft_a = if pal.is_light { 0.12 } else { 0.16 };
     let mut x = outer.left() + 2.0;
     let mut clicked = None;
     for (i, (g, bw)) in galleys.into_iter().zip(widths).enumerate() {
@@ -1032,11 +1029,20 @@ fn pill_segmented(
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = i == selected;
         if active {
-            ui.painter().rect_filled(
-                r,
-                Rounding::same(RADIUS_PILL),
-                pal.action.gamma_multiply(soft_a),
-            );
+            if pal.is_light {
+                ui.painter().rect(
+                    r,
+                    Rounding::same(RADIUS_PILL),
+                    pal.card,
+                    Stroke::new(1.0_f32, pal.rule),
+                );
+            } else {
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::same(RADIUS_PILL),
+                    pal.action.gamma_multiply(0.16),
+                );
+            }
         } else if resp.hovered() {
             ui.painter()
                 .rect_filled(r, Rounding::same(RADIUS_PILL), pal.hover);
@@ -1695,11 +1701,7 @@ fn render_proc_action_drawer(
                                 .font(font_semi(TYPE_XS))
                                 .color(if protected { pal.ink_faint } else { pal.danger }),
                         )
-                        .fill(if protected {
-                            pal.card
-                        } else {
-                            pal.danger.gamma_multiply(if pal.is_light { 0.10 } else { 0.14 })
-                        })
+                        .fill(pal.card)
                         .stroke(if protected {
                             Stroke::NONE
                         } else {
