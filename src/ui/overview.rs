@@ -118,7 +118,6 @@ impl EnergyPart {
 
 /// Active segment inside Horizon's right-hand overview column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Consumed in Wave 2 (STROM-103 horizon.rs)
 pub(crate) enum HorizonRightTab {
     #[default]
     Apps,
@@ -128,7 +127,6 @@ pub(crate) enum HorizonRightTab {
 
 /// Lightweight preview row shared between Pulse's Bento tile and Horizon's Apps list.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Consumed in Wave 2 (STROM-102/103)
 pub(crate) struct TopConsumerPreview {
     pub name: String,
     pub count: usize,
@@ -258,7 +256,7 @@ pub(crate) fn render_compact_sparkline_15m(
     let avail_w = ui.available_width().max(60.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::hover());
 
-    let pts: Vec<(u64, f64)> = {
+    let raw_pts: Vec<(u64, f64)> = {
         let mgr = app.session_mgr.lock().unwrap_or_else(|e| e.into_inner());
         let cutoff = mgr
             .live
@@ -275,13 +273,13 @@ pub(crate) fn render_compact_sparkline_15m(
     let painter = ui.painter();
     let plot = rect.shrink2(Vec2::new(2.0, 8.0));
 
-    if pts.len() < 2 {
+    if raw_pts.len() < 2 {
         let y_mid = plot.center().y;
         painter.line_segment(
             [Pos2::new(plot.left(), y_mid), Pos2::new(plot.right(), y_mid)],
             Stroke::new(1.0_f32, pal.rule_strong),
         );
-        let msg = if pts.is_empty() {
+        let msg = if raw_pts.is_empty() {
             t("Warte auf Messwerte ...", "Waiting for samples ...")
         } else {
             t("Erfasse Verlauf ...", "Collecting samples ...")
@@ -296,13 +294,43 @@ pub(crate) fn render_compact_sparkline_15m(
         return;
     }
 
+    // Smooth high-frequency 1 s samples into <= 36 calm buckets while keeping true peak & live end.
+    const MAX_BUCKETS: usize = 36;
+    let avg_w = raw_pts.iter().map(|&(_, w)| w).sum::<f64>() / raw_pts.len() as f64;
+    let raw_peak_idx = raw_pts
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let pts: Vec<(u64, f64)> = if raw_pts.len() <= MAX_BUCKETS {
+        raw_pts
+    } else {
+        let n = raw_pts.len();
+        let mut out = Vec::with_capacity(MAX_BUCKETS);
+        for b in 0..MAX_BUCKETS {
+            let start = (b * n) / MAX_BUCKETS;
+            let end = (((b + 1) * n) / MAX_BUCKETS).max(start + 1).min(n);
+            if b + 1 == MAX_BUCKETS {
+                out.push(raw_pts[n - 1]);
+            } else if raw_peak_idx >= start && raw_peak_idx < end {
+                out.push(raw_pts[raw_peak_idx]);
+            } else {
+                let slice = &raw_pts[start..end];
+                let mid_t = slice[slice.len() / 2].0;
+                let mean_w = slice.iter().map(|&(_, w)| w).sum::<f64>() / slice.len() as f64;
+                out.push((mid_t, mean_w));
+            }
+        }
+        out
+    };
+
     let t0 = pts.first().unwrap().0;
     let t1 = pts.last().unwrap().0;
     let t_span = t1.saturating_sub(t0).max(1) as f64;
 
     let mut min_w = f64::MAX;
     let mut max_w = f64::MIN;
-    let mut sum_w = 0.0_f64;
     let mut peak_idx = 0usize;
     for (i, &(_, w)) in pts.iter().enumerate() {
         if w < min_w {
@@ -312,9 +340,7 @@ pub(crate) fn render_compact_sparkline_15m(
             max_w = w;
             peak_idx = i;
         }
-        sum_w += w;
     }
-    let avg_w = sum_w / pts.len() as f64;
     let lo = (min_w * 0.88).max(0.0);
     let hi = (max_w * 1.12).max(lo + 20.0);
     let span_w = (hi - lo).max(1.0);
@@ -373,15 +399,6 @@ pub(crate) fn render_compact_sparkline_15m(
         painter.circle_filled(live_pt, 3.5, pal.action);
         painter.circle_stroke(live_pt, 3.5, Stroke::new(1.2_f32, pal.card));
     }
-
-    // Quiet avg label top-right
-    painter.text(
-        Pos2::new(plot.right(), (avg_y - 2.0).max(rect.top() + 14.0)),
-        Align2::RIGHT_BOTTOM,
-        format!("\u{00d8} {:.0} W", avg_w),
-        font_ui(TYPE_XS),
-        pal.ink_faint,
-    );
 
     // Interactive hover crosshair + compact tooltip
     if let Some(pointer) = resp.hover_pos() {

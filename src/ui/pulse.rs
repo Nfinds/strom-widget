@@ -6,8 +6,8 @@ use crate::format::{fmt_dur, fmt_euro, fmt_money_ct, fmt_rate_brief};
 use crate::i18n::t;
 use crate::power::class_of;
 use crate::theme::{
-    font_mono, font_semi, font_ui, number_color, ThemePalette, RADIUS_CARD, RADIUS_PILL,
-    TYPE_HERO, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
+    draw_top_sheen, font_mono, font_semi, font_ui, number_color, ThemePalette, RADIUS_CARD,
+    RADIUS_PILL, TYPE_HERO, TYPE_MD, TYPE_SM, TYPE_XL, TYPE_XS,
 };
 use crate::ui::overview::{
     collect_top_consumers, render_compact_alert_strip, render_compact_sparkline_15m,
@@ -84,13 +84,17 @@ fn allocate_bento_tile(
     }
     let hovered = clickable && resp.hovered();
     let bg = if hovered { pal.hover } else { pal.card };
-    let border = if hovered { pal.rule_strong } else { pal.rule };
-    ui.painter().rect(
-        rect,
-        Rounding::same(RADIUS_CARD),
-        bg,
-        Stroke::new(1.0_f32, border),
-    );
+    let stroke = if hovered {
+        Stroke::new(1.0_f32, pal.rule_strong)
+    } else if pal.is_light {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 23, 29, 16))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(rect, Rounding::same(RADIUS_CARD), bg, stroke);
+    if !hovered {
+        draw_top_sheen(ui.painter(), rect, RADIUS_CARD, pal.top_sheen);
+    }
     let inner = rect.shrink2(Vec2::new(13.0, 11.0));
     (rect, resp, inner)
 }
@@ -156,10 +160,12 @@ fn draw_tile_header(
     let cy = inner.top() + hdr_h * 0.5;
     let mg = painter.layout_no_wrap(meta.to_string(), font_ui(TYPE_XS), meta_col);
     let mw = mg.size().x;
+    let base_clip = painter.clip_rect();
     let title_clip = Rect::from_min_max(
         inner.min,
         Pos2::new((inner.right() - mw - 8.0).max(inner.left() + 40.0), inner.top() + hdr_h + 2.0),
-    );
+    )
+    .intersect(base_clip);
     painter.with_clip_rect(title_clip).text(
         Pos2::new(inner.left(), cy),
         Align2::LEFT_CENTER,
@@ -170,7 +176,8 @@ fn draw_tile_header(
     let meta_clip = Rect::from_min_max(
         Pos2::new((inner.right() - mw).max(inner.left() + 60.0), inner.top()),
         Pos2::new(inner.right(), inner.top() + hdr_h + 2.0),
-    );
+    )
+    .intersect(base_clip);
     painter.with_clip_rect(meta_clip).galley(
         Pos2::new(inner.right() - mw, cy - mg.size().y * 0.5),
         mg,
@@ -260,7 +267,7 @@ impl StromWidgetApp {
             let mut spike_clicked = false;
             {
                 let mut cui = left.new_child(egui::UiBuilder::new().max_rect(t1_inner));
-                cui.set_clip_rect(t1_inner);
+                cui.set_clip_rect(t1_inner.intersect(left.clip_rect()));
                 cui.spacing_mut().item_spacing.y = 0.0;
 
                 let avg_txt = snap
@@ -332,11 +339,13 @@ impl StromWidgetApp {
                     let sp_g = cui
                         .painter()
                         .layout_no_wrap(sp_txt, font_semi(TYPE_XS), sp_col);
-                    cui.painter().with_clip_rect(sp_rect).galley(
-                        Pos2::new(sp_rect.right() - sp_g.size().x.min(draw_w), fcy - sp_g.size().y * 0.5),
-                        sp_g,
-                        sp_col,
-                    );
+                    cui.painter()
+                        .with_clip_rect(sp_rect.intersect(cui.clip_rect()))
+                        .galley(
+                            Pos2::new(sp_rect.right() - sp_g.size().x.min(draw_w), fcy - sp_g.size().y * 0.5),
+                            sp_g,
+                            sp_col,
+                        );
                     if sp_resp.hovered() {
                         cui.painter().line_segment(
                             [
@@ -354,7 +363,8 @@ impl StromWidgetApp {
                     let sess_clip = Rect::from_min_max(
                         foot_rect.min,
                         Pos2::new((sp_rect.left() - 6.0).max(foot_rect.left() + 40.0), foot_rect.bottom()),
-                    );
+                    )
+                    .intersect(cui.clip_rect());
                     cui.painter().with_clip_rect(sess_clip).text(
                         Pos2::new(foot_rect.left(), fcy),
                         Align2::LEFT_CENTER,
@@ -371,7 +381,8 @@ impl StromWidgetApp {
                     let sess_clip = Rect::from_min_max(
                         foot_rect.min,
                         Pos2::new((foot_rect.right() - zw - 6.0).max(foot_rect.left() + 40.0), foot_rect.bottom()),
-                    );
+                    )
+                    .intersect(cui.clip_rect());
                     cui.painter().with_clip_rect(sess_clip).text(
                         Pos2::new(foot_rect.left(), fcy),
                         Align2::LEFT_CENTER,
@@ -396,7 +407,7 @@ impl StromWidgetApp {
                 allocate_bento_tile(right, egui::Id::new("pulse_tile_consumers"), row1_h, pal, true);
             {
                 let mut cui = right.new_child(egui::UiBuilder::new().max_rect(t2_inner));
-                cui.set_clip_rect(t2_inner);
+                cui.set_clip_rect(t2_inner.intersect(right.clip_rect()));
                 cui.spacing_mut().item_spacing.y = 0.0;
 
                 let hdr_bottom = draw_tile_header(
@@ -482,7 +493,8 @@ impl StromWidgetApp {
                         let name_clip = Rect::from_min_max(
                             Pos2::new(row_rect.left(), row_rect.top()),
                             Pos2::new(row_rect.left() + name_max_w, row_rect.top() + 18.0),
-                        );
+                        )
+                        .intersect(cui.clip_rect());
                         cui.painter().with_clip_rect(name_clip).galley(
                             Pos2::new(row_rect.left(), text_y - ng.size().y * 0.5),
                             ng,
@@ -542,7 +554,7 @@ impl StromWidgetApp {
             let mut set_budget_clicked = false;
             {
                 let mut cui = left.new_child(egui::UiBuilder::new().max_rect(t3_inner));
-                cui.set_clip_rect(t3_inner);
+                cui.set_clip_rect(t3_inner.intersect(left.clip_rect()));
                 cui.spacing_mut().item_spacing.y = 0.0;
 
                 let hdr_cy = t3_inner.top() + 9.0;
@@ -709,7 +721,7 @@ impl StromWidgetApp {
             let mut nested_port_action = false;
             {
                 let mut cui = right.new_child(egui::UiBuilder::new().max_rect(t4_inner));
-                cui.set_clip_rect(t4_inner);
+                cui.set_clip_rect(t4_inner.intersect(right.clip_rect()));
                 cui.spacing_mut().item_spacing.y = 0.0;
 
                 if self.settings.sys_addon {
@@ -804,27 +816,19 @@ impl StromWidgetApp {
                                     name_raw, item.host_port, item.pid
                                 ));
                             let p_bg = if p_resp.hovered() {
-                                pal.card
+                                pal.hover
                             } else {
                                 pal.input_ground
                             };
-                            let p_border = if p_resp.hovered() {
-                                pal.rule_strong
-                            } else {
-                                pal.rule
-                            };
-                            cui.painter().rect(
-                                p_rect,
-                                Rounding::same(RADIUS_PILL),
-                                p_bg,
-                                Stroke::new(1.0_f32, p_border),
-                            );
+                            cui.painter()
+                                .rect_filled(p_rect, Rounding::same(RADIUS_PILL), p_bg);
                             let clip_w = (p_rect.right() - 8.0 - pg.size().x - 4.0 - (p_rect.left() + 8.0))
                                 .max(12.0);
                             let name_clip = Rect::from_min_max(
                                 Pos2::new(p_rect.left() + 8.0, p_rect.top()),
                                 Pos2::new(p_rect.left() + 8.0 + clip_w, p_rect.bottom()),
-                            );
+                            )
+                            .intersect(cui.clip_rect());
                             cui.painter().with_clip_rect(name_clip).galley(
                                 Pos2::new(p_rect.left() + 8.0, p_rect.center().y - ng.size().y * 0.5),
                                 ng,
@@ -870,15 +874,14 @@ impl StromWidgetApp {
                                     .interact(mr, egui::Id::new("pulse_port_more"), Sense::click())
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(t("Alle Ports anzeigen", "Show all ports"));
-                                cui.painter().rect(
+                                cui.painter().rect_filled(
                                     mr,
                                     Rounding::same(RADIUS_PILL),
                                     if m_resp.hovered() {
-                                        pal.card
+                                        pal.hover
                                     } else {
                                         pal.input_ground
                                     },
-                                    Stroke::new(1.0_f32, pal.rule),
                                 );
                                 cui.painter().galley(
                                     mr.center() - mg.size() * 0.5,
@@ -934,7 +937,8 @@ impl StromWidgetApp {
                     let rate_clip = Rect::from_min_max(
                         foot_rect.min,
                         Pos2::new((net_rect.left() - 6.0).max(foot_rect.left() + 40.0), foot_rect.bottom()),
-                    );
+                    )
+                    .intersect(cui.clip_rect());
                     cui.painter().with_clip_rect(rate_clip).text(
                         Pos2::new(foot_rect.left(), fcy),
                         Align2::LEFT_CENTER,
@@ -1004,9 +1008,14 @@ impl StromWidgetApp {
         month_proj_ct: f64,
     ) {
         let w = ui.available_width().max(120.0);
-        egui::Frame::none()
+        let hero_stroke = if pal.is_light {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 23, 29, 16))
+        } else {
+            Stroke::NONE
+        };
+        let hero_resp = egui::Frame::none()
             .fill(pal.card)
-            .stroke(Stroke::new(1.0_f32, pal.rule))
+            .stroke(hero_stroke)
             .rounding(Rounding::same(RADIUS_CARD))
             .inner_margin(egui::Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
@@ -1038,6 +1047,7 @@ impl StromWidgetApp {
                     month_proj_ct,
                 );
             });
+        draw_top_sheen(ui.painter(), hero_resp.response.rect, RADIUS_CARD, pal.top_sheen);
     }
 
     /// Single-row interactive 4-part legend (`CPU`, `GPU`, `Monitore`, `System & PSU`).
@@ -1171,10 +1181,12 @@ impl StromWidgetApp {
             ui.painter().circle_filled(Pos2::new(dot_x, cy), 3.5, dot_col);
 
             let text_left = ir.left() + 17.0;
+            let base_clip = ui.clip_rect();
             let inner_clip = Rect::from_min_max(
                 Pos2::new(text_left, ir.top()),
                 Pos2::new((ir.right() - 4.0).max(text_left + 8.0), ir.bottom()),
-            );
+            )
+            .intersect(base_clip);
             let wg = ui
                 .painter()
                 .layout_no_wrap(watt_txt, font_semi(TYPE_SM), val_col);
@@ -1185,7 +1197,8 @@ impl StromWidgetApp {
             let lbl_clip = Rect::from_min_max(
                 inner_clip.min,
                 Pos2::new((inner_clip.right() - ww - 4.0).max(inner_clip.left()), inner_clip.bottom()),
-            );
+            )
+            .intersect(base_clip);
             ui.painter().with_clip_rect(lbl_clip).galley(
                 Pos2::new(text_left, cy - lg.size().y * 0.5),
                 lg,

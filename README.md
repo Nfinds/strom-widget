@@ -25,7 +25,7 @@
 - **Process manager &amp; safe local ports.** Sort or end processes and open local dev servers in one click without interfering with OAuth logins.
 - **Tiny footprint &amp; local AI (`--mcp`).** Uses ~11 MB RAM and zero GPU wakeups while collapsed, and ships a read-only `--mcp` server for Claude, Cursor, or any MCP client.
 
-<p align="center"><img src="docs/img/tabs.png" alt="Click any pill to open the full panel: Now, History, and System tabs"></p>
+<p align="center"><img src="docs/img/tabs.png" alt="Click any pill to open Pulse (zero-scroll Bento overview), History, System, or Horizon (flat panorama dock in Dark and Light)"></p>
 
 <details>
 <summary><b>Install, verify &amp; remove</b></summary>
