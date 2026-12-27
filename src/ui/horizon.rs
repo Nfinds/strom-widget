@@ -378,7 +378,11 @@ impl StromWidgetApp {
                 .iter()
                 .filter(|s| s.t >= cutoff && s.w.is_finite() && s.w >= 0.0)
                 .fold((0.0_f64, 0usize), |(acc, n), s| (acc + s.w, n + 1));
-            (count > 0).then(|| sum / count as f64)
+            if count > 0 {
+                Some(sum / count as f64)
+            } else {
+                None
+            }
         };
         let snap = self.live_session_snapshot();
         let avg_w = avg_15m.or(snap.canonical_avg_w).filter(|v| v.is_finite());

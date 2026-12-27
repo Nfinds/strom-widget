@@ -1007,8 +1007,8 @@ struct StromWidgetApp {
     chart_range_s: u64, // 900 (15m), 3600 (1h), 0 (Session)
     pinned_chart_moment: Option<PinnedChartMoment>,
     pub(crate) selected_energy_part: Option<ui::overview::EnergyPart>,
-    #[allow(dead_code)] // Consumed in Wave 2 (STROM-103 horizon.rs)
     pub(crate) horizon_right_tab: ui::overview::HorizonRightTab,
+    pub(crate) settings_section: ui::settings::SettingsSection,
     open_spike_idx: Option<usize>,
 
     // System tab filter, sort, actionable process manager state, scan & copy feedback
@@ -1786,6 +1786,7 @@ impl StromWidgetApp {
             pinned_chart_moment: None,
             selected_energy_part: None,
             horizon_right_tab: ui::overview::HorizonRightTab::default(),
+            settings_section: ui::settings::SettingsSection::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3438,6 +3439,7 @@ mod tests {
             pinned_chart_moment: None,
             selected_energy_part: None,
             horizon_right_tab: ui::overview::HorizonRightTab::default(),
+            settings_section: ui::settings::SettingsSection::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -3672,6 +3674,7 @@ mod tests {
             pinned_chart_moment: None,
             selected_energy_part: None,
             horizon_right_tab: ui::overview::HorizonRightTab::default(),
+            settings_section: ui::settings::SettingsSection::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,
@@ -4016,6 +4019,7 @@ mod tests {
             pinned_chart_moment: None,
             selected_energy_part: None,
             horizon_right_tab: ui::overview::HorizonRightTab::default(),
+            settings_section: ui::settings::SettingsSection::default(),
             open_spike_idx: None,
             sys_filter: String::new(),
             sys_port_filter: PortFilter::All,

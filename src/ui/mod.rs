@@ -12,7 +12,7 @@ pub(crate) mod live;
 mod net;
 pub(crate) mod overview;
 mod pulse;
-mod settings;
+pub(crate) mod settings;
 mod spikes;
 mod strip;
 mod summary;

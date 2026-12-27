@@ -1515,6 +1515,7 @@ pub(crate) fn make_test_app(tag: &str) -> (StromWidgetApp, std::path::PathBuf) {
         pinned_chart_moment: None,
         selected_energy_part: None,
         horizon_right_tab: crate::ui::overview::HorizonRightTab::default(),
+        settings_section: crate::ui::settings::SettingsSection::default(),
         open_spike_idx: None,
         sys_filter: String::new(),
         sys_port_filter: crate::PortFilter::All,

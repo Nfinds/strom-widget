@@ -1,18 +1,55 @@
-//! Settings page: placement & appearance (5 Nativ+ skins with 2-row pill selector, live resize &
-//! visuals sync), tariff & budget, PSU 80 PLUS profile, high-wattage alert, active monitor
-//! auto-detection (`QueryDisplayConfig`), and OAuth-safe Web-UI probing toggle.
+//! Modern 4-category Settings page matching the airy Pulse x Horizon visual language:
+//! 1. `Appearance` (default, zero-scroll): 3 visual miniature-wireframe Layout Cards (`Pulse`,
+//!    `Horizon`, `EU-Label`), Dark/Light + Language + Currency card, and Placement card.
+//! 2. `Taskbar`: Strip presets, modular pill toggles, size, strip theme, update cadence & opacity.
+//! 3. `Power & hardware`: Tariff, budget, watt alert, PSU 80 PLUS profile, LAN Smart Plug & displays.
+//! 4. `System`: System add-on, OAuth-safe Web-UI probing, always-on-top, autostart & optional Admin mode.
 
 use crate::format::fmt_dec;
 use crate::i18n::t;
 use crate::power::{parse_budget, parse_price, MonitorConfig, PSU_RATINGS};
 use crate::theme::{
-    card, draw_status_badge, font_mono, font_semi, font_ui, skin_layout, SkinLayout, StatusIcon,
-    ThemePalette, RADIUS_CONTROL, RADIUS_PILL, THEMES, TYPE_MD, TYPE_SM, TYPE_XS,
+    card, draw_status_badge, draw_top_sheen, font_mono, font_semi, font_ui, skin_layout,
+    SkinLayout, StatusIcon, ThemePalette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, THEMES,
+    TYPE_MD, TYPE_SM, TYPE_XS,
 };
 use crate::ui::live::psu_rating_label;
 use crate::ui::two_columns;
 use crate::{autostart, i18n, smartplug, theme, SmartPlugTestState, StromWidgetApp};
-use eframe::egui::{self, Align, Color32, CursorIcon, Layout, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Rounding, Sense,
+    Stroke, Vec2,
+};
+
+/// Top-level Settings category tabs so each page stays calm, airy, and scannable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsSection {
+    #[default]
+    Appearance,
+    Taskbar,
+    PowerHardware,
+    System,
+}
+
+impl SettingsSection {
+    pub(crate) const fn all() -> [SettingsSection; 4] {
+        [
+            SettingsSection::Appearance,
+            SettingsSection::Taskbar,
+            SettingsSection::PowerHardware,
+            SettingsSection::System,
+        ]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsSection::Appearance => t("Darstellung", "Appearance"),
+            SettingsSection::Taskbar => t("Taskleiste", "Taskbar"),
+            SettingsSection::PowerHardware => t("Strom & Hardware", "Power & hardware"),
+            SettingsSection::System => "System",
+        }
+    }
+}
 
 /// Calm borderless pill segment button consistent across all Settings groups.
 fn toggle_btn(lbl: &str, on: bool, pal: &ThemePalette) -> egui::Button<'static> {
@@ -33,7 +70,12 @@ fn toggle_btn(lbl: &str, on: bool, pal: &ThemePalette) -> egui::Button<'static> 
 }
 
 /// Calm borderless soft control button (`RADIUS_CONTROL`, `pal.input_ground`).
-fn soft_ctrl_btn(lbl: &str, fg: Color32, font: egui::FontId, pal: &ThemePalette) -> egui::Button<'static> {
+fn soft_ctrl_btn(
+    lbl: &str,
+    fg: Color32,
+    font: egui::FontId,
+    pal: &ThemePalette,
+) -> egui::Button<'static> {
     egui::Button::new(RichText::new(lbl.to_string()).font(font).color(fg))
         .fill(pal.input_ground)
         .stroke(Stroke::NONE)
@@ -44,14 +86,21 @@ fn draw_hairline(ui: &mut egui::Ui, pal: &ThemePalette) {
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     ui.painter().line_segment(
-        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+        [
+            Pos2::new(r.left(), r.center().y),
+            Pos2::new(r.right(), r.center().y),
+        ],
         Stroke::new(1.0_f32, pal.rule),
     );
 }
 
-fn settings_heading(ui: &mut egui::Ui, pal: &ThemePalette, title: &str) {
-    ui.label(RichText::new(title).font(font_semi(TYPE_MD)).color(pal.ink));
-    ui.add_space(4.0);
+fn group_label(ui: &mut egui::Ui, pal: &ThemePalette, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(font_semi(TYPE_XS))
+            .color(pal.ink_faint),
+    );
+    ui.add_space(6.0);
 }
 
 /// Returns `true` when the normalized skin uses the light palette (`pulse_light` / `horizon_light`).
@@ -107,8 +156,211 @@ pub(crate) fn select_skin_light(current_theme: &str, light: bool) -> &'static st
     }
 }
 
+/// Draws a sleek miniature schematic card representing `Pulse`, `Horizon`, or `EU-Label`.
+fn draw_layout_preview_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    target: SkinLayout,
+    active: bool,
+    pal: &ThemePalette,
+    id: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = ui
+        .interact(rect, egui::Id::new(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let hovered = resp.hovered();
+
+    let bg = if active {
+        pal.action
+            .gamma_multiply(if pal.is_light { 0.08 } else { 0.11 })
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.card
+    };
+    let stroke = if active {
+        Stroke::new(1.5_f32, pal.action)
+    } else if hovered {
+        Stroke::new(1.0_f32, pal.rule_strong)
+    } else if pal.is_light {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 23, 29, 18))
+    } else {
+        Stroke::NONE
+    };
+    let painter = ui.painter();
+    painter.rect(rect, Rounding::same(RADIUS_CARD), bg, stroke);
+    if !active && !hovered {
+        draw_top_sheen(painter, rect, RADIUS_CARD, pal.top_sheen);
+    }
+
+    // Miniature schematic viewport at top of card
+    let pad = 10.0_f32;
+    let frame = Rect::from_min_max(
+        Pos2::new(rect.left() + pad, rect.top() + pad),
+        Pos2::new(rect.right() - pad, rect.top() + 58.0),
+    );
+    let well = if pal.is_light {
+        pal.input_ground
+    } else {
+        pal.ground
+    };
+    painter.rect_filled(frame, Rounding::same(6.0), well);
+    let accent = if active { pal.action } else { pal.ink_faint };
+    let tile_fill = if pal.is_light {
+        Color32::WHITE
+    } else {
+        pal.input_ground
+    };
+
+    match target {
+        SkinLayout::Pulse => {
+            // Centered Pulse Bento silhouette: 1 top hero card + 2x2 bento grid
+            let box_w = (frame.width() * 0.62).clamp(48.0, 92.0);
+            let box_h = frame.height() - 10.0;
+            let bx = frame.center().x - box_w * 0.5;
+            let by = frame.top() + 5.0;
+            // Hero bar with colored flow strip
+            let hero = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(box_w, 13.0));
+            painter.rect_filled(hero, Rounding::same(3.0), tile_fill);
+            let flow = Rect::from_min_size(
+                Pos2::new(hero.left() + 4.0, hero.bottom() - 4.0),
+                Vec2::new((hero.width() - 8.0).max(8.0), 2.0),
+            );
+            painter.rect_filled(flow, Rounding::same(1.0), accent.gamma_multiply(0.85));
+            // 2x2 bento tiles below
+            let g = 3.0_f32;
+            let tw_l = (box_w - g) * 0.56;
+            let tw_r = box_w - g - tw_l;
+            let r1_y = hero.bottom() + g;
+            let r1_h = (box_h - 13.0 - g * 2.0) * 0.58;
+            let r2_y = r1_y + r1_h + g;
+            let r2_h = (by + box_h - r2_y).max(6.0);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx, r1_y), Vec2::new(tw_l, r1_h)),
+                Rounding::same(3.0),
+                tile_fill,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx + tw_l + g, r1_y), Vec2::new(tw_r, r1_h)),
+                Rounding::same(3.0),
+                tile_fill,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx, r2_y), Vec2::new(tw_l, r2_h)),
+                Rounding::same(3.0),
+                tile_fill,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx + tw_l + g, r2_y), Vec2::new(tw_r, r2_h)),
+                Rounding::same(3.0),
+                tile_fill,
+            );
+        }
+        SkinLayout::Horizon => {
+            // Ultra-flat 3-column wide dock anchored near bottom of preview well
+            let dock_w = (frame.width() - 14.0).max(56.0);
+            let dock_h = 22.0_f32;
+            let dx = frame.center().x - dock_w * 0.5;
+            let dy = frame.bottom() - dock_h - 9.0;
+            let dock = Rect::from_min_size(Pos2::new(dx, dy), Vec2::new(dock_w, dock_h));
+            painter.rect_filled(dock, Rounding::same(4.0), tile_fill);
+            let x1 = dock.left() + dock_w * 0.30;
+            let x2 = dock.left() + dock_w * 0.68;
+            painter.line_segment(
+                [Pos2::new(x1, dock.top() + 3.0), Pos2::new(x1, dock.bottom() - 3.0)],
+                Stroke::new(1.0_f32, pal.rule_strong),
+            );
+            painter.line_segment(
+                [Pos2::new(x2, dock.top() + 3.0), Pos2::new(x2, dock.bottom() - 3.0)],
+                Stroke::new(1.0_f32, pal.rule_strong),
+            );
+            // Tiny accent watt line in col 1 & wave bar in col 2
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(dock.left() + 4.0, dock.top() + 5.0), Vec2::new(12.0, 3.0)),
+                Rounding::same(1.5),
+                accent,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x1 + 5.0, dock.bottom() - 6.0), Vec2::new((x2 - x1 - 10.0).max(8.0), 2.5)),
+                Rounding::same(1.0),
+                accent.gamma_multiply(0.75),
+            );
+            // Subtle taskbar line beneath dock
+            painter.line_segment(
+                [
+                    Pos2::new(frame.left() + 8.0, frame.bottom() - 4.0),
+                    Pos2::new(frame.right() - 8.0, frame.bottom() - 4.0),
+                ],
+                Stroke::new(1.5_f32, pal.rule_strong),
+            );
+        }
+        SkinLayout::Label => {
+            // Classic EU Energy Label A-G stepped bars inside tall silhouette
+            let box_w = (frame.width() * 0.44).clamp(36.0, 62.0);
+            let box_h = frame.height() - 10.0;
+            let bx = frame.center().x - box_w * 0.5;
+            let by = frame.top() + 5.0;
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx, by), Vec2::new(box_w, box_h)),
+                Rounding::same(3.0),
+                tile_fill,
+            );
+            let cols = [pal.ok, pal.action, pal.warn, pal.danger];
+            for (i, &c) in cols.iter().enumerate() {
+                let frac = 0.42 + i as f32 * 0.16;
+                let bw = ((box_w - 8.0) * frac).max(8.0);
+                let ry = by + 6.0 + i as f32 * 6.5;
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(bx + 4.0, ry), Vec2::new(bw, 3.5)),
+                    Rounding::same(1.5),
+                    c.gamma_multiply(if active { 0.95 } else { 0.65 }),
+                );
+            }
+        }
+    }
+
+    // Card title + concise subtitle
+    let (title, sub) = match target {
+        SkinLayout::Pulse => ("Pulse", t("Bento · 596×536", "Bento · 596×536")),
+        SkinLayout::Horizon => ("Horizon", t("Panorama · 804×316", "Panorama · 804×316")),
+        SkinLayout::Label => ("EU-Label", t("Klassik · A–G", "Classic · A–G")),
+    };
+    let text_y = frame.bottom() + 13.0;
+    painter.text(
+        Pos2::new(rect.left() + pad, text_y),
+        Align2::LEFT_CENTER,
+        title,
+        font_semi(TYPE_MD),
+        if active { pal.action } else { pal.ink },
+    );
+    if active {
+        painter.circle_filled(Pos2::new(rect.right() - pad - 4.0, text_y), 3.5, pal.action);
+    }
+    painter.text(
+        Pos2::new(rect.left() + pad, text_y + 15.0),
+        Align2::LEFT_CENTER,
+        sub,
+        font_ui(TYPE_XS),
+        pal.ink_faint,
+    );
+
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            Rounding::same(RADIUS_CARD),
+            Stroke::new(1.0_f32, pal.action),
+        );
+    }
+    resp
+}
+
 impl StromWidgetApp {
     fn apply_theme_selection(&mut self, ctx: &egui::Context, id: &'static str) {
+        if theme::normalize_theme_id(&self.settings.theme) == id {
+            return;
+        }
         self.settings.theme = id.to_string();
         let next_pal = ThemePalette::for_id(id);
         theme::set_brand(theme::is_brand_theme(id));
@@ -120,7 +372,7 @@ impl StromWidgetApp {
     }
 
     // =========================================================================
-    // TAB 5: SETTINGS (Einstellungen)
+    // TAB 5: SETTINGS (Einstellungen — 4 Clean Categories)
     // =========================================================================
     pub(crate) fn render_tab_settings(
         &mut self,
@@ -128,107 +380,240 @@ impl StromWidgetApp {
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        if skin_layout(&self.settings.theme) == SkinLayout::Horizon {
-            // Cockpit 2-column form layout: Left = Appearance + System, Right = Tariff, Alerts & Hardware.
-            two_columns(ui, 0.50, 12.0, |left, right| {
-                self.render_settings_appearance(left, ctx, pal, true);
-                left.add_space(10.0);
-                self.render_settings_system(left, ctx, pal);
-                self.render_settings_tariff_hw(right, ctx, pal, true);
-            });
-        } else {
-            self.render_settings_appearance(ui, ctx, pal, false);
-            ui.add_space(12.0);
-            self.render_settings_tariff_hw(ui, ctx, pal, false);
-            ui.add_space(12.0);
-            self.render_settings_system(ui, ctx, pal);
+        self.render_settings_category_bar(ui, pal);
+        ui.add_space(12.0);
+
+        let wide = skin_layout(&self.settings.theme) == SkinLayout::Horizon;
+        match self.settings_section {
+            SettingsSection::Appearance => self.render_settings_page_appearance(ui, ctx, pal, wide),
+            SettingsSection::Taskbar => self.render_settings_page_taskbar(ui, ctx, pal, wide),
+            SettingsSection::PowerHardware => self.render_settings_page_power(ui, ctx, pal, wide),
+            SettingsSection::System => self.render_settings_page_system(ui, ctx, pal, wide),
         }
     }
 
-    fn render_settings_appearance(
+    /// Sleek 4-pill category switcher tray matching Horizon's `Apps | Ports | History` style.
+    fn render_settings_category_bar(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let w = ui.available_width().max(160.0);
+        let h = 32.0_f32;
+        let (tray, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        ui.painter()
+            .rect_filled(tray, Rounding::same(RADIUS_PILL), pal.input_ground);
+
+        let pad = 3.0_f32;
+        let inner = tray.shrink(pad);
+        let tabs = SettingsSection::all();
+        let widths: Vec<f32> = tabs
+            .iter()
+            .map(|&sec| {
+                ui.painter()
+                    .layout_no_wrap(sec.label().to_string(), font_semi(TYPE_SM), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+                    + 20.0
+            })
+            .collect();
+        let sum_w: f32 = widths.iter().sum::<f32>().max(1.0);
+        let mut x = inner.left();
+
+        for (&sec, &raw_w) in tabs.iter().zip(widths.iter()) {
+            let sw = (inner.width() * (raw_w / sum_w)).max(24.0);
+            let seg = Rect::from_min_size(
+                Pos2::new(x, inner.top()),
+                Vec2::new(sw.min(inner.right() - x).max(1.0), inner.height()),
+            );
+            let active = self.settings_section == sec;
+            let resp = ui
+                .interact(seg, egui::Id::new(("settings_sec", sec as u8)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if active {
+                ui.painter()
+                    .rect_filled(seg, Rounding::same(RADIUS_PILL), pal.card);
+                if pal.is_light {
+                    ui.painter().rect_stroke(
+                        seg,
+                        Rounding::same(RADIUS_PILL),
+                        Stroke::new(1.0_f32, pal.rule),
+                    );
+                }
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(seg, Rounding::same(RADIUS_PILL), pal.hover);
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    seg,
+                    Rounding::same(RADIUS_PILL),
+                    Stroke::new(1.0_f32, pal.action),
+                );
+            }
+            let fg = if active || resp.hovered() {
+                pal.ink
+            } else {
+                pal.ink_muted
+            };
+            let g = ui.painter().layout_no_wrap(
+                sec.label().to_string(),
+                if active {
+                    font_semi(TYPE_SM)
+                } else {
+                    font_ui(TYPE_SM)
+                },
+                fg,
+            );
+            let clip = seg.shrink2(Vec2::new(4.0, 0.0)).intersect(ui.clip_rect());
+            ui.painter()
+                .with_clip_rect(clip)
+                .galley(seg.center() - g.size() * 0.5, g, fg);
+            if resp.clicked() {
+                self.settings_section = sec;
+            }
+            x += sw;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 1: APPEARANCE (Visual Layout Cards + Theme & Region + Placement)
+    // -------------------------------------------------------------------------
+    fn render_settings_page_appearance(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         pal: &ThemePalette,
-        compact: bool,
+        wide: bool,
     ) {
-        // ---------------------------------------------------------------------
-        // SECTION 1: PLACEMENT & APPEARANCE
-        // ---------------------------------------------------------------------
-        settings_heading(ui, pal, t("Position & Darstellung", "Placement & appearance"));
-        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-            // 2-row 1-click Layout / Appearance pill selector right at top
-            let active_id = theme::normalize_theme_id(&self.settings.theme);
-            let active_layout = theme::skin_layout(active_id);
-            let active_light = is_light_skin(active_id);
-            let layout_choices = [
-                (SkinLayout::Pulse, "Pulse (Bento)"),
-                (SkinLayout::Horizon, "Horizon (Panorama)"),
-                (SkinLayout::Label, "EU-Label"),
-            ];
-            let mut next_theme: Option<&'static str> = None;
+        let active_id = theme::normalize_theme_id(&self.settings.theme);
+        let active_layout = theme::skin_layout(active_id);
+        let active_light = is_light_skin(active_id);
+        let mut next_theme: Option<&'static str> = None;
 
-            if compact {
+        // 1. Visual 3-card Layout Picker (Pulse | Horizon | EU-Label)
+        let skin_idx = THEMES
+            .iter()
+            .position(|&id| id == active_id)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t("DESIGN & LAYOUT", "DESIGN & LAYOUT"))
+                    .font(font_semi(TYPE_XS))
+                    .color(pal.ink_faint),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(t("Layout", "Layout"))
-                        .font(font_semi(TYPE_SM))
+                    RichText::new(i18n::skin_subtitle(&self.settings.theme))
+                        .font(font_ui(TYPE_XS))
+                        .color(pal.ink_muted),
+                )
+                .on_hover_text(format!(
+                    "{} ({}/{})",
+                    theme::theme_label(active_id),
+                    skin_idx,
+                    THEMES.len()
+                ));
+            });
+        });
+        ui.add_space(6.0);
+
+        let avail_w = ui.available_width().max(240.0);
+        let gap = 10.0_f32;
+        let card_w = ((avail_w - gap * 2.0) / 3.0).floor().max(70.0);
+        let card_h = 98.0_f32;
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, card_h), Sense::hover());
+
+        for (i, target) in [SkinLayout::Pulse, SkinLayout::Horizon, SkinLayout::Label]
+            .into_iter()
+            .enumerate()
+        {
+            let target_id = select_skin_layout(active_id, target);
+            let cx = row_rect.left() + i as f32 * (card_w + gap);
+            let cw = if i == 2 {
+                (row_rect.right() - cx).max(60.0)
+            } else {
+                card_w
+            };
+            let cr = Rect::from_min_size(Pos2::new(cx, row_rect.top()), Vec2::new(cw, card_h));
+            let resp = draw_layout_preview_card(
+                ui,
+                cr,
+                target,
+                active_layout == target,
+                pal,
+                match target {
+                    SkinLayout::Pulse => "settings_card_pulse",
+                    SkinLayout::Horizon => "settings_card_horizon",
+                    SkinLayout::Label => "settings_card_label",
+                },
+                theme::theme_label(target_id),
+            );
+            if resp.clicked() {
+                next_theme = Some(target_id);
+            }
+        }
+
+        ui.add_space(10.0);
+
+        // 2. Theme/Region + Placement (2 columns on Horizon, spacious stacked cards on Pulse)
+        if wide {
+            two_columns(ui, 0.48, 12.0, |left, right| {
+                self.render_theme_region_card(
+                    left,
+                    pal,
+                    active_id,
+                    active_layout,
+                    active_light,
+                    &mut next_theme,
+                );
+                self.render_placement_card(right, ctx, pal, true);
+            });
+        } else {
+            self.render_theme_region_card(
+                ui,
+                pal,
+                active_id,
+                active_layout,
+                active_light,
+                &mut next_theme,
+            );
+            ui.add_space(9.0);
+            self.render_placement_card(ui, ctx, pal, false);
+        }
+
+        if let Some(id) = next_theme {
+            self.apply_theme_selection(ctx, id);
+        }
+    }
+
+    fn render_theme_region_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        active_id: &str,
+        active_layout: SkinLayout,
+        active_light: bool,
+        next_theme: &mut Option<&'static str>,
+    ) {
+        group_label(ui, pal, t("FARBE & SPRACHE", "THEME & REGION"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 9.0), |ui| {
+            // Theme: Dark | Light
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Farbmodus", "Color mode"))
+                        .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    for (target, lbl) in layout_choices {
-                        let on = active_layout == target;
-                        let target_id = select_skin_layout(active_id, target);
-                        if ui
-                            .add(toggle_btn(lbl, on, pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(theme::theme_label(target_id))
-                            .clicked()
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if active_layout == SkinLayout::Label {
+                        ui.label(
+                            RichText::new(t("Festes EU-Spektrum", "Fixed EU scale"))
+                                .font(font_ui(TYPE_XS))
+                                .color(pal.ink_faint),
+                        );
+                    } else {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for (want_light, lbl) in
+                            [(true, t("Hell", "Light")), (false, t("Dunkel", "Dark"))]
                         {
-                            next_theme = Some(target_id);
-                        }
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t("Layout", "Layout"))
-                            .font(font_semi(TYPE_SM))
-                            .color(pal.ink),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (target, lbl) in layout_choices.into_iter().rev() {
-                            let on = active_layout == target;
-                            let target_id = select_skin_layout(active_id, target);
-                            if ui
-                                .add(toggle_btn(lbl, on, pal))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(theme::theme_label(target_id))
-                                .clicked()
-                            {
-                                next_theme = Some(target_id);
-                            }
-                        }
-                    });
-                });
-            }
-
-            if active_layout != SkinLayout::Label {
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t("Darstellung", "Appearance"))
-                            .font(font_ui(TYPE_SM))
-                            .color(pal.ink),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (want_light, lbl) in [
-                            (true, t("Hell", "Light")),
-                            (false, t("Dunkel", "Dark")),
-                        ] {
                             let on = active_light == want_light;
                             let target_id = select_skin_light(active_id, want_light);
                             if ui
@@ -237,48 +622,89 @@ impl StromWidgetApp {
                                 .on_hover_text(theme::theme_label(target_id))
                                 .clicked()
                             {
-                                next_theme = Some(target_id);
+                                *next_theme = Some(target_id);
                             }
                         }
-                    });
+                    }
                 });
-            }
+            });
 
-            if let Some(id) = next_theme {
-                self.apply_theme_selection(ctx, id);
-            }
-
-            ui.add_space(3.0);
-            let cur_id = theme::normalize_theme_id(&self.settings.theme);
-            let skin_idx = THEMES
-                .iter()
-                .position(|&id| id == cur_id)
-                .map(|i| i + 1)
-                .unwrap_or(1);
-            ui.label(
-                RichText::new(i18n::skin_subtitle(&self.settings.theme))
-                    .font(font_ui(TYPE_XS))
-                    .color(pal.ink_muted),
-            )
-            .on_hover_text(format!(
-                "{} ({}/{})",
-                theme::theme_label(cur_id),
-                skin_idx,
-                THEMES.len()
-            ));
-            ui.add_space(7.0);
+            ui.add_space(5.0);
             draw_hairline(ui, pal);
-            ui.add_space(7.0);
+            ui.add_space(5.0);
 
-            if compact {
+            // Language
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Position", "Placement"))
+                    RichText::new(t("Sprache", "Language"))
                         .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
-                ui.add_space(3.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (code, lbl) in [("en", "English"), ("de", "Deutsch")] {
+                        let on = self.settings.lang == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.lang = code.to_string();
+                            i18n::set_en(code == "en");
+                            self.save_settings_now();
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+            draw_hairline(ui, pal);
+            ui.add_space(5.0);
+
+            // Currency
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("W\u{00e4}hrung", "Currency"))
+                        .font(font_ui(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (code, lbl) in [("USD", "$ Dollar"), ("EUR", "\u{20ac} Euro")] {
+                        let on = self.settings.currency == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.currency = code.to_string();
+                            i18n::set_usd(code == "USD");
+                            self.save_settings_now();
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_placement_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        compact: bool,
+    ) {
+        group_label(ui, pal, t("POSITION", "PLACEMENT"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 9.0), |ui| {
+            if compact {
+                ui.label(
+                    RichText::new(t("Andocken", "Dock position"))
+                        .font(font_ui(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                     for (code, lbl) in [
                         ("taskbar", t("Taskleiste", "Taskbar")),
                         ("tr", t("Oben re.", "Top right")),
@@ -300,12 +726,12 @@ impl StromWidgetApp {
             } else {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("Position", "Placement"))
+                        RichText::new(t("Andocken", "Dock position"))
                             .font(font_ui(TYPE_SM))
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         for (code, lbl) in [
                             ("br", t("Unten re.", "Bottom right")),
                             ("tc", t("Oben Mitte", "Top center")),
@@ -328,15 +754,18 @@ impl StromWidgetApp {
             }
 
             if self.settings.placement == "taskbar" {
-                ui.add_space(6.0);
+                ui.add_space(5.0);
+                draw_hairline(ui, pal);
+                ui.add_space(5.0);
+
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("Taskleiste auf", "Taskbar on"))
+                        RichText::new(t("Monitor", "Display"))
                             .font(font_ui(TYPE_SM))
-                            .color(pal.ink_muted),
+                            .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         for (code, lbl) in [
                             ("secondary", t("Zweitbildschirm", "Second screen")),
                             ("primary", t("Hauptbildschirm", "Main screen")),
@@ -354,7 +783,8 @@ impl StromWidgetApp {
                         }
                     });
                 });
-                ui.add_space(4.0);
+
+                ui.add_space(5.0);
                 let ofs = self.settings.taskbar_offset_x;
                 let auto_pos = self.settings.strip_auto_pos;
                 let ofs_label = if auto_pos {
@@ -362,36 +792,14 @@ impl StromWidgetApp {
                 } else {
                     format!("{} px", ofs)
                 };
-                if compact {
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("Versatz (oder Streifen ziehen)", "Offset (or drag strip)"))
+                        RichText::new(t("Versatz", "Offset"))
                             .font(font_ui(TYPE_SM))
-                            .color(pal.ink_muted),
+                            .color(pal.ink),
                     );
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if ui
-                            .add(soft_ctrl_btn("\u{25c0} 10", pal.ink, font_ui(TYPE_SM), pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(t("10 px nach links", "10 px to the left"))
-                            .clicked()
-                        {
-                            self.nudge_taskbar_offset_by(ctx, -10);
-                        }
-                        ui.label(
-                            RichText::new(&ofs_label)
-                                .font(font_mono(TYPE_XS))
-                                .color(pal.ink),
-                        );
-                        if ui
-                            .add(soft_ctrl_btn("10 \u{25b6}", pal.ink, font_ui(TYPE_SM), pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(t("10 px nach rechts", "10 px to the right"))
-                            .clicked()
-                        {
-                            self.nudge_taskbar_offset_by(ctx, 10);
-                        }
                         if ui
                             .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -403,94 +811,82 @@ impl StromWidgetApp {
                         {
                             self.reset_taskbar_auto_pos(ctx);
                         }
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t(
-                                "Versatz (oder Streifen ziehen)",
-                                "Offset (or drag strip)",
-                            ))
-                            .font(font_ui(TYPE_SM))
-                            .color(pal.ink_muted),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui
-                                .add(toggle_btn(t("Auto", "Auto"), auto_pos, pal))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(t(
-                                    "Automatisch in freie Taskleisten-Zone setzen",
-                                    "Automatically dock in widest free taskbar zone",
-                                ))
-                                .clicked()
-                            {
-                                self.reset_taskbar_auto_pos(ctx);
-                            }
-                            if ui
-                                .add(soft_ctrl_btn("10 \u{25b6}", pal.ink, font_ui(TYPE_SM), pal))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(t("10 px nach rechts", "10 px to the right"))
-                                .clicked()
-                            {
-                                self.nudge_taskbar_offset_by(ctx, 10);
-                            }
-                            ui.label(
-                                RichText::new(&ofs_label)
-                                    .font(font_mono(TYPE_XS))
-                                    .color(pal.ink),
-                            );
-                            if ui
-                                .add(soft_ctrl_btn("\u{25c0} 10", pal.ink, font_ui(TYPE_SM), pal))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(t("10 px nach links", "10 px to the left"))
-                                .clicked()
-                            {
-                                self.nudge_taskbar_offset_by(ctx, -10);
-                            }
-                        });
-                    });
-                }
-            }
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Gr\u{00f6}\u{00df}e zugeklappt", "Collapsed size"))
-                        .font(font_ui(TYPE_SM))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (code, lbl) in [
-                        ("m", t("M (Breiter)", "M (wider)")),
-                        ("xs", t("XS (Kompakt)", "XS (compact)")),
-                    ] {
-                        let on = self.settings.size == code;
                         if ui
-                            .add(toggle_btn(lbl, on, pal))
+                            .add(soft_ctrl_btn("10 \u{25b6}", pal.ink, font_ui(TYPE_SM), pal))
                             .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t("10 px nach rechts", "10 px to the right"))
                             .clicked()
                         {
-                            self.settings.size = code.to_string();
-                            self.save_settings_now();
-                            self.sync_window_geometry(ctx, true);
+                            self.nudge_taskbar_offset_by(ctx, 10);
                         }
-                    }
+                        ui.label(
+                            RichText::new(&ofs_label)
+                                .font(font_mono(TYPE_XS))
+                                .color(pal.ink),
+                        );
+                        if ui
+                            .add(soft_ctrl_btn("\u{25c0} 10", pal.ink, font_ui(TYPE_SM), pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t("10 px nach links", "10 px to the left"))
+                            .clicked()
+                        {
+                            self.nudge_taskbar_offset_by(ctx, -10);
+                        }
+                    });
                 });
-            });
+            }
+        });
+    }
 
-            // 1-click Taskbar Pill Presets
-            let mut strip_changed = false;
-            ui.add_space(6.0);
+    // -------------------------------------------------------------------------
+    // PAGE 2: TASKBAR STRIP (Presets, Modules, Cadence, Theme & Opacity)
+    // -------------------------------------------------------------------------
+    fn render_settings_page_taskbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        wide: bool,
+    ) {
+        let mut strip_changed = false;
+        if wide {
+            two_columns(ui, 0.50, 12.0, |left, right| {
+                self.render_taskbar_modules_card(left, pal, &mut strip_changed);
+                self.render_taskbar_style_card(right, pal, &mut strip_changed);
+            });
+        } else {
+            self.render_taskbar_modules_card(ui, pal, &mut strip_changed);
+            ui.add_space(12.0);
+            self.render_taskbar_style_card(ui, pal, &mut strip_changed);
+        }
+
+        if strip_changed {
+            self.settings.strip_sys = self.settings.strip_cpu_ram
+                || self.settings.strip_gpu
+                || self.settings.strip_disk
+                || self.settings.strip_net;
+            self.save_settings_now();
+            self.sync_sensor_flags(false);
+            self.sync_window_geometry(ctx, true);
+        }
+    }
+
+    fn render_taskbar_modules_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        strip_changed: &mut bool,
+    ) {
+        group_label(ui, pal, t("PILLS & ELEMENTE", "PILLS & MODULES"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Leisten-Presets", "Strip presets"))
+                    RichText::new(t("Vorlage", "Preset"))
                         .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     let active_preset = self.settings.strip_preset_name();
                     for (code, lbl) in [
                         ("minimal", t("Minimal", "Minimal")),
@@ -504,17 +900,19 @@ impl StromWidgetApp {
                             .clicked()
                         {
                             self.settings.apply_strip_preset(code);
-                            strip_changed = true;
+                            *strip_changed = true;
                         }
                     }
                 });
             });
 
-            // Modular taskbar strip element toggles (watts are always pinned on the far left)
-            ui.add_space(6.0);
+            ui.add_space(9.0);
+            draw_hairline(ui, pal);
+            ui.add_space(9.0);
+
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("Leisten-Elemente", "Strip modules"))
+                    RichText::new(t("Sichtbare Pills", "Visible pills"))
                         .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
@@ -522,19 +920,16 @@ impl StromWidgetApp {
                     ui.label(
                         RichText::new(t("Watt immer links", "Watts always left"))
                             .font(font_ui(TYPE_XS))
-                            .color(pal.ink_muted),
+                            .color(pal.ink_faint),
                     );
                 });
             });
-            ui.add_space(3.0);
+            ui.add_space(7.0);
+
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 if ui
-                    .add(toggle_btn(
-                        t("Kosten", "Cost"),
-                        self.settings.strip_cost,
-                        pal,
-                    ))
+                    .add(toggle_btn(t("Kosten", "Cost"), self.settings.strip_cost, pal))
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(t(
                         "Laufende ct/h in der Power-Pill",
@@ -543,37 +938,32 @@ impl StromWidgetApp {
                     .clicked()
                 {
                     self.settings.strip_cost = !self.settings.strip_cost;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
 
                 let sys_on = self.settings.sys_addon;
-                let cpu_ram_resp = ui
+                let sys_tip = t(
+                    "Erfordert das System-Addon (Tab System)",
+                    "Requires the System add-on (System tab)",
+                );
+                if ui
                     .add_enabled(
                         sys_on,
-                        toggle_btn(
-                            "CPU & RAM",
-                            sys_on && self.settings.strip_cpu_ram,
-                            pal,
-                        ),
+                        toggle_btn("CPU & RAM", sys_on && self.settings.strip_cpu_ram, pal),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if sys_on {
-                        t(
-                            "CPU- und RAM-Pills in der Leiste",
-                            "CPU and RAM pills in the strip",
-                        )
+                        t("CPU- und RAM-Pills in der Leiste", "CPU and RAM pills in the strip")
                     } else {
-                        t(
-                            "Erfordert das System-Addon (unten)",
-                            "Requires the System add-on (below)",
-                        )
-                    });
-                if cpu_ram_resp.clicked() {
+                        sys_tip
+                    })
+                    .clicked()
+                {
                     self.settings.strip_cpu_ram = !self.settings.strip_cpu_ram;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
 
-                let gpu_resp = ui
+                if ui
                     .add_enabled(
                         sys_on,
                         toggle_btn("GPU", sys_on && self.settings.strip_gpu, pal),
@@ -581,43 +971,36 @@ impl StromWidgetApp {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if sys_on {
                         t(
-                            "GPU-Auslastung in der Leiste (NVML / AMD ADL / Intel IGCL / PDH)",
-                            "GPU load pill in the strip (NVML / AMD ADL / Intel IGCL / PDH)",
+                            "GPU-Auslastung (NVML / AMD ADL / Intel IGCL / PDH)",
+                            "GPU load pill (NVML / AMD ADL / Intel IGCL / PDH)",
                         )
                     } else {
-                        t(
-                            "Erfordert das System-Addon (unten)",
-                            "Requires the System add-on (below)",
-                        )
-                    });
-                if gpu_resp.clicked() {
+                        sys_tip
+                    })
+                    .clicked()
+                {
                     self.settings.strip_gpu = !self.settings.strip_gpu;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
 
-                let disk_resp = ui
+                if ui
                     .add_enabled(
                         sys_on,
                         toggle_btn("Disk", sys_on && self.settings.strip_disk, pal),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if sys_on {
-                        t(
-                            "Festplatten-Durchsatz (Lesen + Schreiben) in der Leiste",
-                            "Disk throughput pill (read + write) in the strip",
-                        )
+                        t("Festplatten-Durchsatz in der Leiste", "Disk throughput pill in the strip")
                     } else {
-                        t(
-                            "Erfordert das System-Addon (unten)",
-                            "Requires the System add-on (below)",
-                        )
-                    });
-                if disk_resp.clicked() {
+                        sys_tip
+                    })
+                    .clicked()
+                {
                     self.settings.strip_disk = !self.settings.strip_disk;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
 
-                let net_resp = ui
+                if ui
                     .add_enabled(
                         sys_on,
                         toggle_btn(
@@ -633,14 +1016,12 @@ impl StromWidgetApp {
                             "Download and upload rates (no VPN double-counting)",
                         )
                     } else {
-                        t(
-                            "Erfordert das System-Addon (unten)",
-                            "Requires the System add-on (below)",
-                        )
-                    });
-                if net_resp.clicked() {
+                        sys_tip
+                    })
+                    .clicked()
+                {
                     self.settings.strip_net = !self.settings.strip_net;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
 
                 if ui
@@ -657,12 +1038,82 @@ impl StromWidgetApp {
                     .clicked()
                 {
                     self.settings.strip_sparkline = !self.settings.strip_sparkline;
-                    strip_changed = true;
+                    *strip_changed = true;
                 }
             });
+        });
+    }
 
-            // Taskbar update interval selector (0 GPU wakeups in native Win32 strip!)
-            ui.add_space(6.0);
+    fn render_taskbar_style_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        strip_changed: &mut bool,
+    ) {
+        group_label(ui, pal, t("OPTIK & TAKT", "STYLE & CADENCE"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
+            // Strip size
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Gr\u{00f6}\u{00df}e", "Size"))
+                        .font(font_ui(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (code, lbl) in [
+                        ("m", t("M (Breiter)", "M (wider)")),
+                        ("xs", t("XS (Kompakt)", "XS (compact)")),
+                    ] {
+                        let on = self.settings.size == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.size = code.to_string();
+                            *strip_changed = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            draw_hairline(ui, pal);
+            ui.add_space(8.0);
+
+            // Strip theme mode
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t("Leisten-Farbe", "Strip theme"))
+                        .font(font_ui(TYPE_SM))
+                        .color(pal.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (code, lbl) in [
+                        ("light", t("Hell", "Light")),
+                        ("dark", t("Dunkel", "Dark")),
+                        ("auto", "Auto"),
+                    ] {
+                        let on = self.settings.strip_theme_mode == code;
+                        if ui
+                            .add(toggle_btn(lbl, on, pal))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.settings.strip_theme_mode = code.to_string();
+                            *strip_changed = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            draw_hairline(ui, pal);
+            ui.add_space(8.0);
+
+            // Update interval
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Update-Takt", "Update interval"))
@@ -680,112 +1131,29 @@ impl StromWidgetApp {
                             .clicked()
                         {
                             self.settings.strip_interval_ms = ms;
-                            strip_changed = true;
+                            *strip_changed = true;
                         }
                     }
                 });
             });
+            ui.add_space(3.0);
             ui.label(
                 RichText::new(t(
-                    "Standard 1 s \u{00b7} Software-Direct2D im Taskleisten-Strip (0 GPU-Wakeups)",
-                    "Default 1 s \u{00b7} Software Direct2D taskbar strip (0 GPU wakeups)",
+                    "Standard 1 s \u{00b7} Software-Direct2D (0 GPU-Wakeups)",
+                    "Default 1 s \u{00b7} Software Direct2D (0 GPU wakeups)",
                 ))
                 .font(font_ui(TYPE_XS))
-                .color(pal.ink_muted),
+                .color(pal.ink_faint),
             );
 
-            // Taskbar pill theme mode (Auto sync with Windows 11 SystemUsesLightTheme)
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Leisten-Farbe", "Strip theme"))
-                        .font(font_ui(TYPE_SM))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (code, lbl) in [
-                        ("light", t("Hell", "Light")),
-                        ("dark", t("Dunkel", "Dark")),
-                        ("auto", "Auto"),
-                    ] {
-                        let on = self.settings.strip_theme_mode == code;
-                        if ui
-                            .add(toggle_btn(lbl, on, pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.settings.strip_theme_mode = code.to_string();
-                            strip_changed = true;
-                        }
-                    }
-                });
-            });
-
-            if strip_changed {
-                self.settings.strip_sys = self.settings.strip_cpu_ram
-                    || self.settings.strip_gpu
-                    || self.settings.strip_disk
-                    || self.settings.strip_net;
-                self.save_settings_now();
-                self.sync_sensor_flags(false);
-                self.sync_window_geometry(ctx, true);
-            }
-
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             draw_hairline(ui, pal);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Sprache", "Language"))
-                        .font(font_ui(TYPE_SM))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (code, lbl) in [("en", "English"), ("de", "Deutsch")] {
-                        let on = self.settings.lang == code;
-                        if ui
-                            .add(toggle_btn(lbl, on, pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.settings.lang = code.to_string();
-                            i18n::set_en(code == "en");
-                            self.save_settings_now();
-                        }
-                    }
-                });
-            });
+            ui.add_space(8.0);
 
-            ui.add_space(4.0);
+            // Collapsed opacity
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t("W\u{00e4}hrung", "Currency"))
-                        .font(font_ui(TYPE_SM))
-                        .color(pal.ink),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (code, lbl) in [("USD", "$ Dollar"), ("EUR", "\u{20ac} Euro")] {
-                        let on = self.settings.currency == code;
-                        if ui
-                            .add(toggle_btn(lbl, on, pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.settings.currency = code.to_string();
-                            i18n::set_usd(code == "USD");
-                            self.save_settings_now();
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t("Deckkraft zugeklappt", "Collapsed opacity"))
+                    RichText::new(t("Deckkraft", "Opacity"))
                         .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
@@ -812,23 +1180,35 @@ impl StromWidgetApp {
         });
     }
 
-    fn render_settings_tariff_hw(
+    // -------------------------------------------------------------------------
+    // PAGE 3: POWER & HARDWARE (Tariff/Budget/Alert, PSU/SmartPlug, Displays)
+    // -------------------------------------------------------------------------
+    fn render_settings_page_power(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         pal: &ThemePalette,
-        compact: bool,
+        wide: bool,
     ) {
-        // ---------------------------------------------------------------------
-        // SECTION 2: TARIFF, ALERTS & HARDWARE MODEL
-        // ---------------------------------------------------------------------
-        settings_heading(
-            ui,
-            pal,
-            t("Stromtarif, Limits & Hardware", "Tariff, alerts & hardware"),
-        );
-        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-            // Fixed trailing suffix column width so every numeric TextEdit snaps to one X column.
+        if wide {
+            two_columns(ui, 0.50, 12.0, |left, right| {
+                self.render_power_tariff_card(left, pal, true);
+                left.add_space(10.0);
+                self.render_power_displays_card(left, pal, true);
+                self.render_power_hardware_card(right, ctx, pal, true);
+            });
+        } else {
+            self.render_power_tariff_card(ui, pal, false);
+            ui.add_space(12.0);
+            self.render_power_hardware_card(ui, ctx, pal, false);
+            ui.add_space(12.0);
+            self.render_power_displays_card(ui, pal, false);
+        }
+    }
+
+    fn render_power_tariff_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
+        group_label(ui, pal, t("TARIF & LIMITS", "TARIFF & LIMITS"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
             let note_w = if compact { 78.0 } else { 88.0 };
             let input_w = if compact { 58.0 } else { 72.0 };
 
@@ -880,7 +1260,9 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(5.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
             // Monthly budget
             ui.horizontal(|ui| {
@@ -905,7 +1287,7 @@ impl StromWidgetApp {
                                     t("aus", "off")
                                 })
                                 .font(font_ui(TYPE_XS))
-                                .color(pal.ink_muted),
+                                .color(pal.ink_faint),
                             );
                         },
                     );
@@ -924,9 +1306,11 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(5.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
-            // High-wattage alert threshold (W, 0 = off)
+            // High-watt alert
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Leistungswarnung (W)", "High-watt alert (W)"))
@@ -945,7 +1329,7 @@ impl StromWidgetApp {
                                     t("0 = aus", "0 = off")
                                 })
                                 .font(font_ui(TYPE_XS))
-                                .color(pal.ink_muted),
+                                .color(pal.ink_faint),
                             );
                         },
                     );
@@ -969,10 +1353,20 @@ impl StromWidgetApp {
                     }
                 });
             });
+        });
+    }
 
-            ui.add_space(7.0);
-            draw_hairline(ui, pal);
-            ui.add_space(7.0);
+    fn render_power_hardware_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        compact: bool,
+    ) {
+        group_label(ui, pal, t("HARDWARE & SMART PLUG", "HARDWARE & SMART PLUG"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
+            let note_w = if compact { 78.0 } else { 88.0 };
+            let input_w = if compact { 58.0 } else { 72.0 };
 
             // Measurement mode
             if compact {
@@ -981,9 +1375,9 @@ impl StromWidgetApp {
                         .font(font_ui(TYPE_SM))
                         .color(pal.ink),
                 );
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     for (code, lbl) in [
                         ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
                         ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
@@ -1007,7 +1401,7 @@ impl StromWidgetApp {
                             .color(pal.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         for (code, lbl) in [
                             ("estimated", t("Gesch\u{00e4}tzt", "Estimated")),
                             ("measured", t("Gemessen (Sensoren)", "Measured (sensors)")),
@@ -1026,9 +1420,11 @@ impl StromWidgetApp {
                 });
             }
 
-            ui.add_space(5.0);
+            ui.add_space(7.0);
+            draw_hairline(ui, pal);
+            ui.add_space(7.0);
 
-            // PSU 80 PLUS Rating Dropdown
+            // PSU rating
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Netzteil-Effizienz", "PSU efficiency tier"))
@@ -1057,9 +1453,9 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            // PSU rated wattage
+            // PSU wattage
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t("Netzteil-Nennleistung", "PSU rated wattage"))
@@ -1096,7 +1492,7 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             // Rest of system wattage
             ui.horizontal(|ui| {
@@ -1142,11 +1538,11 @@ impl StromWidgetApp {
                 });
             });
 
-            ui.add_space(7.0);
+            ui.add_space(8.0);
             draw_hairline(ui, pal);
-            ui.add_space(7.0);
+            ui.add_space(8.0);
 
-            // Opt-in Local LAN Smart Plug (Shelly Gen2/3 or Tasmota)
+            // Opt-in LAN Smart Plug
             if ui
                 .checkbox(
                     &mut self.settings.smart_plug.enabled,
@@ -1164,8 +1560,7 @@ impl StromWidgetApp {
                 self.save_settings_now();
             }
             if self.settings.smart_plug.enabled {
-                ui.add_space(4.0);
-                // Kind toggle: Shelly Gen2/3 | Tasmota
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("Typ", "Type"))
@@ -1173,8 +1568,9 @@ impl StromWidgetApp {
                             .color(pal.ink_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (code, lbl) in [("tasmota", "Tasmota"), ("shelly_gen2", "Shelly Gen2/3")] {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for (code, lbl) in [("tasmota", "Tasmota"), ("shelly_gen2", "Shelly Gen2/3")]
+                        {
                             let on = self.settings.smart_plug.kind.eq_ignore_ascii_case(code);
                             if ui
                                 .add(toggle_btn(lbl, on, pal))
@@ -1189,7 +1585,7 @@ impl StromWidgetApp {
                     });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(5.0);
                 let test_state = self
                     .smartplug_test_state
                     .lock()
@@ -1207,8 +1603,6 @@ impl StromWidgetApp {
                             .hint_text("192.168.1.50 / shelly.local"),
                     );
                     if resp.changed() {
-                        // Never trigger LAN polling on keystrokes; only clear stale test feedback
-                        // and invalidate any in-flight test until Enter, blur, or Test click.
                         self.reset_smartplug_test_state();
                     }
                     let pressed_enter =
@@ -1304,12 +1698,15 @@ impl StromWidgetApp {
                     }
                 }
             }
+        });
+    }
 
-            ui.add_space(7.0);
-            draw_hairline(ui, pal);
-            ui.add_space(7.0);
+    fn render_power_displays_card(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, compact: bool) {
+        group_label(ui, pal, t("MONITORE & STANDBY", "DISPLAYS & STANDBY"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
+            let note_w = if compact { 78.0 } else { 88.0 };
+            let input_w = if compact { 58.0 } else { 72.0 };
 
-            // Active connected monitors detected via QueryDisplayConfig
             let detected_count = self.detected_monitors.len();
             if detected_count > 0 {
                 let names_joined = self.detected_monitors.join(", ");
@@ -1363,12 +1760,11 @@ impl StromWidgetApp {
                 ui.label(
                     RichText::new(names_joined)
                         .font(font_ui(TYPE_XS))
-                        .color(pal.ink_muted),
+                        .color(pal.ink_faint),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
 
-            // Configured monitor watt inputs
             for i in 0..self.settings.monitors.len() {
                 if self.monitor_w_bufs.len() <= i {
                     self.monitor_w_bufs
@@ -1424,24 +1820,60 @@ impl StromWidgetApp {
                         }
                     });
                 });
+                ui.add_space(3.0);
+            }
+
+            ui.add_space(6.0);
+            draw_hairline(ui, pal);
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.monitors_off_after_idle,
+                    t(
+                        "Monitore bei Standby / Leerlauf herausrechnen (DPMS)",
+                        "Exclude monitors when display is off / dimmed (DPMS)",
+                    ),
+                )
+                .changed()
+            {
+                self.save_settings_now();
             }
         });
     }
 
-    fn render_settings_system(
+    // -------------------------------------------------------------------------
+    // PAGE 4: SYSTEM & BEHAVIOR (Monitoring/OAuth + Windows/Admin)
+    // -------------------------------------------------------------------------
+    fn render_settings_page_system(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        wide: bool,
+    ) {
+        if wide {
+            two_columns(ui, 0.50, 12.0, |left, right| {
+                self.render_system_monitoring_card(left, ctx, pal);
+                self.render_system_windows_card(right, ctx, pal);
+            });
+        } else {
+            self.render_system_monitoring_card(ui, ctx, pal);
+            ui.add_space(12.0);
+            self.render_system_windows_card(ui, ctx, pal);
+        }
+    }
+
+    fn render_system_monitoring_card(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         pal: &ThemePalette,
     ) {
-        // ---------------------------------------------------------------------
-        // SECTION 3: SYSTEM ADD-ON & BEHAVIOR
-        // ---------------------------------------------------------------------
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(t("System & Verhalten", "System & behavior"))
-                    .font(font_semi(TYPE_MD))
-                    .color(pal.ink),
+                RichText::new(t("TELEMETRIE & DATENSCHUTZ", "MONITORING & PRIVACY"))
+                    .font(font_semi(TYPE_XS))
+                    .color(pal.ink_faint),
             );
             if self.settings.sys_addon && !self.settings.auto_probe_web_uis {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1456,20 +1888,8 @@ impl StromWidgetApp {
                 });
             }
         });
-        ui.add_space(4.0);
-        card(ui, pal, 10.0, Vec2::new(12.0, 10.0), |ui| {
-            if ui
-                .checkbox(
-                    &mut self.settings.monitors_off_after_idle,
-                    t(
-                        "Monitore bei Standby / Leerlauf herausrechnen (DPMS)",
-                        "Exclude monitors when display is off / dimmed (DPMS)",
-                    ),
-                )
-                .changed()
-            {
-                self.save_settings_now();
-            }
+        ui.add_space(6.0);
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
             if ui
                 .checkbox(
                     &mut self.settings.sys_addon,
@@ -1485,6 +1905,9 @@ impl StromWidgetApp {
                 self.sync_window_geometry(ctx, true);
             }
             if self.settings.sys_addon {
+                ui.add_space(6.0);
+                draw_hairline(ui, pal);
+                ui.add_space(6.0);
                 if ui
                     .checkbox(
                         &mut self.settings.auto_probe_web_uis,
@@ -1498,16 +1921,27 @@ impl StromWidgetApp {
                     self.save_settings_now();
                     self.sync_sensor_flags(false);
                 }
+                ui.add_space(3.0);
                 ui.label(
                     RichText::new(t(
                         "Aus (Standard) sch\u{00fc}tzt lokale OAuth-Logins (rclone, gh, gcloud usw.) vor ungewollten Port-Anfragen.",
                         "OFF (default) protects local OAuth logins (rclone, gh, gcloud, etc.) from unsolicited local port probes.",
                     ))
                     .font(font_ui(TYPE_XS))
-                    .color(pal.ink_muted),
+                    .color(pal.ink_faint),
                 );
-                ui.add_space(4.0);
             }
+        });
+    }
+
+    fn render_system_windows_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
+        group_label(ui, pal, t("WINDOWS & RECHTE", "WINDOWS & PERMISSIONS"));
+        card(ui, pal, RADIUS_CARD, Vec2::new(15.0, 12.0), |ui| {
             if ui
                 .checkbox(
                     &mut self.settings.pinned,
@@ -1518,6 +1952,7 @@ impl StromWidgetApp {
                 self.save_settings_now();
                 self.sync_window_geometry(ctx, true);
             }
+            ui.add_space(4.0);
             if ui
                 .checkbox(
                     &mut self.settings.autostart,
@@ -1535,14 +1970,14 @@ impl StromWidgetApp {
                     {
                         let _ = autostart::set(false);
                     } else {
-                        self.settings.autostart = crate::elevation::elevated_task_has_logon_trigger();
+                        self.settings.autostart =
+                            crate::elevation::elevated_task_has_logon_trigger();
                     }
                 } else if self.settings.admin_mode {
-                    // Unelevated instance while admin task is registered: avoid double HKCU Run launch.
                     self.settings.autostart = crate::elevation::elevated_task_has_logon_trigger();
                     self.admin_status_note = Some((
                         t(
-                            "Bitte im Admin-Modus ändern.",
+                            "Bitte im Admin-Modus \u{00e4}ndern.",
                             "Please change autostart while running in Admin mode.",
                         )
                         .to_string(),
@@ -1554,9 +1989,9 @@ impl StromWidgetApp {
                 self.save_settings_now();
             }
 
-            ui.add_space(7.0);
+            ui.add_space(8.0);
             draw_hairline(ui, pal);
-            ui.add_space(7.0);
+            ui.add_space(8.0);
 
             let is_admin = crate::elevation::is_elevated();
             ui.horizontal(|ui| {
@@ -1600,15 +2035,17 @@ impl StromWidgetApp {
                     }
                 });
             });
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(t(
                     "Schaltet Pro-App-Netzwerk (ETW) & alle App-Icons via Aufgabenplanung frei (ohne Dienst/Treiber).",
                     "Unlocks per-app network rates (ETW) & all app icons via Task Scheduler (no service or driver).",
                 ))
                 .font(font_ui(TYPE_XS))
-                .color(pal.ink_muted),
+                .color(pal.ink_faint),
             );
             if let Some((ref note, is_err)) = self.admin_status_note {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(note)
                         .font(font_ui(TYPE_XS))
@@ -1625,8 +2062,6 @@ mod tests {
 
     #[test]
     fn skin_selector_switches_layout_and_light_mode_preserving_state() {
-        // Required sequence:
-        // Pulse Dark -> Horizon Dark -> Horizon Light -> Pulse Light -> Label -> Pulse Dark
         let mut cur = "pulse";
         assert!(!is_light_skin(cur));
 
@@ -1646,7 +2081,6 @@ mod tests {
         assert_eq!(cur, "label");
         assert!(!is_light_skin(cur));
 
-        // Toggling light mode while on EU-Label stays safely on EU-Label.
         assert_eq!(select_skin_light(cur, true), "label");
         assert_eq!(select_skin_light(cur, false), "label");
 
@@ -1654,9 +2088,73 @@ mod tests {
         assert_eq!(cur, "pulse");
         assert!(!is_light_skin(cur));
 
-        // Legacy theme IDs normalize before switching.
-        assert_eq!(select_skin_layout("cockpit_light", SkinLayout::Pulse), "pulse_light");
-        assert_eq!(select_skin_layout("instrument", SkinLayout::Horizon), "horizon");
+        assert_eq!(
+            select_skin_layout("cockpit_light", SkinLayout::Pulse),
+            "pulse_light"
+        );
+        assert_eq!(
+            select_skin_layout("instrument", SkinLayout::Horizon),
+            "horizon"
+        );
         assert_eq!(select_skin_light("brand", true), "pulse_light");
+    }
+
+    #[test]
+    fn settings_four_categories_render_cleanly_in_de_and_en_and_appearance_fits_pulse_zero_scroll() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("semibold".into()), prop);
+        }
+        ctx.set_fonts(fonts);
+
+        for lang_en in [false, true] {
+            i18n::set_en(lang_en);
+            for skin in ["pulse", "pulse_light", "horizon", "horizon_light"] {
+                let (mut app, dir) = crate::ui::flyout::make_test_app("settings-4cat");
+                app.settings.theme = skin.to_string();
+                app.active_tab = crate::ActiveTab::Settings;
+                let pal = ThemePalette::for_id(skin);
+                let (ew, eh) = theme::expanded_window_size_for_state(skin, false, 0);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(ew as f32, eh as f32),
+                    )),
+                    ..Default::default()
+                };
+
+                for sec in SettingsSection::all() {
+                    app.settings_section = sec;
+                    let mut body_h = 0.0_f32;
+                    let out = ctx.run(raw.clone(), |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().fill(pal.ground).inner_margin(
+                                egui::Margin::symmetric(14.0, 12.0),
+                            ))
+                            .show(ctx, |ui| {
+                                let top = ui.cursor().top();
+                                app.render_tab_settings(ui, ctx, &pal);
+                                body_h = ui.cursor().top() - top;
+                            });
+                    });
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "expected shapes for {skin}/{sec:?}/en={lang_en}"
+                    );
+                    if sec == SettingsSection::Appearance {
+                        let max_body = (eh as f32) - 42.0 - 22.0;
+                        assert!(
+                            body_h <= max_body + 2.0,
+                            "Appearance overflowed zero-scroll on {skin} (en={lang_en}): {body_h} > {max_body}"
+                        );
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        i18n::set_en(false);
     }
 }
